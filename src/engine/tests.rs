@@ -462,7 +462,7 @@ fn an_expired_group_starts_a_new_run_when_it_is_reused() {
             601_000,
             WireKind::Sampled {
                 op,
-                sample: crate::engine::wire::MachineSample {
+                sample: Box::new(crate::engine::wire::MachineSample {
                     dt_ms: 1_000,
                     busy_mc: 0,
                     ours_mc: 0,
@@ -473,13 +473,16 @@ fn an_expired_group_starts_a_new_run_when_it_is_reused() {
                     container_vm_mem_mb: None,
                     daemon_mem_mb: None,
                     daemon_anon_mb: None,
+                    swap_used_bytes: None,
+                    swap_in_bytes_per_sec: None,
+                    swap_out_bytes_per_sec: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
                     slice_mem_supported: false,
-                },
+                }),
             },
         ),
     );
@@ -1980,7 +1983,7 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                 &mut seq,
                 WireKind::Sampled {
                     op,
-                    sample: crate::engine::wire::MachineSample {
+                    sample: Box::new(crate::engine::wire::MachineSample {
                         dt_ms: 1_000,
                         busy_mc: nominal as u64 * 1000,
                         ours_mc: ours as u64 * 1000,
@@ -1991,13 +1994,16 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                         container_vm_mem_mb: None,
                         daemon_mem_mb: None,
                         daemon_anon_mb: None,
+                        swap_used_bytes: None,
+                        swap_in_bytes_per_sec: None,
+                        swap_out_bytes_per_sec: None,
                         mem_pressure,
                         pressure_label: if mem_pressure { "warn" } else { "normal" }.into(),
                         load1: nominal as f64,
                         psi_cpu_pct: None,
                         run_liveness: Vec::new(),
                         slice_mem_supported: false,
-                    },
+                    }),
                 },
             )
         };
@@ -2711,7 +2717,7 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
         1_050,
         WireKind::Sampled {
             op,
-            sample: crate::engine::wire::MachineSample {
+            sample: Box::new(crate::engine::wire::MachineSample {
                 dt_ms: 1_000,
                 busy_mc: 0,
                 ours_mc: 0,
@@ -2722,13 +2728,16 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
                 container_vm_mem_mb: Some(4_096),
                 daemon_mem_mb: None,
                 daemon_anon_mb: None,
+                swap_used_bytes: None,
+                swap_in_bytes_per_sec: None,
+                swap_out_bytes_per_sec: None,
                 mem_pressure: false,
                 pressure_label: "normal".into(),
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
                 slice_mem_supported: false,
-            },
+            }),
         },
     );
     assert_eq!(s.world.reserved_mem_mb(), 1_000);
@@ -2855,7 +2864,7 @@ fn container_budget_refresh_changes_admission_and_replays_deterministically() {
         1_050,
         WireKind::Sampled {
             op,
-            sample: crate::engine::wire::MachineSample {
+            sample: Box::new(crate::engine::wire::MachineSample {
                 dt_ms: 1_000,
                 busy_mc: 0,
                 ours_mc: 0,
@@ -2866,13 +2875,16 @@ fn container_budget_refresh_changes_admission_and_replays_deterministically() {
                 container_vm_mem_mb: Some(8_192),
                 daemon_mem_mb: None,
                 daemon_anon_mb: None,
+                swap_used_bytes: None,
+                swap_in_bytes_per_sec: None,
+                swap_out_bytes_per_sec: None,
                 mem_pressure: false,
                 pressure_label: "normal".into(),
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
                 slice_mem_supported: false,
-            },
+            }),
         },
     );
     assert!(
@@ -3152,7 +3164,7 @@ fn host_budget_follows_container_vm_changes_and_vm_shrink_tracks_container_debt(
         &mut seq,
         WireKind::Sampled {
             op,
-            sample: crate::engine::wire::MachineSample {
+            sample: Box::new(crate::engine::wire::MachineSample {
                 dt_ms: 1_000,
                 busy_mc: 0,
                 ours_mc: 0,
@@ -3163,13 +3175,16 @@ fn host_budget_follows_container_vm_changes_and_vm_shrink_tracks_container_debt(
                 container_vm_mem_mb: Some(4_096),
                 daemon_mem_mb: None,
                 daemon_anon_mb: None,
+                swap_used_bytes: None,
+                swap_in_bytes_per_sec: None,
+                swap_out_bytes_per_sec: None,
                 mem_pressure: false,
                 pressure_label: "normal".into(),
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
                 slice_mem_supported: false,
-            },
+            }),
         },
     );
     assert_eq!(s.world.host_mem_budget_mb(), 8_928);
@@ -3345,7 +3360,7 @@ fn sample_mem(
         seq,
         WireKind::Sampled {
             op,
-            sample: crate::engine::wire::MachineSample {
+            sample: Box::new(crate::engine::wire::MachineSample {
                 dt_ms: 1_000,
                 busy_mc: 0,
                 ours_mc: 0,
@@ -3356,13 +3371,16 @@ fn sample_mem(
                 container_vm_mem_mb: state.world.machine.container_vm_mem_mb,
                 daemon_mem_mb: None,
                 daemon_anon_mb: None,
+                swap_used_bytes: None,
+                swap_in_bytes_per_sec: None,
+                swap_out_bytes_per_sec: None,
                 mem_pressure,
                 pressure_label: if mem_pressure { "critical" } else { "normal" }.into(),
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: vec![],
                 slice_mem_supported: false,
-            },
+            }),
         },
     )
 }
@@ -3437,7 +3455,7 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
                 &mut seq,
                 WireKind::Sampled {
                     op,
-                    sample: crate::engine::wire::MachineSample {
+                    sample: Box::new(crate::engine::wire::MachineSample {
                         dt_ms: 1_000,
                         busy_mc: 0,
                         ours_mc: 0,
@@ -3448,13 +3466,16 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
                         container_vm_mem_mb: None,
                         daemon_mem_mb: None,
                         daemon_anon_mb: None,
+                        swap_used_bytes: None,
+                        swap_in_bytes_per_sec: None,
+                        swap_out_bytes_per_sec: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: 0.0,
                         psi_cpu_pct: None,
                         run_liveness: vec![],
                         slice_mem_supported: false,
-                    },
+                    }),
                 },
             );
         }
@@ -4204,7 +4225,7 @@ fn in_flight_sample_race_protects_helpable_head_until_fresh_post_exit_sample_set
             &mut seq,
             WireKind::Sampled {
                 op: op1,
-                sample: crate::engine::wire::MachineSample {
+                sample: Box::new(crate::engine::wire::MachineSample {
                     dt_ms: 1_000,
                     busy_mc: 0,
                     ours_mc: 0,
@@ -4215,13 +4236,16 @@ fn in_flight_sample_race_protects_helpable_head_until_fresh_post_exit_sample_set
                     container_vm_mem_mb: None,
                     daemon_mem_mb: None,
                     daemon_anon_mb: None,
+                    swap_used_bytes: None,
+                    swap_in_bytes_per_sec: None,
+                    swap_out_bytes_per_sec: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
                     slice_mem_supported: false,
-                },
+                }),
             },
         );
         assert!(
@@ -5639,7 +5663,7 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
             &mut seq,
             WireKind::Sampled {
                 op: sample_op,
-                sample: crate::engine::wire::MachineSample {
+                sample: Box::new(crate::engine::wire::MachineSample {
                     dt_ms: 1_000,
                     busy_mc: 0,
                     ours_mc: 0,
@@ -5650,13 +5674,16 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
                     container_vm_mem_mb: Some(4_096),
                     daemon_mem_mb: None,
                     daemon_anon_mb: None,
+                    swap_used_bytes: None,
+                    swap_in_bytes_per_sec: None,
+                    swap_out_bytes_per_sec: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: Vec::new(),
                     slice_mem_supported: false,
-                },
+                }),
             },
         );
         s.world.check_invariants().unwrap();
@@ -5961,7 +5988,7 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
                 seq,
                 WireKind::Sampled {
                     op,
-                    sample: crate::engine::wire::MachineSample {
+                    sample: Box::new(crate::engine::wire::MachineSample {
                         dt_ms: 1_000,
                         busy_mc: 0,
                         ours_mc: 0,
@@ -5972,13 +5999,16 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
                         container_vm_mem_mb: None,
                         daemon_mem_mb: if requested { daemon_mem_mb } else { None },
                         daemon_anon_mb: None,
+                        swap_used_bytes: None,
+                        swap_in_bytes_per_sec: None,
+                        swap_out_bytes_per_sec: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: 0.0,
                         psi_cpu_pct: None,
                         run_liveness: Vec::new(),
                         slice_mem_supported: false,
-                    },
+                    }),
                 },
             );
         };
@@ -6197,7 +6227,7 @@ fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unm
             seq,
             WireKind::Sampled {
                 op,
-                sample: crate::engine::wire::MachineSample {
+                sample: Box::new(crate::engine::wire::MachineSample {
                     dt_ms: 1_000,
                     busy_mc: 0,
                     ours_mc: 0,
@@ -6208,13 +6238,16 @@ fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unm
                     container_vm_mem_mb: None,
                     daemon_mem_mb: if requested { daemon_mem_mb } else { None },
                     daemon_anon_mb,
+                    swap_used_bytes: None,
+                    swap_in_bytes_per_sec: None,
+                    swap_out_bytes_per_sec: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: Vec::new(),
                     slice_mem_supported: false,
-                },
+                }),
             },
         )
     };
@@ -6644,7 +6677,7 @@ fn explicit_mem_budget_stays_fixed_and_warns_once_when_vm_reaches_budget() {
             seq,
             WireKind::Sampled {
                 op,
-                sample: crate::engine::wire::MachineSample {
+                sample: Box::new(crate::engine::wire::MachineSample {
                     dt_ms: 1_000,
                     busy_mc: 0,
                     ours_mc: 0,
@@ -6655,13 +6688,16 @@ fn explicit_mem_budget_stays_fixed_and_warns_once_when_vm_reaches_budget() {
                     container_vm_mem_mb: Some(vm_mb),
                     daemon_mem_mb: None,
                     daemon_anon_mb: None,
+                    swap_used_bytes: None,
+                    swap_in_bytes_per_sec: None,
+                    swap_out_bytes_per_sec: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: Vec::new(),
                     slice_mem_supported: false,
-                },
+                }),
             },
         )
     };
@@ -6950,6 +6986,9 @@ fn deserialize_checkpoint_from_0_8_22_shape_defaults_new_fields() {
     machine.remove("daemon_mem_mb");
     machine.remove("daemon_anon_mb");
     machine.remove("mem_ours_nonreclaimable_mb");
+    machine.remove("swap_used_bytes");
+    machine.remove("swap_in_bytes_per_sec");
+    machine.remove("swap_out_bytes_per_sec");
     for task in world["tasks"].as_object_mut().unwrap().values_mut() {
         let obj = task.as_object_mut().unwrap();
         obj.remove("reported_container_peak_mb");
@@ -7008,7 +7047,7 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
             &mut seq,
             WireKind::Sampled {
                 op,
-                sample: crate::engine::wire::MachineSample {
+                sample: Box::new(crate::engine::wire::MachineSample {
                     dt_ms: 1_000,
                     busy_mc: 0,
                     ours_mc: 0,
@@ -7019,13 +7058,16 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
                     container_vm_mem_mb: None,
                     daemon_mem_mb: None,
                     daemon_anon_mb: None,
+                    swap_used_bytes: None,
+                    swap_in_bytes_per_sec: None,
+                    swap_out_bytes_per_sec: None,
                     mem_pressure: ample_backstop,
                     pressure_label: ample_label,
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
                     slice_mem_supported: false,
-                },
+                }),
             },
         );
 
@@ -7084,7 +7126,7 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
             &mut seq,
             WireKind::Sampled {
                 op,
-                sample: crate::engine::wire::MachineSample {
+                sample: Box::new(crate::engine::wire::MachineSample {
                     dt_ms: 1_000,
                     busy_mc: 0,
                     ours_mc: 0,
@@ -7095,13 +7137,16 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
                     container_vm_mem_mb: None,
                     daemon_mem_mb: None,
                     daemon_anon_mb: None,
+                    swap_used_bytes: None,
+                    swap_in_bytes_per_sec: None,
+                    swap_out_bytes_per_sec: None,
                     mem_pressure: scarce_backstop,
                     pressure_label: scarce_label,
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
                     slice_mem_supported: false,
-                },
+                }),
             },
         );
 
@@ -7833,7 +7878,7 @@ fn feed_machine_sample_psi_at(
         mono_ms + 10,
         WireKind::Sampled {
             op,
-            sample: crate::engine::wire::MachineSample {
+            sample: Box::new(crate::engine::wire::MachineSample {
                 dt_ms: 1_000,
                 busy_mc,
                 ours_mc,
@@ -7844,13 +7889,16 @@ fn feed_machine_sample_psi_at(
                 container_vm_mem_mb: None,
                 daemon_mem_mb: None,
                 daemon_anon_mb: None,
+                swap_used_bytes: None,
+                swap_in_bytes_per_sec: None,
+                swap_out_bytes_per_sec: None,
                 mem_pressure: false,
                 pressure_label: "normal".into(),
                 load1: busy_mc as f64 / 1000.0,
                 psi_cpu_pct,
                 run_liveness: Vec::new(),
                 slice_mem_supported: false,
-            },
+            }),
         },
     )
 }
@@ -9297,7 +9345,7 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
             mono_ms,
             WireKind::Sampled {
                 op,
-                sample: crate::engine::wire::MachineSample {
+                sample: Box::new(crate::engine::wire::MachineSample {
                     dt_ms: 1_000,
                     busy_mc: 1_000,
                     ours_mc: 1_000,
@@ -9308,13 +9356,16 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
                     container_vm_mem_mb: None,
                     daemon_mem_mb: None,
                     daemon_anon_mb: None,
+                    swap_used_bytes: None,
+                    swap_in_bytes_per_sec: None,
+                    swap_out_bytes_per_sec: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 1.0,
                     psi_cpu_pct: None,
                     run_liveness: Vec::new(),
                     slice_mem_supported: supported,
-                },
+                }),
             },
         )
     };
@@ -10493,4 +10544,129 @@ fn a_req_without_its_protocol_is_refused_naming_the_minimum_nicely_run() {
                 && w.contains(&format!("use nicely {min} or later"))),
         "expected a refusal naming nicely {min}, got {effects:?}"
     );
+}
+
+#[test]
+fn swap_telemetry_flows_to_samples_and_status_without_affecting_pressure_or_scheduling() {
+    use crate::engine::effect::{build_http_status, build_sample_record, build_snapshot};
+    use crate::engine::schedule::SchedulePlan;
+
+    let mut cfg = EngineConfig::new(4, 8_000);
+    cfg.feedback = true;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    let push_sample = |s: &mut EngineState,
+                       seq: &mut u64,
+                       t_offset_ms: u64,
+                       used: Option<u64>,
+                       in_bps: Option<f64>,
+                       out_bps: Option<f64>| {
+        let tick = send_at(s, seq, t_offset_ms, WireKind::Tick);
+        let op = tick
+            .iter()
+            .find_map(|e| match e {
+                Effect::SampleMachine { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("tick requests SampleMachine");
+        send_at(
+            s,
+            seq,
+            t_offset_ms + 10,
+            WireKind::Sampled {
+                op,
+                sample: Box::new(crate::engine::wire::MachineSample {
+                    dt_ms: 1_000,
+                    busy_mc: 0,
+                    ours_mc: 0,
+                    yielding_mc: 0,
+                    per_root: Vec::new(),
+                    mem_avail_mb: 7_000,
+                    mem_ceiling_mb: None,
+                    container_vm_mem_mb: None,
+                    daemon_mem_mb: None,
+                    daemon_anon_mb: None,
+                    swap_used_bytes: used,
+                    swap_in_bytes_per_sec: in_bps,
+                    swap_out_bytes_per_sec: out_bps,
+                    mem_pressure: false,
+                    pressure_label: "normal".into(),
+                    load1: 0.2,
+                    psi_cpu_pct: Some(0.0),
+                    run_liveness: Vec::new(),
+                    slice_mem_supported: false,
+                }),
+            },
+        )
+    };
+
+    // 1. Startup sample: swap_used_bytes present, rates omitted (never null or fake 0.0).
+    let eff1 = push_sample(&mut s, &mut seq, 1_000, Some(536_870_912), None, None);
+    let sr1 = eff1
+        .iter()
+        .find_map(|e| match e {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::Sample(sr) => Some(serde_json::to_value(sr).unwrap()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("startup sample record");
+    let snap1 = serde_json::to_value(build_snapshot(&s.world, &SchedulePlan::default())).unwrap();
+    let http1 = serde_json::to_value(build_http_status(&s.world, "host")).unwrap();
+    for view in [&sr1, &snap1, &http1] {
+        assert_eq!(view["swap_used_bytes"], 536_870_912, "{view}");
+        assert!(view.get("swap_in_bytes_per_sec").is_none(), "{view}");
+        assert!(view.get("swap_out_bytes_per_sec").is_none(), "{view}");
+    }
+
+    // 2. Heavy swap usage and I/O rates flow through without tripping backstop or blocking grants.
+    let _ = push_sample(
+        &mut s,
+        &mut seq,
+        12_000,
+        Some(8_589_934_592),
+        Some(12_582_912.0),
+        Some(25_165_824.0),
+    );
+    let sr2 = serde_json::to_value(build_sample_record(&s.world)).unwrap();
+    let snap2 = serde_json::to_value(build_snapshot(&s.world, &SchedulePlan::default())).unwrap();
+    let http2 = serde_json::to_value(build_http_status(&s.world, "host")).unwrap();
+    for view in [&sr2, &snap2, &http2] {
+        assert_eq!(view["swap_used_bytes"], 8_589_934_592u64, "{view}");
+        assert_eq!(view["swap_in_bytes_per_sec"], 12_582_912.0, "{view}");
+        assert_eq!(view["swap_out_bytes_per_sec"], 25_165_824.0, "{view}");
+        assert_eq!(view["mem_backstop"], false, "{view}");
+    }
+    assert_eq!(s.world.pool_cpus, 4);
+    let granted = request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        None,
+        want_frame_mem(2, 4, PriorityClass::Gate, 1_000),
+    );
+    assert!(
+        task_granted(&granted, ConnId(1)),
+        "swap telemetry must never block scheduling or alter pressure backstop"
+    );
+
+    // 3. Unavailable / non-finite / negative swap rates are omitted rather than null or fake zeros.
+    let _ = push_sample(
+        &mut s,
+        &mut seq,
+        24_000,
+        None,
+        Some(f64::NAN),
+        Some(-1024.0),
+    );
+    let sr3 = serde_json::to_value(build_sample_record(&s.world)).unwrap();
+    let snap3 = serde_json::to_value(build_snapshot(&s.world, &SchedulePlan::default())).unwrap();
+    let http3 = serde_json::to_value(build_http_status(&s.world, "host")).unwrap();
+    for view in [&sr3, &snap3, &http3] {
+        assert!(view.get("swap_used_bytes").is_none(), "{view}");
+        assert!(view.get("swap_in_bytes_per_sec").is_none(), "{view}");
+        assert!(view.get("swap_out_bytes_per_sec").is_none(), "{view}");
+    }
 }

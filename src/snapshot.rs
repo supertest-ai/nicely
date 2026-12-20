@@ -63,6 +63,17 @@ pub struct Snapshot {
     /// configured or default Linux daemon cgroups (`None` on macOS or when absent). Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_anon_mb: Option<u64>,
+    /// Current OS swap space used in bytes (`None` when unavailable). Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_used_bytes: Option<u64>,
+    /// OS swap-in rate over the last sample interval in bytes/s (`None` on startup, reset,
+    /// non-positive elapsed time, or unavailable counters). Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_in_bytes_per_sec: Option<f64>,
+    /// OS swap-out rate over the last sample interval in bytes/s (`None` on startup, reset,
+    /// non-positive elapsed time, or unavailable counters). Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_out_bytes_per_sec: Option<f64>,
     pub load1: f64,
     /// Highest host busy-cores rate observed by the sampler since the server started.
     /// Absent until the first machine sample arrives (or from an older server).
@@ -356,6 +367,17 @@ pub struct HttpStatus {
     /// configured or default Linux daemon cgroups (`None` on macOS or when absent). Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_anon_mb: Option<u64>,
+    /// Current OS swap space used in bytes (`None` when unavailable). Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_used_bytes: Option<u64>,
+    /// OS swap-in rate over the last sample interval in bytes/s (`None` on startup, reset,
+    /// non-positive elapsed time, or unavailable counters). Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_in_bytes_per_sec: Option<f64>,
+    /// OS swap-out rate over the last sample interval in bytes/s (`None` on startup, reset,
+    /// non-positive elapsed time, or unavailable counters). Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_out_bytes_per_sec: Option<f64>,
     pub mem_pressure: String,
     pub mem_backstop: bool,
     pub running: usize,

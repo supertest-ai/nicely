@@ -500,7 +500,7 @@ proptest! {
                                 },
                                 PendingOp::SampleMachine { .. } => WireKind::Sampled {
                                     op: *op,
-                                    sample: MachineSample {
+                                    sample: Box::new(MachineSample {
                                         dt_ms: 1_000,
                                         busy_mc: 1_000,
                                         ours_mc: 500,
@@ -511,13 +511,16 @@ proptest! {
                                         container_vm_mem_mb: sample_vm_mb,
                                         daemon_mem_mb: None,
                                         daemon_anon_mb: None,
+                                        swap_used_bytes: None,
+                                        swap_in_bytes_per_sec: None,
+                                        swap_out_bytes_per_sec: None,
                                         mem_pressure: false,
                                         pressure_label: "normal".into(),
                                         load1: 0.5,
                                         psi_cpu_pct: None,
                                         run_liveness: vec![],
                                         slice_mem_supported: false,
-                                    },
+                                    }),
                                 },
                                 PendingOp::ProbeContainerVm => WireKind::ContainerVmProbed {
                                     op: *op,
@@ -540,7 +543,7 @@ proptest! {
                             &mut state,
                             WireKind::Sampled {
                                 op,
-                                sample: MachineSample {
+                                sample: Box::new(MachineSample {
                                     dt_ms: 1_000,
                                     busy_mc,
                                     ours_mc,
@@ -551,6 +554,9 @@ proptest! {
                                     container_vm_mem_mb: sample_vm_mb,
                                     daemon_mem_mb: None,
                                         daemon_anon_mb: None,
+                                        swap_used_bytes: None,
+                                        swap_in_bytes_per_sec: None,
+                                        swap_out_bytes_per_sec: None,
                                     mem_pressure,
                                     pressure_label: if mem_pressure {
                                         "warn".into()
@@ -561,7 +567,7 @@ proptest! {
                                     psi_cpu_pct: None,
                                     run_liveness: vec![],
                                     slice_mem_supported: false,
-                                },
+                                }),
                             },
                             10,
                         );

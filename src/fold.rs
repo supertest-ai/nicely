@@ -882,6 +882,9 @@ mod tests {
             container_reserved_mb: None,
             container_vm_mem_mb: None,
             daemon_anon_mb: None,
+            swap_used_bytes: None,
+            swap_in_bytes_per_sec: None,
+            swap_out_bytes_per_sec: None,
             load1: 1.0,
             psi_cpu_pct: Some(0.0),
             pressure: "psi 0.00%".into(),
@@ -1401,5 +1404,38 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!((rows[0].cause["cpu"] - 0.5).abs() < 1e-9);
         assert!((rows[0].cause["mem"] - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fold_accepts_legacy_and_swap_telemetry_sample_lines_identically() {
+        let t0 = 9_000 * MINUTE_MS;
+        let legacy = serde_json::json!({
+            "kind": "sample", "t": t0 + 10_000,
+            "cpus_nominal": 8, "cpus_pool": 8, "cpus_granted": 2,
+            "cores_busy": 2.0, "cores_ours": 2.0,
+            "mem_budget_mb": 16_000, "mem_reserved_mb": 4_000, "mem_avail_mb": 12_000,
+            "load1": 1.0, "pressure": "normal", "mem_backstop": false,
+            "running": 1, "queued": 0
+        });
+        let with_swap = serde_json::json!({
+            "kind": "sample", "t": t0 + 20_000,
+            "cpus_nominal": 8, "cpus_pool": 8, "cpus_granted": 2,
+            "cores_busy": 2.0, "cores_ours": 2.0,
+            "mem_budget_mb": 16_000, "mem_reserved_mb": 4_000, "mem_avail_mb": 12_000,
+            "swap_used_bytes": 536_870_912u64,
+            "swap_in_bytes_per_sec": 8192.0,
+            "swap_out_bytes_per_sec": 0.0,
+            "load1": 1.0, "pressure": "normal", "mem_backstop": false,
+            "running": 1, "queued": 0
+        });
+        let mut fold = FoldState::unbounded();
+        for line in [&legacy, &with_swap] {
+            let rec: EventRecord = serde_json::from_value(line.clone()).unwrap();
+            fold.fold_record(&rec);
+        }
+        assert_eq!(fold.skipped_lines(), 0);
+        let rows = fold.minute_rows();
+        assert_eq!(rows.len(), 1);
+        assert!((rows[0].mem_booked - 0.25).abs() < 1e-9);
     }
 }

@@ -482,7 +482,7 @@ pub fn project_wire(
         WireKind::Signal { .. } => out.push(DomainFact::Signal),
         WireKind::Sampled { op, sample } => out.push(DomainFact::MachineSampled {
             op: *op,
-            sample: Box::new(sample.clone()),
+            sample: sample.clone(),
         }),
         WireKind::ContainerVmProbed { op, vm_mem_mb } => out.push(DomainFact::ContainerVmProbed {
             op: *op,

@@ -514,73 +514,12 @@ pub fn convert_events_jsonl_to_trace(
             ));
             timeline.push((end_wall, 5, WireKind::ConnClosed { conn: cid }));
         } else if kind == "sample" {
-            let busy_mc = (ev
-                .v
-                .get("cores_busy")
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.0)
-                * 1000.0)
-                .round()
-                .max(0.0) as u64;
-            let ours_mc = (ev
-                .v
-                .get("cores_ours")
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.0)
-                * 1000.0)
-                .round()
-                .max(0.0) as u64;
-            let yielding_mc = (ev
-                .v
-                .get("cores_yielding")
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.0)
-                * 1000.0)
-                .round()
-                .max(0.0) as u64;
-            let mem_avail_mb =
-                ev.v.get("mem_avail_mb")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(mem_budget as u64) as usize;
-            let mem_pressure =
-                ev.v.get("mem_backstop")
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(false);
-            let load1 = ev.v.get("load1").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            let psi_cpu_pct = ev.v.get("psi_cpu_pct").and_then(|x| x.as_f64());
-            let pressure_label =
-                ev.v.get("pressure")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("normal")
-                    .to_string();
-
             timeline.push((
                 ev.t,
                 6,
                 WireKind::Sampled {
                     op: OpId(0),
-                    sample: MachineSample {
-                        dt_ms: 1000,
-                        busy_mc,
-                        ours_mc,
-                        yielding_mc,
-                        per_root: Vec::new(),
-                        mem_avail_mb,
-                        mem_ceiling_mb,
-                        container_vm_mem_mb: ev
-                            .v
-                            .get("container_vm_mem_mb")
-                            .and_then(|x| x.as_u64())
-                            .map(|x| x as usize),
-                        daemon_mem_mb: None,
-                        daemon_anon_mb: ev.v.get("daemon_anon_mb").and_then(|x| x.as_u64()),
-                        mem_pressure,
-                        pressure_label,
-                        load1,
-                        psi_cpu_pct,
-                        run_liveness: Vec::new(),
-                        slice_mem_supported: false,
-                    },
+                    sample: Box::new(sample_from_event_json(&ev.v, mem_budget, mem_ceiling_mb)),
                 },
             ));
         }
@@ -588,6 +527,57 @@ pub fn convert_events_jsonl_to_trace(
 
     let (header, packets) = number_packets(header, timeline, base_wall);
     Ok((header, packets, recorded_task_truth))
+}
+
+/// Reconstructs a `MachineSample` from a logged `"sample"` event JSON object.
+fn sample_from_event_json(
+    v: &serde_json::Value,
+    mem_budget: usize,
+    mem_ceiling_mb: Option<usize>,
+) -> MachineSample {
+    let mc = |key: &str| {
+        (v.get(key).and_then(|x| x.as_f64()).unwrap_or(0.0) * 1000.0)
+            .round()
+            .max(0.0) as u64
+    };
+    MachineSample {
+        dt_ms: 1000,
+        busy_mc: mc("cores_busy"),
+        ours_mc: mc("cores_ours"),
+        yielding_mc: mc("cores_yielding"),
+        per_root: Vec::new(),
+        mem_avail_mb: v
+            .get("mem_avail_mb")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(mem_budget as u64) as usize,
+        mem_ceiling_mb,
+        container_vm_mem_mb: v
+            .get("container_vm_mem_mb")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as usize),
+        daemon_mem_mb: None,
+        daemon_anon_mb: v.get("daemon_anon_mb").and_then(|x| x.as_u64()),
+        swap_used_bytes: v.get("swap_used_bytes").and_then(|x| x.as_u64()),
+        swap_in_bytes_per_sec: crate::engine::wire::sanitize_non_neg_rate(
+            v.get("swap_in_bytes_per_sec").and_then(|x| x.as_f64()),
+        ),
+        swap_out_bytes_per_sec: crate::engine::wire::sanitize_non_neg_rate(
+            v.get("swap_out_bytes_per_sec").and_then(|x| x.as_f64()),
+        ),
+        mem_pressure: v
+            .get("mem_backstop")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        pressure_label: v
+            .get("pressure")
+            .and_then(|x| x.as_str())
+            .unwrap_or("normal")
+            .to_string(),
+        load1: v.get("load1").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        psi_cpu_pct: v.get("psi_cpu_pct").and_then(|x| x.as_f64()),
+        run_liveness: Vec::new(),
+        slice_mem_supported: false,
+    }
 }
 
 /// Sorts the reconstructed timeline and numbers it, normalizing so `mono_ms` starts at 0.
@@ -1246,6 +1236,104 @@ mod tests {
                 ("tagged".into(), vec![kv("job", "7"), kv("pr", "12")]),
                 ("bad".into(), vec![]),
             ]
+        );
+    }
+
+    #[test]
+    fn replay_preserves_optional_swap_telemetry_and_accepts_legacy_sample_and_input_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ev_path = dir.path().join("events-2026-12.jsonl");
+        let lines = [
+            serde_json::json!({
+                "t": 1_700_000_000_000u64, "kind": "sample",
+                "cpus_nominal": 4, "cpus_pool": 4, "mem_budget_mb": 8000,
+                "cores_busy": 0.5, "cores_ours": 0.0, "cores_yielding": 0.0,
+                "mem_avail_mb": 6000, "mem_backstop": false, "load1": 0.5, "pressure": "normal"
+            }),
+            serde_json::json!({
+                "t": 1_700_000_010_000u64, "kind": "sample",
+                "cpus_nominal": 4, "cpus_pool": 4, "mem_budget_mb": 8000,
+                "cores_busy": 0.5, "cores_ours": 0.0, "cores_yielding": 0.0,
+                "mem_avail_mb": 6000, "mem_backstop": false, "load1": 0.5, "pressure": "normal",
+                "swap_used_bytes": 1_048_576u64
+            }),
+            serde_json::json!({
+                "t": 1_700_000_020_000u64, "kind": "sample",
+                "cpus_nominal": 4, "cpus_pool": 4, "mem_budget_mb": 8000,
+                "cores_busy": 0.5, "cores_ours": 0.0, "cores_yielding": 0.0,
+                "mem_avail_mb": 6000, "mem_backstop": false, "load1": 0.5, "pressure": "normal",
+                "swap_used_bytes": 2_097_152u64,
+                "swap_in_bytes_per_sec": 4096.0,
+                "swap_out_bytes_per_sec": -10.0
+            }),
+        ];
+        std::fs::write(
+            &ev_path,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        let (_, packets, _) = convert_events_jsonl_to_trace(&ev_path, None).unwrap();
+        let swaps: Vec<(Option<u64>, Option<f64>, Option<f64>)> = packets
+            .iter()
+            .filter_map(|p| match &p.kind {
+                WireKind::Sampled { sample, .. } => Some((
+                    sample.swap_used_bytes,
+                    sample.swap_in_bytes_per_sec,
+                    sample.swap_out_bytes_per_sec,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            swaps,
+            vec![
+                (None, None, None),
+                (Some(1_048_576), None, None),
+                (Some(2_097_152), Some(4096.0), None),
+            ]
+        );
+        let ev_report = replay_events_file(&ev_path, None).unwrap();
+        assert!(ev_report.deterministic && ev_report.invariant_violations.is_empty());
+
+        // Legacy inputs-*.jsonl whose `sampled` packet omits swap_* fields still replays cleanly.
+        let cfg = EngineConfig::new(4, 8000);
+        let header = ServerStartHeader {
+            trace_schema_version: TRACE_SCHEMA_VERSION,
+            scheduler_version: "0.11.2".into(),
+            charge_rule: cfg.charge_rule,
+            start_wall_ms: 1_700_000_000_000,
+            config: cfg,
+        };
+        let legacy_pkt = serde_json::json!({
+            "seq": 1, "batch_id": 1, "mono_ms": 1000, "wall_ms": 1_700_000_001_000u64,
+            "kind": {
+                "type": "sampled",
+                "op": 1,
+                "sample": {
+                    "dt_ms": 1000, "busy_mc": 0, "ours_mc": 0, "yielding_mc": 0,
+                    "per_root": [], "mem_avail_mb": 6000, "mem_pressure": false,
+                    "pressure_label": "normal", "load1": 0.2, "psi_cpu_pct": null,
+                    "run_liveness": []
+                }
+            }
+        });
+        let in_path = dir.path().join("inputs-legacy.jsonl");
+        std::fs::write(
+            &in_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&header).unwrap(),
+                legacy_pkt
+            ),
+        )
+        .unwrap();
+        let in_report = replay_inputs_file(&in_path).unwrap();
+        assert!(
+            in_report.deterministic
+                && in_report.malformed_lines == 0
+                && in_report.invariant_violations.is_empty(),
+            "{in_report:?}"
         );
     }
 }

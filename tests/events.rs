@@ -642,6 +642,24 @@ fn the_machine_is_sampled_when_the_server_starts() {
     assert_eq!(s["pool_reason"], "nominal", "{s}");
     assert!(s.get("cores_competing_ema").is_some(), "{s}");
     assert!(s.get("pool_dwell").is_some(), "{s}");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // Startup sample carries swap_used_bytes when readable, and omits swap I/O rates (no fake 0).
+        assert!(s["swap_used_bytes"].as_u64().is_some(), "{s}");
+        assert!(s.get("swap_in_bytes_per_sec").is_none(), "{s}");
+        assert!(s.get("swap_out_bytes_per_sec").is_none(), "{s}");
+        // Once the second 1 s sampler tick settles, status --json carries finite non-negative rates.
+        until(30, "swap rates in status --json", || {
+            let st = e.status();
+            st["swap_used_bytes"].as_u64().is_some()
+                && st["swap_in_bytes_per_sec"]
+                    .as_f64()
+                    .is_some_and(|v| v.is_finite() && v >= 0.0)
+                && st["swap_out_bytes_per_sec"]
+                    .as_f64()
+                    .is_some_and(|v| v.is_finite() && v >= 0.0)
+        });
+    }
 }
 
 #[test]
