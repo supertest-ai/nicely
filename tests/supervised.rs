@@ -17,6 +17,9 @@ fn proto(sock: &Path) -> u64 {
         .unwrap()
 }
 
+#[path = "support/reap.rs"]
+mod reap;
+
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
@@ -27,6 +30,7 @@ const TASK: &[&str] = &["--cpus", "1..8", "--", "sh", "-c", "echo {cpus}"];
 struct Env {
     dir: PathBuf,
     servers: Vec<Child>,
+    reaper: reap::Reaper,
 }
 
 impl Env {
@@ -39,6 +43,7 @@ impl Env {
         Env {
             dir,
             servers: Vec::new(),
+            reaper: reap::Reaper::new(),
         }
     }
 
@@ -64,6 +69,7 @@ impl Env {
             .env_remove("NICELY_HANDOFF")
             .env_remove("NICELY_TEST_VERSION")
             .current_dir(&self.dir);
+        self.reaper.adopt(&mut c);
         c
     }
 
