@@ -632,6 +632,8 @@ fn a_task_killed_over_its_memory_cap_is_recorded_as_an_oom() {
 
 #[test]
 fn the_machine_is_sampled_when_the_server_starts() {
+    // 1. Default fixed test machine (no swap override): swap counters are unavailable, so all
+    //    swap fields stay omitted (no fake zeros, no host dependence).
     let e = Env::new("sample", &["--pool", "3"]);
     until(30, "a sample", || !e.records("sample").is_empty());
     let s = &e.records("sample")[0];
@@ -642,24 +644,46 @@ fn the_machine_is_sampled_when_the_server_starts() {
     assert_eq!(s["pool_reason"], "nominal", "{s}");
     assert!(s.get("cores_competing_ema").is_some(), "{s}");
     assert!(s.get("pool_dwell").is_some(), "{s}");
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        // Startup sample carries swap_used_bytes when readable, and omits swap I/O rates (no fake 0).
-        assert!(s["swap_used_bytes"].as_u64().is_some(), "{s}");
-        assert!(s.get("swap_in_bytes_per_sec").is_none(), "{s}");
-        assert!(s.get("swap_out_bytes_per_sec").is_none(), "{s}");
-        // Once the second 1 s sampler tick settles, status --json carries finite non-negative rates.
-        until(30, "swap rates in status --json", || {
-            let st = e.status();
-            st["swap_used_bytes"].as_u64().is_some()
-                && st["swap_in_bytes_per_sec"]
-                    .as_f64()
-                    .is_some_and(|v| v.is_finite() && v >= 0.0)
-                && st["swap_out_bytes_per_sec"]
-                    .as_f64()
-                    .is_some_and(|v| v.is_finite() && v >= 0.0)
-        });
-    }
+    assert!(s.get("swap_used_bytes").is_none(), "{s}");
+    assert!(s.get("swap_in_bytes_per_sec").is_none(), "{s}");
+    assert!(s.get("swap_out_bytes_per_sec").is_none(), "{s}");
+    let st_unavail = e.status();
+    assert_eq!(st_unavail["schema"], 5, "{st_unavail}");
+    assert!(st_unavail.get("swap_used_bytes").is_none(), "{st_unavail}");
+    assert!(
+        st_unavail.get("swap_in_bytes_per_sec").is_none(),
+        "{st_unavail}"
+    );
+    assert!(
+        st_unavail.get("swap_out_bytes_per_sec").is_none(),
+        "{st_unavail}"
+    );
+    drop(e);
+
+    // 2. Deterministic fixed test machine with pinned swap counters: startup sample carries
+    //    swap_used_bytes and omits rates; the next sampler tick emits finite non-negative rates.
+    let e_swap = Env::new_with_env(
+        "sample-swap",
+        &["--pool", "3"],
+        &[(
+            "NICELY_TEST_MACHINE",
+            "cpus=8,mem_avail=16000,swap_used_bytes=1048576",
+        )],
+    );
+    until(30, "a swap startup sample", || {
+        !e_swap.records("sample").is_empty()
+    });
+    let s_swap = &e_swap.records("sample")[0];
+    assert_eq!(s_swap["swap_used_bytes"], 1_048_576, "{s_swap}");
+    assert!(s_swap.get("swap_in_bytes_per_sec").is_none(), "{s_swap}");
+    assert!(s_swap.get("swap_out_bytes_per_sec").is_none(), "{s_swap}");
+    until(30, "deterministic swap rates in status --json", || {
+        let st = e_swap.status();
+        st["schema"] == 5
+            && st["swap_used_bytes"] == 1_048_576
+            && st["swap_in_bytes_per_sec"] == 0.0
+            && st["swap_out_bytes_per_sec"] == 0.0
+    });
 }
 
 #[test]

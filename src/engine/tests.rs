@@ -10548,21 +10548,21 @@ fn a_req_without_its_protocol_is_refused_naming_the_minimum_nicely_run() {
 
 #[test]
 fn swap_telemetry_flows_to_samples_and_status_without_affecting_pressure_or_scheduling() {
-    use crate::engine::effect::{build_http_status, build_sample_record, build_snapshot};
+    use crate::engine::effect::{build_http_status, build_snapshot};
     use crate::engine::schedule::SchedulePlan;
 
     let mut cfg = EngineConfig::new(4, 8_000);
     cfg.feedback = true;
-    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut state = EngineState::new(cfg, 1_700_000_000_000);
     let mut seq = 0u64;
 
-    let push_sample = |s: &mut EngineState,
+    let push_sample = |state: &mut EngineState,
                        seq: &mut u64,
                        t_offset_ms: u64,
                        used: Option<u64>,
                        in_bps: Option<f64>,
                        out_bps: Option<f64>| {
-        let tick = send_at(s, seq, t_offset_ms, WireKind::Tick);
+        let tick = send_at(state, seq, t_offset_ms, WireKind::Tick);
         let op = tick
             .iter()
             .find_map(|e| match e {
@@ -10571,7 +10571,7 @@ fn swap_telemetry_flows_to_samples_and_status_without_affecting_pressure_or_sche
             })
             .expect("tick requests SampleMachine");
         send_at(
-            s,
+            state,
             seq,
             t_offset_ms + 10,
             WireKind::Sampled {
@@ -10601,50 +10601,57 @@ fn swap_telemetry_flows_to_samples_and_status_without_affecting_pressure_or_sche
         )
     };
 
-    // 1. Startup sample: swap_used_bytes present, rates omitted (never null or fake 0.0).
-    let eff1 = push_sample(&mut s, &mut seq, 1_000, Some(536_870_912), None, None);
-    let sr1 = eff1
-        .iter()
-        .find_map(|e| match e {
-            Effect::Record { record } => match record.as_ref() {
-                EventRecord::Sample(sr) => Some(serde_json::to_value(sr).unwrap()),
+    let sample_record_json = |effects: &[Effect]| {
+        effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::Sample(record) => Some(serde_json::to_value(record).unwrap()),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        })
-        .expect("startup sample record");
-    let snap1 = serde_json::to_value(build_snapshot(&s.world, &SchedulePlan::default())).unwrap();
-    let http1 = serde_json::to_value(build_http_status(&s.world, "host")).unwrap();
-    for view in [&sr1, &snap1, &http1] {
+            })
+            .expect("expected emitted sample record")
+    };
+
+    // 1. Startup sample: swap_used_bytes present, rates omitted (never null or fake 0.0).
+    let startup_effects = push_sample(&mut state, &mut seq, 1_000, Some(536_870_912), None, None);
+    let sample_1 = sample_record_json(&startup_effects);
+    let snap_1 =
+        serde_json::to_value(build_snapshot(&state.world, &SchedulePlan::default())).unwrap();
+    let http_1 = serde_json::to_value(build_http_status(&state.world, "host")).unwrap();
+    assert_eq!(snap_1["schema"], 5, "{snap_1}");
+    for view in [&sample_1, &snap_1, &http_1] {
         assert_eq!(view["swap_used_bytes"], 536_870_912, "{view}");
         assert!(view.get("swap_in_bytes_per_sec").is_none(), "{view}");
         assert!(view.get("swap_out_bytes_per_sec").is_none(), "{view}");
     }
 
     // 2. Heavy swap usage and I/O rates flow through without tripping backstop or blocking grants.
-    let _ = push_sample(
-        &mut s,
+    let active_effects = push_sample(
+        &mut state,
         &mut seq,
         12_000,
         Some(8_589_934_592),
         Some(12_582_912.0),
         Some(25_165_824.0),
     );
-    let sr2 = serde_json::to_value(build_sample_record(&s.world)).unwrap();
-    let snap2 = serde_json::to_value(build_snapshot(&s.world, &SchedulePlan::default())).unwrap();
-    let http2 = serde_json::to_value(build_http_status(&s.world, "host")).unwrap();
-    for view in [&sr2, &snap2, &http2] {
+    let sample_2 = sample_record_json(&active_effects);
+    let snap_2 =
+        serde_json::to_value(build_snapshot(&state.world, &SchedulePlan::default())).unwrap();
+    let http_2 = serde_json::to_value(build_http_status(&state.world, "host")).unwrap();
+    for view in [&sample_2, &snap_2, &http_2] {
         assert_eq!(view["swap_used_bytes"], 8_589_934_592u64, "{view}");
         assert_eq!(view["swap_in_bytes_per_sec"], 12_582_912.0, "{view}");
         assert_eq!(view["swap_out_bytes_per_sec"], 25_165_824.0, "{view}");
         assert_eq!(view["mem_backstop"], false, "{view}");
     }
-    assert_eq!(s.world.pool_cpus, 4);
-    let granted = request(
-        &mut s,
+    assert_eq!(state.world.pool_cpus, 4);
+    let granted = request_at(
+        &mut state,
         &mut seq,
+        12_020,
         ConnId(1),
-        None,
         want_frame_mem(2, 4, PriorityClass::Gate, 1_000),
     );
     assert!(
@@ -10652,19 +10659,23 @@ fn swap_telemetry_flows_to_samples_and_status_without_affecting_pressure_or_sche
         "swap telemetry must never block scheduling or alter pressure backstop"
     );
 
-    // 3. Unavailable / non-finite / negative swap rates are omitted rather than null or fake zeros.
-    let _ = push_sample(
-        &mut s,
+    // 3. Unavailable / non-finite / negative swap values clear previous state and omit all keys.
+    let cleared_effects = push_sample(
+        &mut state,
         &mut seq,
         24_000,
         None,
-        Some(f64::NAN),
+        Some(f64::INFINITY),
         Some(-1024.0),
     );
-    let sr3 = serde_json::to_value(build_sample_record(&s.world)).unwrap();
-    let snap3 = serde_json::to_value(build_snapshot(&s.world, &SchedulePlan::default())).unwrap();
-    let http3 = serde_json::to_value(build_http_status(&s.world, "host")).unwrap();
-    for view in [&sr3, &snap3, &http3] {
+    assert_eq!(state.world.machine.swap_used_bytes, None);
+    assert_eq!(state.world.machine.swap_in_bytes_per_sec, None);
+    assert_eq!(state.world.machine.swap_out_bytes_per_sec, None);
+    let sample_3 = sample_record_json(&cleared_effects);
+    let snap_3 =
+        serde_json::to_value(build_snapshot(&state.world, &SchedulePlan::default())).unwrap();
+    let http_3 = serde_json::to_value(build_http_status(&state.world, "host")).unwrap();
+    for view in [&sample_3, &snap_3, &http_3] {
         assert!(view.get("swap_used_bytes").is_none(), "{view}");
         assert!(view.get("swap_in_bytes_per_sec").is_none(), "{view}");
         assert!(view.get("swap_out_bytes_per_sec").is_none(), "{view}");

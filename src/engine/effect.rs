@@ -380,15 +380,15 @@ pub struct SampleRecord {
     /// configured or default Linux daemon cgroups (absent on macOS or when unreadable). Local only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_anon_mb: Option<u64>,
-    /// Current OS swap space used in bytes (`None` when unavailable). Telemetry only.
+    /// Current host swap space used (bytes), omitted when unavailable. Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_used_bytes: Option<u64>,
-    /// OS swap-in rate over the last sample interval in bytes/s (`None` on startup, reset,
-    /// non-positive elapsed time, or unavailable counters). Telemetry only.
+    /// Host swap-in rate over the last sample interval (bytes/s); omitted on startup, counter
+    /// reset, non-positive elapsed time, or unavailable counters. Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_in_bytes_per_sec: Option<f64>,
-    /// OS swap-out rate over the last sample interval in bytes/s (`None` on startup, reset,
-    /// non-positive elapsed time, or unavailable counters). Telemetry only.
+    /// Host swap-out rate over the last sample interval (bytes/s); omitted under the same rules
+    /// as `swap_in_bytes_per_sec`. Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_out_bytes_per_sec: Option<f64>,
     #[serde(default)]

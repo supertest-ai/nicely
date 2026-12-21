@@ -171,7 +171,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
     let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
         container_status_fields(w);
     Snapshot {
-        schema: 4,
+        schema: 5,
         t: w.now_wall_ms,
         sched: w.config.sched.as_str().to_string(),
         nominal: w.config.cpus_nominal,
@@ -316,12 +316,8 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
         container_vm_mem_mb,
         daemon_anon_mb: w.machine.daemon_anon_mb,
         swap_used_bytes: w.machine.swap_used_bytes,
-        swap_in_bytes_per_sec: crate::engine::wire::sanitize_non_neg_rate(
-            w.machine.swap_in_bytes_per_sec,
-        ),
-        swap_out_bytes_per_sec: crate::engine::wire::sanitize_non_neg_rate(
-            w.machine.swap_out_bytes_per_sec,
-        ),
+        swap_in_bytes_per_sec: w.machine.swap_in_bytes_per_sec,
+        swap_out_bytes_per_sec: w.machine.swap_out_bytes_per_sec,
         mem_pressure: w.machine.pressure_label.clone(),
         mem_backstop: w.machine.mem_pressure,
         running,

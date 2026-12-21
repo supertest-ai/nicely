@@ -531,50 +531,53 @@ pub fn convert_events_jsonl_to_trace(
 
 /// Reconstructs a `MachineSample` from a logged `"sample"` event JSON object.
 fn sample_from_event_json(
-    v: &serde_json::Value,
+    sample_json: &serde_json::Value,
     mem_budget: usize,
     mem_ceiling_mb: Option<usize>,
 ) -> MachineSample {
-    let mc = |key: &str| {
-        (v.get(key).and_then(|x| x.as_f64()).unwrap_or(0.0) * 1000.0)
+    let cores_to_mc = |key: &str| {
+        (sample_json.get(key).and_then(|x| x.as_f64()).unwrap_or(0.0) * 1000.0)
             .round()
             .max(0.0) as u64
     };
     MachineSample {
         dt_ms: 1000,
-        busy_mc: mc("cores_busy"),
-        ours_mc: mc("cores_ours"),
-        yielding_mc: mc("cores_yielding"),
+        busy_mc: cores_to_mc("cores_busy"),
+        ours_mc: cores_to_mc("cores_ours"),
+        yielding_mc: cores_to_mc("cores_yielding"),
         per_root: Vec::new(),
-        mem_avail_mb: v
+        mem_avail_mb: sample_json
             .get("mem_avail_mb")
             .and_then(|x| x.as_u64())
             .unwrap_or(mem_budget as u64) as usize,
         mem_ceiling_mb,
-        container_vm_mem_mb: v
+        container_vm_mem_mb: sample_json
             .get("container_vm_mem_mb")
             .and_then(|x| x.as_u64())
             .map(|x| x as usize),
         daemon_mem_mb: None,
-        daemon_anon_mb: v.get("daemon_anon_mb").and_then(|x| x.as_u64()),
-        swap_used_bytes: v.get("swap_used_bytes").and_then(|x| x.as_u64()),
-        swap_in_bytes_per_sec: crate::engine::wire::sanitize_non_neg_rate(
-            v.get("swap_in_bytes_per_sec").and_then(|x| x.as_f64()),
-        ),
-        swap_out_bytes_per_sec: crate::engine::wire::sanitize_non_neg_rate(
-            v.get("swap_out_bytes_per_sec").and_then(|x| x.as_f64()),
-        ),
-        mem_pressure: v
+        daemon_anon_mb: sample_json.get("daemon_anon_mb").and_then(|x| x.as_u64()),
+        swap_used_bytes: sample_json.get("swap_used_bytes").and_then(|x| x.as_u64()),
+        swap_in_bytes_per_sec: sample_json
+            .get("swap_in_bytes_per_sec")
+            .and_then(|x| x.as_f64()),
+        swap_out_bytes_per_sec: sample_json
+            .get("swap_out_bytes_per_sec")
+            .and_then(|x| x.as_f64()),
+        mem_pressure: sample_json
             .get("mem_backstop")
             .and_then(|x| x.as_bool())
             .unwrap_or(false),
-        pressure_label: v
+        pressure_label: sample_json
             .get("pressure")
             .and_then(|x| x.as_str())
             .unwrap_or("normal")
             .to_string(),
-        load1: v.get("load1").and_then(|x| x.as_f64()).unwrap_or(0.0),
-        psi_cpu_pct: v.get("psi_cpu_pct").and_then(|x| x.as_f64()),
+        load1: sample_json
+            .get("load1")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0),
+        psi_cpu_pct: sample_json.get("psi_cpu_pct").and_then(|x| x.as_f64()),
         run_liveness: Vec::new(),
         slice_mem_supported: false,
     }
@@ -1273,7 +1276,7 @@ mod tests {
         )
         .unwrap();
 
-        let (_, packets, _) = convert_events_jsonl_to_trace(&ev_path, None).unwrap();
+        let (header, packets, _) = convert_events_jsonl_to_trace(&ev_path, None).unwrap();
         let swaps: Vec<(Option<u64>, Option<f64>, Option<f64>)> = packets
             .iter()
             .filter_map(|p| match &p.kind {
@@ -1287,6 +1290,35 @@ mod tests {
             .collect();
         assert_eq!(
             swaps,
+            vec![
+                (None, None, None),
+                (Some(1_048_576), None, None),
+                (Some(2_097_152), Some(4096.0), Some(-10.0)),
+            ]
+        );
+        // Engine boundary sanitizes negative swap rates when replaying synthetic sample packets.
+        let (effs, _) = run_checked_replay(
+            EngineState::from_header(&header),
+            &packets,
+            true,
+            &HashMap::new(),
+        );
+        let replayed_swaps: Vec<(Option<u64>, Option<f64>, Option<f64>)> = effs
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Record { record } => match record.as_ref() {
+                    crate::engine::effect::EventRecord::Sample(sr) => Some((
+                        sr.swap_used_bytes,
+                        sr.swap_in_bytes_per_sec,
+                        sr.swap_out_bytes_per_sec,
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            replayed_swaps,
             vec![
                 (None, None, None),
                 (Some(1_048_576), None, None),

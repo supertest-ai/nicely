@@ -11,11 +11,16 @@
 //! time, or unavailable counters rather than emitting fake zeros.
 use std::time::Instant;
 
+use crate::machine;
+
 /// Sanitized optional swap telemetry emitted on a machine sample.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SwapTelemetry {
+    /// Current host swap space used (bytes), when readable.
     pub used_bytes: Option<u64>,
+    /// Host swap-in rate over the sample interval (bytes/s), when computable.
     pub in_bytes_per_sec: Option<f64>,
+    /// Host swap-out rate over the sample interval (bytes/s), when computable.
     pub out_bytes_per_sec: Option<f64>,
 }
 
@@ -46,14 +51,19 @@ pub struct SwapSampler {
 }
 
 impl SwapSampler {
+    /// Creates a sampler with no prior counter baseline so the first sample omits swap I/O rates.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Reads native OS swap counters at `Instant::now()` and returns telemetry for the interval.
+    /// Reads swap counters at `Instant::now()` and returns telemetry for the interval.
+    /// Under `NICELY_TEST_MACHINE`, uses deterministic test-machine counters instead of host OS calls.
     pub fn sample(&mut self) -> SwapTelemetry {
         let now = Instant::now();
-        let reading = read_os_swap();
+        let reading = match machine::fixed() {
+            Some(fixed) => fixed_machine_swap_reading(fixed.swap_used_bytes),
+            None => read_os_swap(),
+        };
         self.sample_with_reading(now, reading)
     }
 
@@ -79,6 +89,18 @@ impl SwapSampler {
     }
 }
 
+fn fixed_machine_swap_reading(swap_used_bytes: Option<u64>) -> RawSwapReading {
+    match swap_used_bytes {
+        Some(used_bytes) => RawSwapReading {
+            used_bytes: Some(used_bytes),
+            swap_in_pages: Some(0),
+            swap_out_pages: Some(0),
+            page_size_bytes: Some(4_096),
+        },
+        None => RawSwapReading::default(),
+    }
+}
+
 fn step_counter(
     prev: &mut Option<PrevCounter>,
     now: Instant,
@@ -90,21 +112,21 @@ fn step_counter(
         return None;
     };
     let prev_sample = prev.replace(PrevCounter { at: now, pages })?;
-    let page_size = page_size_bytes.filter(|&ps| ps > 0)?;
-    let dt = now.checked_duration_since(prev_sample.at)?;
-    if dt.is_zero() {
+    let page_size = page_size_bytes.filter(|&size| size > 0)?;
+    let elapsed = now.checked_duration_since(prev_sample.at)?;
+    if elapsed.is_zero() {
         return None;
     }
     let delta_pages = pages.checked_sub(prev_sample.pages)?;
     let delta_bytes = u128::from(delta_pages).checked_mul(u128::from(page_size))?;
-    let rate = (delta_bytes as f64) / dt.as_secs_f64();
+    let rate = (delta_bytes as f64) / elapsed.as_secs_f64();
     (rate.is_finite() && rate >= 0.0).then_some(rate)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn os_page_size_bytes() -> Option<u64> {
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    u64::try_from(size).ok().filter(|&n| n > 0)
+    u64::try_from(size).ok().filter(|&bytes| bytes > 0)
 }
 
 /// Parses Linux `/proc/meminfo` and returns `(SwapTotal - SwapFree) * 1024` bytes.
@@ -121,11 +143,11 @@ pub fn parse_linux_meminfo_swap_used_bytes(text: &str) -> Option<u64> {
             continue;
         };
         let mut parts = rest.split_whitespace();
-        let val = parts.next()?.parse::<u64>().ok()?;
+        let value_kib = parts.next()?.parse::<u64>().ok()?;
         if parts.next() != Some("kB") || parts.next().is_some() {
             return None;
         }
-        *slot = Some(val);
+        *slot = Some(value_kib);
     }
     total_kib?.checked_sub(free_kib?)?.checked_mul(1024)
 }
@@ -148,7 +170,7 @@ pub fn parse_linux_vmstat_swap_pages(text: &str) -> (Option<u64>, Option<u64>) {
         *slot = parts
             .next()
             .filter(|_| parts.next().is_none())
-            .and_then(|v| v.parse::<u64>().ok());
+            .and_then(|value| value.parse::<u64>().ok());
     }
     (pswpin, pswpout)
 }
@@ -159,10 +181,10 @@ pub fn read_os_swap() -> RawSwapReading {
     {
         let used_bytes = std::fs::read_to_string("/proc/meminfo")
             .ok()
-            .and_then(|s| parse_linux_meminfo_swap_used_bytes(&s));
+            .and_then(|text| parse_linux_meminfo_swap_used_bytes(&text));
         let (swap_in_pages, swap_out_pages) = std::fs::read_to_string("/proc/vmstat")
             .ok()
-            .map(|s| parse_linux_vmstat_swap_pages(&s))
+            .map(|text| parse_linux_vmstat_swap_pages(&text))
             .unwrap_or((None, None));
         RawSwapReading {
             used_bytes,
@@ -200,7 +222,7 @@ fn read_os_swap_macos() -> RawSwapReading {
 
     let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = libc::HOST_VM_INFO64_COUNT;
-    let rc = unsafe {
+    let status = unsafe {
         libc::host_statistics64(
             libc::mach_host_self(),
             libc::HOST_VM_INFO64,
@@ -211,7 +233,8 @@ fn read_os_swap_macos() -> RawSwapReading {
     let min_bytes =
         std::mem::offset_of!(libc::vm_statistics64, swapouts) + std::mem::size_of::<u64>();
     let got_bytes = (count as usize).saturating_mul(std::mem::size_of::<libc::integer_t>());
-    let (swap_in_pages, swap_out_pages) = if rc == libc::KERN_SUCCESS && got_bytes >= min_bytes {
+    let (swap_in_pages, swap_out_pages) = if status == libc::KERN_SUCCESS && got_bytes >= min_bytes
+    {
         (Some(vm.swapins), Some(vm.swapouts))
     } else {
         (None, None)
@@ -302,7 +325,7 @@ pswpout 16844232
         let t0 = Instant::now();
 
         // First sample: gauge is reported, rates are omitted (startup, no baseline).
-        let s0 = sampler.sample_with_reading(
+        let startup = sampler.sample_with_reading(
             t0,
             RawSwapReading {
                 used_bytes: Some(512 * 1024 * 1024),
@@ -311,14 +334,14 @@ pswpout 16844232
                 page_size_bytes: Some(16_384),
             },
         );
-        assert_eq!(s0.used_bytes, Some(512 * 1024 * 1024));
-        assert_eq!(s0.in_bytes_per_sec, None);
-        assert_eq!(s0.out_bytes_per_sec, None);
+        assert_eq!(startup.used_bytes, Some(512 * 1024 * 1024));
+        assert_eq!(startup.in_bytes_per_sec, None);
+        assert_eq!(startup.out_bytes_per_sec, None);
 
         // Second sample after 2.0s with 16 KiB pages (Apple Silicon / ARM64):
         // +10 pages in = 163_840 B / 2 s = 81_920 B/s; +0 pages out = true 0.0 B/s.
         let t1 = t0 + Duration::from_secs(2);
-        let s1 = sampler.sample_with_reading(
+        let second = sampler.sample_with_reading(
             t1,
             RawSwapReading {
                 used_bytes: Some(512 * 1024 * 1024),
@@ -327,14 +350,14 @@ pswpout 16844232
                 page_size_bytes: Some(16_384),
             },
         );
-        assert_eq!(s1.used_bytes, Some(512 * 1024 * 1024));
-        assert_eq!(s1.in_bytes_per_sec, Some(81_920.0));
-        assert_eq!(s1.out_bytes_per_sec, Some(0.0));
+        assert_eq!(second.used_bytes, Some(512 * 1024 * 1024));
+        assert_eq!(second.in_bytes_per_sec, Some(81_920.0));
+        assert_eq!(second.out_bytes_per_sec, Some(0.0));
 
         // Third sample after 0.5s with 4 KiB pages:
         // +5 pages in = 20_480 B / 0.5 s = 40_960 B/s; +20 pages out = 81_920 B / 0.5 s = 163_840 B/s.
         let t2 = t1 + Duration::from_millis(500);
-        let s2 = sampler.sample_with_reading(
+        let third = sampler.sample_with_reading(
             t2,
             RawSwapReading {
                 used_bytes: Some(600 * 1024 * 1024),
@@ -343,96 +366,113 @@ pswpout 16844232
                 page_size_bytes: Some(4_096),
             },
         );
-        assert_eq!(s2.in_bytes_per_sec, Some(40_960.0));
-        assert_eq!(s2.out_bytes_per_sec, Some(163_840.0));
+        assert_eq!(third.in_bytes_per_sec, Some(40_960.0));
+        assert_eq!(third.out_bytes_per_sec, Some(163_840.0));
     }
 
     #[test]
     fn counter_reset_zero_elapsed_and_unavailability_omit_rates_and_recover_cleanly() {
         let mut sampler = SwapSampler::new();
         let t0 = Instant::now();
-        let reading = |used, sin, sout, ps| RawSwapReading {
-            used_bytes: used,
-            swap_in_pages: sin,
-            swap_out_pages: sout,
-            page_size_bytes: ps,
-        };
+        let make_reading =
+            |used_bytes, swap_in_pages, swap_out_pages, page_size_bytes| RawSwapReading {
+                used_bytes,
+                swap_in_pages,
+                swap_out_pages,
+                page_size_bytes,
+            };
 
         // Baseline.
-        let _ =
-            sampler.sample_with_reading(t0, reading(Some(1024), Some(500), Some(800), Some(4096)));
+        let _ = sampler.sample_with_reading(
+            t0,
+            make_reading(Some(1024), Some(500), Some(800), Some(4096)),
+        );
 
         // Independent counter reset on swap_in (500 -> 10), while swap_out advances normally (+4 pages / 1s).
         let t1 = t0 + Duration::from_secs(1);
-        let s1 =
-            sampler.sample_with_reading(t1, reading(Some(2048), Some(10), Some(804), Some(4096)));
-        assert_eq!(s1.used_bytes, Some(2048));
-        assert_eq!(s1.in_bytes_per_sec, None, "reset counter must omit rate");
-        assert_eq!(s1.out_bytes_per_sec, Some(4.0 * 4096.0));
+        let after_reset = sampler.sample_with_reading(
+            t1,
+            make_reading(Some(2048), Some(10), Some(804), Some(4096)),
+        );
+        assert_eq!(after_reset.used_bytes, Some(2048));
+        assert_eq!(
+            after_reset.in_bytes_per_sec, None,
+            "reset counter must omit rate"
+        );
+        assert_eq!(after_reset.out_bytes_per_sec, Some(4.0 * 4096.0));
 
         // Next sample recovers swap_in from its new baseline (10 -> 15 over 1s).
         let t2 = t1 + Duration::from_secs(1);
-        let s2 =
-            sampler.sample_with_reading(t2, reading(Some(2048), Some(15), Some(804), Some(4096)));
-        assert_eq!(s2.in_bytes_per_sec, Some(5.0 * 4096.0));
-        assert_eq!(s2.out_bytes_per_sec, Some(0.0));
+        let recovered_reset = sampler.sample_with_reading(
+            t2,
+            make_reading(Some(2048), Some(15), Some(804), Some(4096)),
+        );
+        assert_eq!(recovered_reset.in_bytes_per_sec, Some(5.0 * 4096.0));
+        assert_eq!(recovered_reset.out_bytes_per_sec, Some(0.0));
 
         // Zero monotonic elapsed time must omit both rates without dividing by zero or clamping.
-        let s_same_t =
-            sampler.sample_with_reading(t2, reading(Some(2048), Some(20), Some(810), Some(4096)));
-        assert_eq!(s_same_t.in_bytes_per_sec, None);
-        assert_eq!(s_same_t.out_bytes_per_sec, None);
+        let zero_elapsed = sampler.sample_with_reading(
+            t2,
+            make_reading(Some(2048), Some(20), Some(810), Some(4096)),
+        );
+        assert_eq!(zero_elapsed.in_bytes_per_sec, None);
+        assert_eq!(zero_elapsed.out_bytes_per_sec, None);
 
         // Non-monotonic (earlier) timestamp must omit rates without underflow.
-        let s_back =
-            sampler.sample_with_reading(t1, reading(Some(2048), Some(25), Some(815), Some(4096)));
-        assert_eq!(s_back.in_bytes_per_sec, None);
-        assert_eq!(s_back.out_bytes_per_sec, None);
+        let backward_time = sampler.sample_with_reading(
+            t1,
+            make_reading(Some(2048), Some(25), Some(815), Some(4096)),
+        );
+        assert_eq!(backward_time.in_bytes_per_sec, None);
+        assert_eq!(backward_time.out_bytes_per_sec, None);
 
         // Transient unavailability clears baseline: recovery sample establishes fresh baseline (None),
         // then the sample after recovery produces an accurate rate.
         let t3 = t2 + Duration::from_secs(1);
-        let s_unavail = sampler.sample_with_reading(t3, reading(None, None, None, Some(4096)));
-        assert_eq!(s_unavail, SwapTelemetry::default());
+        let unavailable =
+            sampler.sample_with_reading(t3, make_reading(None, None, None, Some(4096)));
+        assert_eq!(unavailable, SwapTelemetry::default());
 
         let t4 = t3 + Duration::from_secs(1);
-        let s_rebaseline =
-            sampler.sample_with_reading(t4, reading(Some(0), Some(100), Some(200), Some(4096)));
-        assert_eq!(s_rebaseline.used_bytes, Some(0));
-        assert_eq!(s_rebaseline.in_bytes_per_sec, None);
-        assert_eq!(s_rebaseline.out_bytes_per_sec, None);
+        let rebaselined = sampler
+            .sample_with_reading(t4, make_reading(Some(0), Some(100), Some(200), Some(4096)));
+        assert_eq!(rebaselined.used_bytes, Some(0));
+        assert_eq!(rebaselined.in_bytes_per_sec, None);
+        assert_eq!(rebaselined.out_bytes_per_sec, None);
 
         let t5 = t4 + Duration::from_secs(1);
-        let s_recovered =
-            sampler.sample_with_reading(t5, reading(Some(0), Some(102), Some(203), Some(4096)));
-        assert_eq!(s_recovered.in_bytes_per_sec, Some(2.0 * 4096.0));
-        assert_eq!(s_recovered.out_bytes_per_sec, Some(3.0 * 4096.0));
+        let recovered = sampler
+            .sample_with_reading(t5, make_reading(Some(0), Some(102), Some(203), Some(4096)));
+        assert_eq!(recovered.in_bytes_per_sec, Some(2.0 * 4096.0));
+        assert_eq!(recovered.out_bytes_per_sec, Some(3.0 * 4096.0));
 
-        // Invalid page size (0 or None) omits rates while preserving swap_used_bytes.
+        // Invalid page size (0 or None) omits rates while preserving used_bytes.
         let t6 = t5 + Duration::from_secs(1);
-        let s_bad_ps =
-            sampler.sample_with_reading(t6, reading(Some(4096), Some(110), Some(210), Some(0)));
-        assert_eq!(s_bad_ps.used_bytes, Some(4096));
-        assert_eq!(s_bad_ps.in_bytes_per_sec, None);
-        assert_eq!(s_bad_ps.out_bytes_per_sec, None);
+        let zero_page_size = sampler
+            .sample_with_reading(t6, make_reading(Some(4096), Some(110), Some(210), Some(0)));
+        assert_eq!(zero_page_size.used_bytes, Some(4096));
+        assert_eq!(zero_page_size.in_bytes_per_sec, None);
+        assert_eq!(zero_page_size.out_bytes_per_sec, None);
+
+        let t7 = t6 + Duration::from_secs(1);
+        let missing_page_size =
+            sampler.sample_with_reading(t7, make_reading(Some(8192), Some(120), Some(220), None));
+        assert_eq!(missing_page_size.used_bytes, Some(8192));
+        assert_eq!(missing_page_size.in_bytes_per_sec, None);
+        assert_eq!(missing_page_size.out_bytes_per_sec, None);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn live_os_swap_reader_returns_valid_page_size_and_counters() {
-        let r = read_os_swap();
-        assert!(
-            r.page_size_bytes
-                .is_some_and(|p| p >= 4096 && p.is_power_of_two()),
-            "expected valid runtime OS page size: {r:?}"
-        );
-        assert!(
-            r.used_bytes.is_some(),
-            "expected readable OS swap usage on Linux/macOS: {r:?}"
-        );
-        assert!(
-            r.swap_in_pages.is_some() && r.swap_out_pages.is_some(),
-            "expected readable OS swap page counters on Linux/macOS: {r:?}"
+    fn fixed_machine_swap_reading_is_unavailable_without_override_and_pinned_with_override() {
+        assert_eq!(fixed_machine_swap_reading(None), RawSwapReading::default());
+        assert_eq!(
+            fixed_machine_swap_reading(Some(1_048_576)),
+            RawSwapReading {
+                used_bytes: Some(1_048_576),
+                swap_in_pages: Some(0),
+                swap_out_pages: Some(0),
+                page_size_bytes: Some(4_096),
+            }
         );
     }
 }
