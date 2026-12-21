@@ -63,10 +63,12 @@ earlier ones.
   packet kind or frame stops the build until `src/runtime/replay/scrub.rs` classifies it. So does
   a new field on a packet, a `WANT`, a `REQ` or a machine sample. Nested values that hold only
   numbers, such as a want's widths or a root's usage, are copied whole, and the guard covers them.
-- **Guarded by type.** Each rebuilt record is then probed through its own type. A string whose
-  field would accept arbitrary text must be empty, an issued pseudonym, or in one of the formats
-  above. Otherwise the record is refused. The same applies to a map key. This catches a field the
-  rebuild missed, including one in the engine state.
+- **Guarded by type.** Each rebuilt record is then checked string by string. The guard puts a
+  marker in place of the string and parses the record back into its Rust type. If the marker
+  survives, the field takes arbitrary text, and its string must be empty, an issued pseudonym, a
+  `task-N` run name, or in one of the formats above. Otherwise the record is refused. A field
+  that is an enum rejects the marker, so its value needs no check. Map keys are checked the same
+  way. This catches a field the rebuild missed, including one in the engine state.
 - **Unknown fields refuse the record.** If a record holds a field this build doesn't model, for
   example from a newer writer, it is replaced by `{"input_log_gap": "unexportable_record"}`. If
   the checkpoint holds one, the whole segment is refused.
@@ -74,8 +76,10 @@ earlier ones.
   line over 64 KiB.
 - **Equivalence check.** Every exported segment is replayed twice through the engine: the
   original, then the export. Their decisions must match batch by batch. Decisions mean every
-  effect except event records, logs and published snapshots. Wait lines are compared without their
-  `why=` and `head=` text, and status and error text is left out of the comparison. Their final
+  effect except event records, logs and published snapshots. A `WAIT` line is compared
+  without its `why=` and `head=` fields, which explain the wait in words and name the task at the
+  head of the queue. Its queue position, widths, reason and start estimate are compared. Status
+  and error text is left out of the comparison. Their final
   engine states must also match once text is emptied. If either check fails, the segment is
   refused and nothing is written.
 

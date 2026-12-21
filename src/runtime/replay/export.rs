@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::input_log::{SEGMENT_BYTES, SEGMENT_MS, utc_date_str};
-use super::scrub::{Scrubber, blank_text};
+use super::scrub::{Scrubber, blank_text, is_instance_id};
 use super::{Checkpoint, MAX_LINE_BYTES, parse_checkpoint};
 use crate::engine::effect::Effect;
 use crate::engine::wire::{ServerFrame, WirePacket};
@@ -25,7 +25,8 @@ const MAX_SEGMENT_BYTES: u64 = 4 * SEGMENT_BYTES;
 pub enum ExportStatus {
     /// Every record exported, and replaying the export makes the original's decisions.
     Exact,
-    /// Replay makes the same decisions, but the source already had gaps the export keeps.
+    /// Replay makes the same decisions, but the export has gaps: ones the source had, or records
+    /// the boundary refused, each written as a gap marker.
     Approximate,
     /// Nothing written: see `reason`.
     Refused,
@@ -80,8 +81,9 @@ fn closed_segments(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Gzipped, or plain and untouched for longer than a segment lasts: its server writes every
-/// second while the segment is open.
+/// A segment no server writes to any more. A plain one must be untouched for longer than a
+/// segment lasts, since the server writing it records every second. A gzipped one must have no
+/// plain twin, since `gzip` removes the plain file only once the `.gz` is complete.
 fn is_closed(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let stale = || {
@@ -89,8 +91,9 @@ fn is_closed(path: &Path) -> bool {
             .and_then(|m| m.modified())
             .is_ok_and(|t| t < SystemTime::now() - Duration::from_millis(SEGMENT_MS))
     };
+    let compressed = || !path.with_extension("").exists();
     name.starts_with("inputs-")
-        && (name.ends_with(".jsonl.gz") || (name.ends_with(".jsonl") && stale()))
+        && ((name.ends_with(".jsonl.gz") && compressed()) || (name.ends_with(".jsonl") && stale()))
 }
 
 /// Exports one segment, or refuses it whole.
@@ -131,8 +134,9 @@ fn export_into(
     if !is_closed(path) {
         return Err("segment_open");
     }
-    let beside = |p: &Path| p.canonicalize().ok();
-    if out_dir.canonicalize().ok() == path.parent().and_then(beside) {
+    // Canonical first: a bare file name's parent is "", which names no directory.
+    let source = path.canonicalize().map_err(|_| "unreadable")?;
+    if out_dir.canonicalize().ok().as_deref() == source.parent() {
         return Err("output_beside_source");
     }
     let bytes = read_bounded(path)?;
@@ -183,8 +187,11 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, &'static str> {
             .map_err(|_| "unreadable")?;
         let stdout = child.stdout.take().ok_or("unreadable")?;
         let read = stdout.take(MAX_SEGMENT_BYTES + 1).read_to_end(&mut bytes);
-        let _ = child.kill();
-        let ok = child.wait().is_ok_and(|s| s.success()) || bytes.len() as u64 > MAX_SEGMENT_BYTES;
+        let too_large = bytes.len() as u64 > MAX_SEGMENT_BYTES;
+        if too_large {
+            let _ = child.kill();
+        }
+        let ok = child.wait().is_ok_and(|s| s.success()) || too_large;
         read.ok().filter(|_| ok)
     } else {
         File::open(path)
@@ -198,8 +205,9 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, &'static str> {
     }
 }
 
-/// The original start state, its next sequence, and the scrubbed state; the scrubbed header
-/// line; and the export's file name, built from validated header fields only.
+/// Reads a segment's checkpoint line. Returns three things: the original start state with its
+/// next sequence and the scrubbed start state, the scrubbed header line to write, and the
+/// export's file name. The name is built from validated header fields only.
 #[allow(clippy::type_complexity)]
 fn checkpoint(
     line: &[u8],
@@ -225,11 +233,7 @@ fn checkpoint(
         next_seq,
         state,
     } = cp;
-    let instance_ok = instance_id.split('-').count() == 2
-        && instance_id
-            .split('-')
-            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    if !instance_ok {
+    if !is_instance_id(&instance_id) {
         return Err("bad_instance_id");
     }
     let mut clean = state.clone();
@@ -318,6 +322,7 @@ impl Segment {
         let pkt = serde_json::from_value::<WirePacket>(value.clone())
             .ok()
             .filter(|p| serde_json::to_value(p).is_ok_and(|t| subsumed(&value, &t)));
+        // Neither side replays a record this build can't model: it is a gap, so never exact.
         let Some(pkt) = pkt else {
             report.malformed_lines += 1;
             self.out.push(gap("unexportable_record", None));
@@ -353,8 +358,9 @@ fn gap(reason: &str, seq: Option<u64>) -> String {
     .to_string()
 }
 
-/// A batch's effects with what only words or labels them taken out: what the scheduler did
-/// (grants, waits and their queue positions, kills, tokens, samples), not how it said so.
+/// What the scheduler did in a batch: its grants, its waits with their queue positions, and its
+/// kills, tokens and samples. Event records, logs and the text of messages are left out, because
+/// they word decisions rather than make them.
 fn decisions(effects: &[Effect]) -> Vec<Value> {
     effects
         .iter()
@@ -403,7 +409,7 @@ fn frame_decision(frame: &ServerFrame) -> Value {
 /// Writes `lines` gzipped (`-n`: no source name or time in the header) as `out_dir/name`, `0600`.
 fn write_gz(out_dir: &Path, name: &str, lines: &[String]) -> io::Result<()> {
     std::fs::create_dir_all(out_dir)?;
-    let tmp = out_dir.join(format!(".{name}.tmp"));
+    let tmp = out_dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -607,6 +613,10 @@ mod tests {
         let open = host.open(2);
         host.step(vec![open]);
         host.frame(2, want(GROUP_B, "initech"));
+        // A task with no group runs in a run of its own, `task-N`.
+        let open = host.open(5);
+        host.step(vec![open]);
+        host.frame(5, want("", "initech"));
 
         host.writer = Some(InputLogWriter::new(dir, "4242-1700000000000".into()));
         let open = host.open(3);
@@ -690,7 +700,7 @@ mod tests {
         assert_eq!(
             grants,
             [ConnId(1), ConnId(3)],
-            "the fixture runs A1, then A2 ahead of B1"
+            "the fixture runs A1, then A2 ahead of B1 and the groupless task"
         );
         let writer = host.writer.take();
         drop(writer);
@@ -700,11 +710,11 @@ mod tests {
             .map(|e| e.path())
             .find(|p| p.extension().is_some_and(|e| e == "jsonl"))
             .unwrap();
-        age(&segment);
+        make_stale(&segment);
         segment
     }
 
-    fn age(path: &Path) {
+    fn make_stale(path: &Path) {
         File::options()
             .append(true)
             .open(path)
@@ -757,7 +767,7 @@ mod tests {
         let mut export = |name: &str, body: String| {
             let path = src.path().join(name);
             std::fs::write(&path, body).unwrap();
-            age(&path);
+            make_stale(&path);
             export_segment(&path, out.path(), &mut scrubber)
         };
 
@@ -785,6 +795,12 @@ mod tests {
         std::fs::write(&open, &source).unwrap();
         let report = export_segment(&open, out.path(), &mut Scrubber::with_key([1; 32]));
         assert_eq!(report.reason, Some("segment_open"));
+        // gzip writes the .gz before it removes the plain file.
+        let compressing = segment.with_extension("jsonl.gz");
+        std::fs::copy(&segment, &compressing).unwrap();
+        let report = export_segment(&compressing, out.path(), &mut Scrubber::with_key([1; 32]));
+        assert_eq!(report.reason, Some("segment_open"));
+        std::fs::remove_file(&compressing).unwrap();
 
         let report = export_segment(&segment, src.path(), &mut Scrubber::with_key([1; 32]));
         assert_eq!(report.reason, Some("output_beside_source"));

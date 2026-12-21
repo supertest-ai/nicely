@@ -80,10 +80,7 @@ impl Scrubber {
     /// The pseudonym of a run group: equal groups stay equal, `""` (no group) stays empty, and a
     /// `task-N` group stays as is, because the engine names a task's own run that way.
     fn group(&mut self, group: &str) -> String {
-        let own_run = group
-            .strip_prefix("task-")
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        if group.is_empty() || own_run {
+        if group.is_empty() || is_own_run(group) {
             return group.to_owned();
         }
         let mac = hmac_sha256(&self.key, group.as_bytes());
@@ -395,7 +392,8 @@ impl Scrubber {
         Ok(())
     }
 
-    /// [`accepts_any_text`], remembered per shape: every record of a kind has the same fields.
+    /// [`accepts_any_text`], remembered per shape. A shape is a value's path with array indexes
+    /// dropped and each enclosing variant's tag added, so every record of a kind shares its shapes.
     fn free<T: Serialize + DeserializeOwned>(
         &mut self,
         root: &Value,
@@ -412,13 +410,15 @@ impl Scrubber {
         free
     }
 
+    /// True for the strings an export may hold in any free-text field: empty, a pseudonym this
+    /// scrubber issued, or a task's own run name.
     fn plain(&self, s: &str) -> bool {
-        s.is_empty() || self.issued.contains(s)
+        s.is_empty() || is_own_run(s) || self.issued.contains(s)
     }
 }
 
-/// Empties a state's free text that only labels or explains: compared after a replay, a state
-/// rebuilt from scrubbed inputs holds explanations worded from its own empty labels.
+/// Empties a state's labels, paths and explanations. The equivalence check needs this on both
+/// sides: a replay of scrubbed inputs words its own explanations, from empty labels.
 pub fn blank_text(state: &mut EngineState) {
     let w = &mut state.world;
     w.config.mem_ceiling_cgroup = w.config.mem_ceiling_cgroup.take().map(|_| String::new());
@@ -439,6 +439,12 @@ pub fn blank_text(state: &mut EngineState) {
         run.label.clear();
         run.thread = None;
     }
+}
+
+/// `task-N`: the engine's name for the run of a task that gave no group. It holds only a number.
+fn is_own_run(s: &str) -> bool {
+    s.strip_prefix("task-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn req_without_label(req: ReqObservation) -> ReqObservation {
@@ -485,6 +491,13 @@ fn known_pressure(label: String) -> String {
     } else {
         String::new()
     }
+}
+
+/// `<pid>-<ms>`, as a server names its instance.
+pub(super) fn is_instance_id(s: &str) -> bool {
+    s.split('-').count() == 2
+        && s.split('-')
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_version(s: &str) -> bool {
