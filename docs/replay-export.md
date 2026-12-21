@@ -74,14 +74,14 @@ earlier ones.
   the checkpoint holds one, the whole segment is refused.
 - **Bounded input.** A segment over four times the 64 MiB rotation size is refused, and so is a
   line over 64 KiB.
-- **Equivalence check.** Every exported segment is replayed twice through the engine: the
-  original, then the export. Their decisions must match batch by batch. Decisions mean every
-  effect except event records, logs and published snapshots. A `WAIT` line is compared
-  without its `why=` and `head=` fields, which explain the wait in words and name the task at the
-  head of the queue. Its queue position, widths, reason and start estimate are compared. Status
-  and error text is left out of the comparison. Their final
-  engine states must also match once text is emptied. If either check fails, the segment is
-  refused and nothing is written.
+- **Equivalence check.** Every exported segment is replayed through the engine twice: once from
+  the original, once from the export. Two things must match, or the segment is refused and
+  nothing is written:
+  - The decisions, batch by batch. A decision is any effect except event records, logs and
+    published snapshots. A `WAIT` line is compared without its `why=` and `head=` fields, which
+    explain the wait in words and name the task at the head of the queue. Its queue position,
+    widths, reason and start estimate are compared. Status and error text is not compared.
+  - The final engine states, once labels, paths and explanations are emptied on both sides.
 
 ## Output
 

@@ -91,9 +91,10 @@ fn is_closed(path: &Path) -> bool {
             .and_then(|m| m.modified())
             .is_ok_and(|t| t < SystemTime::now() - Duration::from_millis(SEGMENT_MS))
     };
-    let compressed = || !path.with_extension("").exists();
+    let no_plain_twin = || !path.with_extension("").exists();
     name.starts_with("inputs-")
-        && ((name.ends_with(".jsonl.gz") && compressed()) || (name.ends_with(".jsonl") && stale()))
+        && ((name.ends_with(".jsonl.gz") && no_plain_twin())
+            || (name.ends_with(".jsonl") && stale()))
 }
 
 /// Exports one segment, or refuses it whole.
@@ -141,16 +142,15 @@ fn export_into(
     }
     let bytes = read_bounded(path)?;
     let mut lines = bytes.split(|&b| b == b'\n');
-    let ((start, next_seq, clean_start), header, name) =
-        checkpoint(lines.next().unwrap_or_default(), scrubber)?;
-    let mut seg = Segment::new(next_seq, header);
+    let start = checkpoint(lines.next().unwrap_or_default(), scrubber)?;
+    let mut seg = Segment::new(start.next_seq, start.header);
     for line in lines {
         seg.line(line, scrubber, report);
     }
     report.packets = seg.original.len();
 
-    let (mut orig_end, orig_fx) = engine::replay_from_state(start, &seg.original);
-    let (mut clean_end, clean_fx) = engine::replay_from_state(clean_start, &seg.clean);
+    let (mut orig_end, orig_fx) = engine::replay_from_state(start.original, &seg.original);
+    let (mut clean_end, clean_fx) = engine::replay_from_state(start.clean, &seg.clean);
     report.batches = orig_fx.len();
     report.decisions_equivalent = orig_fx.len() == clean_fx.len()
         && orig_fx
@@ -163,8 +163,8 @@ fn export_into(
     if !report.decisions_equivalent || !report.state_equivalent {
         return Err("not_equivalent");
     }
-    write_gz(out_dir, &name, &seg.out).map_err(|_| "write_failed")?;
-    report.output = Some(name);
+    write_gz(out_dir, &start.name, &seg.out).map_err(|_| "write_failed")?;
+    report.output = Some(start.name);
     let gaps = report.dropped_records + report.input_log_gaps + report.malformed_lines;
     report.status = if gaps + report.seq_gaps == 0 {
         ExportStatus::Exact
@@ -205,14 +205,20 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, &'static str> {
     }
 }
 
-/// Reads a segment's checkpoint line. Returns three things: the original start state with its
-/// next sequence and the scrubbed start state, the scrubbed header line to write, and the
-/// export's file name. The name is built from validated header fields only.
-#[allow(clippy::type_complexity)]
-fn checkpoint(
-    line: &[u8],
-    scrubber: &mut Scrubber,
-) -> Result<((EngineState, u64, EngineState), String, String), &'static str> {
+/// Where a segment starts, read from its checkpoint line.
+struct Start {
+    /// The engine state the original replay starts from.
+    original: EngineState,
+    /// The same state, scrubbed: the export's replay starts from it.
+    clean: EngineState,
+    next_seq: u64,
+    /// The scrubbed checkpoint line the export opens with.
+    header: String,
+    /// The export's file name, built from validated checkpoint fields only.
+    name: String,
+}
+
+fn checkpoint(line: &[u8], scrubber: &mut Scrubber) -> Result<Start, &'static str> {
     let raw: Value = serde_json::from_slice(line).map_err(|_| "bad_checkpoint")?;
     if raw.get("kind").is_none() {
         // A server_start header comes from before checkpoints; its traces aren't exported.
@@ -259,7 +265,13 @@ fn checkpoint(
         utc_date_str(captured_wall_ms),
         header.instance_id
     );
-    Ok(((state, next_seq, clean), value.to_string(), name))
+    Ok(Start {
+        original: state,
+        clean,
+        next_seq,
+        header: value.to_string(),
+        name,
+    })
 }
 
 /// True when every field `raw` holds is one the typed value holds the same: no field a newer
@@ -358,9 +370,9 @@ fn gap(reason: &str, seq: Option<u64>) -> String {
     .to_string()
 }
 
-/// What the scheduler did in a batch: its grants, its waits with their queue positions, and its
-/// kills, tokens and samples. Event records, logs and the text of messages are left out, because
-/// they word decisions rather than make them.
+/// What the scheduler did in a batch: its grants, its waits with their queue positions, its kills,
+/// the jobserver tokens it handed out or took back, and its sample requests. Event records, logs
+/// and the text of messages are left out, because they word decisions rather than make them.
 fn decisions(effects: &[Effect]) -> Vec<Value> {
     effects
         .iter()

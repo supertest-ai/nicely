@@ -417,8 +417,9 @@ impl Scrubber {
     }
 }
 
-/// Empties a state's labels, paths and explanations. The equivalence check needs this on both
-/// sides: a replay of scrubbed inputs words its own explanations, from empty labels.
+/// Empties a state's labels, paths and explanations. An export is checked by replaying it and its
+/// original and comparing their final states, and this runs on both first. The replay of the
+/// export writes its explanations from empty labels, so they differ from the original's.
 pub fn blank_text(state: &mut EngineState) {
     let w = &mut state.world;
     w.config.mem_ceiling_cgroup = w.config.mem_ceiling_cgroup.take().map(|_| String::new());
@@ -493,7 +494,7 @@ fn known_pressure(label: String) -> String {
     }
 }
 
-/// `<pid>-<ms>`, as a server names its instance.
+/// True for `<pid>-<ms>`, the form a server gives its instance id.
 pub(super) fn is_instance_id(s: &str) -> bool {
     s.split('-').count() == 2
         && s.split('-')
