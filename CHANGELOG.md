@@ -11,10 +11,10 @@ This file collects what the next release changes, so its notes are complete when
   Each `sample` event record, `nicely status --json` snapshot (`schema` bumped from `4` to `5`),
   and `GET /v1/status` response now carries optional numeric `swap_used_bytes`,
   `swap_in_bytes_per_sec`, and `swap_out_bytes_per_sec`.
-  - Counters come directly from native OS interfaces scaled by the runtime page size over
-    monotonic elapsed time, with no subprocess per sample.
-  - Fields are omitted on startup, counter reset, non-positive elapsed time, or unavailable
-    counters rather than emitting fake zeros.
+  - The first sample reports `swap_used_bytes` when available while omitting
+    `swap_in_bytes_per_sec` and `swap_out_bytes_per_sec` until a second sample exists.
+    Unavailable counters or counter resets also omit the affected fields rather than emitting
+    zero.
   - Swap telemetry does not alter memory pressure backstops, pool sizing, scheduling, or replay
     of legacy logs.
 

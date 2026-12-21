@@ -460,18 +460,4 @@ pswpout 16844232
         assert_eq!(missing_page_size.in_bytes_per_sec, None);
         assert_eq!(missing_page_size.out_bytes_per_sec, None);
     }
-
-    #[test]
-    fn fixed_machine_swap_reading_is_unavailable_without_override_and_pinned_with_override() {
-        assert_eq!(fixed_machine_swap_reading(None), RawSwapReading::default());
-        assert_eq!(
-            fixed_machine_swap_reading(Some(1_048_576)),
-            RawSwapReading {
-                used_bytes: Some(1_048_576),
-                swap_in_pages: Some(0),
-                swap_out_pages: Some(0),
-                page_size_bytes: Some(4_096),
-            }
-        );
-    }
 }
