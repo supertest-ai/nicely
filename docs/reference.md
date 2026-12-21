@@ -313,7 +313,7 @@ one-line error (exiting `76`) if the server speaks another protocol.
     queued #1 api:test 4 cpu / 1.2G waited 12s, blocked by cpu: needs 4 CPUs, 2 free; starts ~1m15s
   ```
 
-- **`nicely status --json`** prints a versioned JSON snapshot (`"schema": 4`). Key fields:
+- **`nicely status --json`** prints a versioned JSON snapshot (`"schema": 5`). Key fields:
   - `governing`: `{"on": true|false, "from": "env"|"config"|"default"}` — computed by the caller
     (not the server) for the current shell.
   - `args_source`: where `nicely serve` got its arguments (`"config"`, `"env_fallback"`,
@@ -351,9 +351,8 @@ one-line error (exiting `76`) if the server speaks another protocol.
     in MB (`memory.stat` `anon` summed across `daemon_cgroups` or default `docker.service`, sampled
     every second whenever readable and also included in `/v1/status` and `sample` events; omitted on
     macOS or when no daemon cgroup is readable), optional Linux and macOS host swap usage in bytes
-    and swap-in/swap-out rates in bytes/s over the latest ~1 s monotonic sample interval (also in
-    `/v1/status` and `sample` events; telemetry-only, omitted on startup, counter reset, or
-    unavailability without fake zeros; see
+    and swap-in/swap-out rates in bytes/s (new in schema 5; also in `/v1/status` and `sample`
+    events; telemetry-only and omitted on startup, counter reset, or unavailability; see
     [analysis.md](analysis.md#sample-machine-telemetry-every-10-seconds)), pressure label
     (`normal`/`warn`/`critical` on macOS; `psi N%` on Linux), and whether the memory-pressure
     backstop is pausing new memory grants

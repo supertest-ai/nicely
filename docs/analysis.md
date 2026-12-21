@@ -92,35 +92,10 @@ A run corresponds to a scheduling group (one `moon run` or one `NICELY_GROUP`):
 |---|---|
 | Pool & controller | `cpus_nominal`, `cpus_pool`, `cpus_granted` (rounded committed millicore charge across tasks and top-level leases), `pool_target`, `pool_reason` (`nominal`, `competing_share`, `floor`, `band_hold`), `pool_dwell` |
 | CPU load | `cores_busy` (machine-wide), `cores_ours` (governed trees), `cores_outside`, `cores_yielding` (macOS background/maintenance QoS outside governed trees, not held against the pool), `cores_competing_ema` (smoothed competing load fed to the pool controller, gated by host saturation or CPU PSI; the same value `/v1/status` reports as `cpus_competing`; see [how-it-works](how-it-works.md#4-machine-backstops)), `unmeasured_credit` (cores the running `--unmeasured` bookings offered against outside load on the last sample, before clamping: booked cores minus the wrapper's own measured CPU, `0` with none running; the amount actually removed is `min(unmeasured_credit, max(cores_outside - cores_yielding, 0))`; telemetry only, absent from older servers' logs) |
-| Memory & pressure | `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ours_nonreclaimable_mb` (optional, Linux with the memory controller delegated to the user's systemd manager: sum of running tasks' non-reclaimable slice memory in MB, `0` when idle, omitted while any running task has no slice reading such as a `NICELY_CGROUP=0` run; telemetry-only, stays local), optional local replay helpers `mem_budget_base_mb`, `mem_budget_explicit`, `mem_phys_mb` (written when relevant so replaying a log that starts with a `sample` record rather than `server_start` reconstructs the exact base budget), `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb` (macOS once a `--container-mem` task activates the probe and a Docker VM is reachable, omitted before then and when off), `daemon_anon_mb` (optional, Linux when configured `daemon_cgroups` or default `docker.service` is readable: non-reclaimable `memory.stat` `anon` in MB, sampled continuously and staying local), `swap_used_bytes`, `swap_in_bytes_per_sec`, `swap_out_bytes_per_sec` (optional host swap telemetry on Linux and macOS; see below), `load1`, `psi_cpu_pct` (Linux PSI `cpu some avg10`, else `null`), `pressure` (`normal`/`warn`/`critical`/`unknown` on macOS, `psi N%` on Linux), `mem_backstop` |
+| Memory & pressure | `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ours_nonreclaimable_mb` (optional, Linux with the memory controller delegated to the user's systemd manager: sum of running tasks' non-reclaimable slice memory in MB, `0` when idle, omitted while any running task has no slice reading such as a `NICELY_CGROUP=0` run; telemetry-only, stays local), optional local replay helpers `mem_budget_base_mb`, `mem_budget_explicit`, `mem_phys_mb` (written when relevant so replaying a log that starts with a `sample` record rather than `server_start` reconstructs the exact base budget), `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb` (macOS once a `--container-mem` task activates the probe and a Docker VM is reachable, omitted before then and when off), `daemon_anon_mb` (optional, Linux when configured `daemon_cgroups` or default `docker.service` is readable: non-reclaimable `memory.stat` `anon` in MB, sampled continuously and staying local), `swap_used_bytes` (optional integer bytes: host swap currently in use, including Linux swap cache; omitted when unavailable), `swap_in_bytes_per_sec`, `swap_out_bytes_per_sec` (optional bytes/s over the latest ~1 s monotonic interval; omitted on startup, counter reset, or unavailable counters rather than emitting zero, while `0.0` is a measured zero; telemetry-only, absent from older servers' logs), `load1`, `psi_cpu_pct` (Linux PSI `cpu some avg10`, else `null`), `pressure` (`normal`/`warn`/`critical`/`unknown` on macOS, `psi N%` on Linux), `mem_backstop` |
 | Queue counts | `running`, `queued` |
 | Retire | `retire_requested_ms`: when `nicely retire --when-idle` asked the server to leave at its first idle moment (Unix ms). Present only while that is pending; absent from older servers. |
 | Leases | `leases` holds one object per top-level `nicely run` lease holding tokens, oldest first. Each object has `id`, `uid`, `task`, `class`, `tokens`, `want`, `mem_mb`, `mem_per_worker_mb`, `elapsed_s` and `pid`. `task` is `MOON_TARGET`, or else the command's name. `tokens` counts the jobserver tokens the lease holds, including the implicit slot. The implicit slot is the one job a jobserver client may run without holding a token. `want` is `-n`. `mem_mb` is the memory booked at `tokens`. That memory is `--mem` + `--mem-per-worker` × `tokens`. `elapsed_s` is the seconds since the lease asked. A lease's `tokens` over successive samples show how the lease grew and shrank. `leases` is omitted when no lease holds tokens. Older servers' logs lack `leases`. |
-
-**Swap telemetry semantics and compatibility:** `swap_used_bytes` (integer bytes),
-`swap_in_bytes_per_sec` (bytes/s), and `swap_out_bytes_per_sec` (bytes/s) are optional aggregate
-host metrics also mirrored on `nicely status --json`, `GET /v1/status`, and `inputs-*.jsonl`
-`sampled` packets, read directly from native kernel counters with no subprocesses:
-
-- **Linux:** `swap_used_bytes` is `(SwapTotal - SwapFree) × 1024` from `/proc/meminfo` (includes
-  `SwapCached`, since those pages occupy swap space). `swap_in_bytes_per_sec` and
-  `swap_out_bytes_per_sec` differentiate cumulative `pswpin` and `pswpout` page counts from
-  `/proc/vmstat` scaled by runtime `sysconf(_SC_PAGESIZE)` over monotonic elapsed time between
-  consecutive ~1 s sampler ticks.
-- **macOS:** `swap_used_bytes` is `xsw_usage.xsu_used` (bytes) from `sysctlbyname("vm.swapusage")`.
-  `swap_in_bytes_per_sec` and `swap_out_bytes_per_sec` differentiate cumulative
-  `vm_statistics64.swapins` and `vm_statistics64.swapouts` page counts from
-  `host_statistics64(HOST_VM_INFO64)` scaled by runtime `sysconf(_SC_PAGESIZE)` (16 KiB on Apple
-  Silicon, 4 KiB on Intel) over monotonic elapsed time.
-- **Omission vs. real zero:** rates are omitted (never `null` or fake `0.0`) on startup before a
-  prior baseline exists, on counter reset/decrease, on non-positive monotonic elapsed time, when
-  counters or page size are unavailable, or on non-finite values; `swap_used_bytes` is omitted when
-  unreadable or inconsistent (`SwapFree > SwapTotal`). A real measured zero is emitted as `0` /
-  `0.0` (for example `SwapTotal == SwapFree` or zero counter delta over a positive interval).
-- **Telemetry-only and backwards compatible:** swap fields do not affect `mem_backstop`, `pressure`,
-  pool sizing, or scheduling. They are purely additive optional fields (no schema or wire-protocol
-  bump); legacy `events-*.jsonl`, `inputs-*.jsonl`, checkpoints, `nicely replay`, `nicely report`,
-  and older status consumers ignore or omit them cleanly.
 
 Optional local-only measured memory fields `mem_ours_mb` and `daemon_mem_mb` are also recognised by
 `nicely report` when present on `sample` records (`nicely report` prefers

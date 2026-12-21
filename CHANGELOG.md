@@ -3,6 +3,21 @@
 Release notes for each version are on the [GitHub releases page](https://github.com/supertest-ai/nicely/releases).
 This file collects what the next release changes, so its notes are complete when it is tagged.
 
+## Unreleased
+
+### Features
+
+- **Machine samples and status report optional host swap telemetry on Linux and macOS.**
+  Each `sample` event record, `nicely status --json` snapshot (`schema` bumped from `4` to `5`),
+  and `GET /v1/status` response now carries optional numeric `swap_used_bytes`,
+  `swap_in_bytes_per_sec`, and `swap_out_bytes_per_sec`.
+  - Counters come directly from native OS interfaces scaled by the runtime page size over
+    monotonic elapsed time, with no subprocess per sample.
+  - Fields are omitted on startup, counter reset, non-positive elapsed time, or unavailable
+    counters rather than emitting fake zeros.
+  - Swap telemetry does not alter memory pressure backstops, pool sizing, scheduling, or replay
+    of legacy logs.
+
 ## 0.11.2
 
 ### Features
