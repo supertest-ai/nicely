@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use crate::machine;
 
-/// Sanitized optional swap telemetry emitted on a machine sample.
+/// Optional host swap telemetry emitted on a machine sample.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SwapTelemetry {
     /// Current host swap space used (bytes), when readable.
@@ -118,9 +118,8 @@ fn step_counter(
         return None;
     }
     let delta_pages = pages.checked_sub(prev_sample.pages)?;
-    let delta_bytes = u128::from(delta_pages).checked_mul(u128::from(page_size))?;
-    let rate = (delta_bytes as f64) / elapsed.as_secs_f64();
-    (rate.is_finite() && rate >= 0.0).then_some(rate)
+    let delta_bytes = u128::from(delta_pages) * u128::from(page_size);
+    Some((delta_bytes as f64) / elapsed.as_secs_f64())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -1,7 +1,7 @@
 //! Latest observed/smoothed machine telemetry carried on [`super::WorldState`].
 use serde::{Deserialize, Serialize};
 
-use crate::engine::wire::{MachineSample, sanitize_non_neg_rate};
+use crate::engine::wire::MachineSample;
 
 /// Latest smoothed/observed machine telemetry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -83,4 +83,9 @@ impl MachineFacts {
         self.psi_cpu_pct = sample.psi_cpu_pct;
         self.has_sample = true;
     }
+}
+
+/// Keeps only finite non-negative telemetry rates entering `WorldState` from external samples.
+fn sanitize_non_neg_rate(rate: Option<f64>) -> Option<f64> {
+    rate.filter(|v| v.is_finite() && *v >= 0.0)
 }

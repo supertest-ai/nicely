@@ -394,11 +394,6 @@ pub struct MachineSample {
     pub run_liveness: Vec<(RunId, bool)>,
 }
 
-/// Keeps only finite non-negative telemetry rates (drops `NaN`, infinities, and negatives).
-pub fn sanitize_non_neg_rate(rate: Option<f64>) -> Option<f64> {
-    rate.filter(|v| v.is_finite() && *v >= 0.0)
-}
-
 use crate::pool::is_zero_usize;
 
 /// Strongly typed frame emitted by Layer 4 to a client socket.
