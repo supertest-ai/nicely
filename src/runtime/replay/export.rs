@@ -1,0 +1,793 @@
+//! Offline export of closed input segments through the privacy boundary in [`super::scrub`]
+//! (docs/replay-export.md). Writes only locally; uploading is a separate exporter's job.
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::input_log::{SEGMENT_BYTES, SEGMENT_MS, utc_date_str};
+use super::scrub::{Scrubber, blank_text};
+use super::{Checkpoint, MAX_LINE_BYTES, parse_checkpoint};
+use crate::engine::effect::Effect;
+use crate::engine::wire::{ServerFrame, WirePacket};
+use crate::engine::{self, EngineState};
+
+/// A segment rotates at [`SEGMENT_BYTES`] plus one batch; a file far past that is not one.
+const MAX_SEGMENT_BYTES: u64 = 4 * SEGMENT_BYTES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportStatus {
+    /// Every record exported, and replaying the export makes the original's decisions.
+    Exact,
+    /// Replay makes the same decisions, but the source already had gaps the export keeps.
+    Approximate,
+    /// Nothing written: see `reason`.
+    Refused,
+}
+
+/// One line of `nicely replay-export`'s output. Names files, never their directories, and
+/// gives fixed reasons, never record content.
+#[derive(Debug, Serialize)]
+pub struct SegmentExport {
+    pub source: String,
+    pub output: Option<String>,
+    pub status: ExportStatus,
+    pub reason: Option<&'static str>,
+    pub packets: usize,
+    pub batches: usize,
+    /// Records the boundary refused, each replaced by a gap marker.
+    pub dropped_records: usize,
+    pub input_log_gaps: usize,
+    pub malformed_lines: usize,
+    pub seq_gaps: usize,
+    pub decisions_equivalent: bool,
+    pub state_equivalent: bool,
+}
+
+/// Exports `paths` (default: every closed segment in `state_dir`) into `out_dir`.
+pub fn export_segments(
+    state_dir: &Path,
+    out_dir: &Path,
+    paths: &[PathBuf],
+) -> io::Result<Vec<SegmentExport>> {
+    let mut scrubber = Scrubber::for_host(state_dir)?;
+    let paths = if paths.is_empty() {
+        closed_segments(state_dir)
+    } else {
+        paths.to_vec()
+    };
+    Ok(paths
+        .iter()
+        .map(|p| export_segment(p, out_dir, &mut scrubber))
+        .collect())
+}
+
+fn closed_segments(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| is_closed(p))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Gzipped, or plain and untouched for longer than a segment lasts: its server writes every
+/// second while the segment is open.
+fn is_closed(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let stale = || {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t < SystemTime::now() - Duration::from_millis(SEGMENT_MS))
+    };
+    name.starts_with("inputs-")
+        && (name.ends_with(".jsonl.gz") || (name.ends_with(".jsonl") && stale()))
+}
+
+/// Exports one segment, or refuses it whole.
+pub fn export_segment(path: &Path, out_dir: &Path, scrubber: &mut Scrubber) -> SegmentExport {
+    let source = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let mut report = SegmentExport {
+        source,
+        output: None,
+        status: ExportStatus::Refused,
+        reason: None,
+        packets: 0,
+        batches: 0,
+        dropped_records: 0,
+        input_log_gaps: 0,
+        malformed_lines: 0,
+        seq_gaps: 0,
+        decisions_equivalent: false,
+        state_equivalent: false,
+    };
+    if let Err(reason) = export_into(path, out_dir, scrubber, &mut report) {
+        report.status = ExportStatus::Refused;
+        report.output = None;
+        report.reason = Some(reason);
+    }
+    report
+}
+
+fn export_into(
+    path: &Path,
+    out_dir: &Path,
+    scrubber: &mut Scrubber,
+    report: &mut SegmentExport,
+) -> Result<(), &'static str> {
+    if !is_closed(path) {
+        return Err("segment_open");
+    }
+    let beside = |p: &Path| p.canonicalize().ok();
+    if out_dir.canonicalize().ok() == path.parent().and_then(beside) {
+        return Err("output_beside_source");
+    }
+    let bytes = read_bounded(path)?;
+    let mut lines = bytes.split(|&b| b == b'\n');
+    let ((start, next_seq, clean_start), header, name) =
+        checkpoint(lines.next().unwrap_or_default(), scrubber)?;
+    let mut seg = Segment::new(next_seq, header);
+    for line in lines {
+        seg.line(line, scrubber, report);
+    }
+    report.packets = seg.original.len();
+
+    let (mut orig_end, orig_fx) = engine::replay_from_state(start, &seg.original);
+    let (mut clean_end, clean_fx) = engine::replay_from_state(clean_start, &seg.clean);
+    report.batches = orig_fx.len();
+    report.decisions_equivalent = orig_fx.len() == clean_fx.len()
+        && orig_fx
+            .iter()
+            .zip(&clean_fx)
+            .all(|(a, b)| decisions(a) == decisions(b));
+    scrubber.state(&mut orig_end);
+    blank_text(&mut clean_end);
+    report.state_equivalent = orig_end == clean_end;
+    if !report.decisions_equivalent || !report.state_equivalent {
+        return Err("not_equivalent");
+    }
+    write_gz(out_dir, &name, &seg.out).map_err(|_| "write_failed")?;
+    report.output = Some(name);
+    let gaps = report.dropped_records + report.input_log_gaps + report.malformed_lines;
+    report.status = if gaps + report.seq_gaps == 0 {
+        ExportStatus::Exact
+    } else {
+        ExportStatus::Approximate
+    };
+    Ok(())
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>, &'static str> {
+    let mut bytes = Vec::new();
+    let read = if path.extension().is_some_and(|e| e == "gz") {
+        let mut child = Command::new("gzip")
+            .arg("-dc")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "unreadable")?;
+        let stdout = child.stdout.take().ok_or("unreadable")?;
+        let read = stdout.take(MAX_SEGMENT_BYTES + 1).read_to_end(&mut bytes);
+        let _ = child.kill();
+        let ok = child.wait().is_ok_and(|s| s.success()) || bytes.len() as u64 > MAX_SEGMENT_BYTES;
+        read.ok().filter(|_| ok)
+    } else {
+        File::open(path)
+            .and_then(|f| f.take(MAX_SEGMENT_BYTES + 1).read_to_end(&mut bytes))
+            .ok()
+    };
+    match read {
+        None => Err("unreadable"),
+        Some(_) if bytes.len() as u64 > MAX_SEGMENT_BYTES => Err("segment_too_large"),
+        Some(_) => Ok(bytes),
+    }
+}
+
+/// The original start state, its next sequence, and the scrubbed state; the scrubbed header
+/// line; and the export's file name, built from validated header fields only.
+#[allow(clippy::type_complexity)]
+fn checkpoint(
+    line: &[u8],
+    scrubber: &mut Scrubber,
+) -> Result<((EngineState, u64, EngineState), String, String), &'static str> {
+    let raw: Value = serde_json::from_slice(line).map_err(|_| "bad_checkpoint")?;
+    if raw.get("kind").is_none() {
+        // A server_start header comes from before checkpoints; its traces aren't exported.
+        return Err("legacy_header");
+    }
+    let cp = parse_checkpoint(raw.clone()).map_err(|_| "unsupported_checkpoint")?;
+    if !serde_json::to_value(&cp).is_ok_and(|typed| subsumed(&raw, &typed)) {
+        return Err("unknown_checkpoint_fields");
+    }
+    let Checkpoint {
+        kind,
+        checkpoint_schema_version,
+        trace_schema_version,
+        scheduler_version,
+        source_revision,
+        instance_id,
+        captured_wall_ms,
+        next_seq,
+        state,
+    } = cp;
+    let instance_ok = instance_id.split('-').count() == 2
+        && instance_id
+            .split('-')
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if !instance_ok {
+        return Err("bad_instance_id");
+    }
+    let mut clean = state.clone();
+    scrubber.state(&mut clean);
+    let header = Checkpoint {
+        kind,
+        checkpoint_schema_version,
+        trace_schema_version,
+        scheduler_version,
+        source_revision: source_revision
+            .filter(|r| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit())),
+        instance_id,
+        captured_wall_ms,
+        next_seq,
+        state: &clean,
+    };
+    let value = serde_json::to_value(&header).map_err(|_| "bad_checkpoint")?;
+    scrubber
+        .guard::<Checkpoint<EngineState>>(&value)
+        .map_err(|_path| "unclassified_text_in_checkpoint")?;
+    let name = format!(
+        "inputs-{}-{}-{next_seq}.jsonl.gz",
+        utc_date_str(captured_wall_ms),
+        header.instance_id
+    );
+    Ok(((state, next_seq, clean), value.to_string(), name))
+}
+
+/// True when every field `raw` holds is one the typed value holds the same: no field a newer
+/// writer added, or that this build doesn't know, passes the boundary unread.
+fn subsumed(raw: &Value, typed: &Value) -> bool {
+    match (raw, typed) {
+        (Value::Object(r), Value::Object(t)) => r
+            .iter()
+            .all(|(k, v)| t.get(k).is_some_and(|tv| subsumed(v, tv))),
+        (Value::Array(r), Value::Array(t)) => {
+            r.len() == t.len() && r.iter().zip(t).all(|(a, b)| subsumed(a, b))
+        }
+        (r, t) => r == t,
+    }
+}
+
+/// The packets to replay on each side, and the lines to write.
+struct Segment {
+    original: Vec<WirePacket>,
+    clean: Vec<WirePacket>,
+    out: Vec<String>,
+    expected_seq: u64,
+}
+
+impl Segment {
+    fn new(next_seq: u64, header: String) -> Self {
+        Self {
+            original: Vec::new(),
+            clean: Vec::new(),
+            out: vec![header],
+            expected_seq: next_seq,
+        }
+    }
+
+    fn line(&mut self, raw: &[u8], scrubber: &mut Scrubber, report: &mut SegmentExport) {
+        if raw.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        let value = (raw.len() <= MAX_LINE_BYTES)
+            .then(|| serde_json::from_slice::<Value>(raw).ok())
+            .flatten();
+        let Some(value) = value else {
+            report.malformed_lines += 1;
+            self.out.push(gap("unexportable_record", None));
+            return;
+        };
+        if let Some(reason) = value.get("input_log_gap") {
+            report.input_log_gaps += 1;
+            let reason = match reason.as_str() {
+                Some("oversized_packet") => "oversized_packet",
+                _ => "unexportable_record",
+            };
+            let seq = value.get("seq").and_then(Value::as_u64);
+            if let Some(seq) = seq {
+                self.expected_seq = seq.saturating_add(1);
+            }
+            self.out.push(gap(reason, seq));
+            return;
+        }
+        let pkt = serde_json::from_value::<WirePacket>(value.clone())
+            .ok()
+            .filter(|p| serde_json::to_value(p).is_ok_and(|t| subsumed(&value, &t)));
+        let Some(pkt) = pkt else {
+            report.malformed_lines += 1;
+            self.out.push(gap("unexportable_record", None));
+            return;
+        };
+        if pkt.seq != self.expected_seq {
+            report.seq_gaps += 1;
+        }
+        self.expected_seq = pkt.seq.saturating_add(1);
+        let clean = scrubber.packet(pkt.clone());
+        let line = serde_json::to_value(&clean)
+            .ok()
+            .filter(|v| scrubber.guard::<WirePacket>(v).is_ok());
+        match line {
+            Some(line) => {
+                self.out.push(line.to_string());
+                self.clean.push(clean);
+            }
+            None => {
+                report.dropped_records += 1;
+                self.out.push(gap("unexportable_record", Some(pkt.seq)));
+            }
+        }
+        self.original.push(pkt);
+    }
+}
+
+fn gap(reason: &str, seq: Option<u64>) -> String {
+    match seq {
+        Some(seq) => json!({ "input_log_gap": reason, "seq": seq }),
+        None => json!({ "input_log_gap": reason }),
+    }
+    .to_string()
+}
+
+/// A batch's effects with what only words or labels them taken out: what the scheduler did
+/// (grants, waits and their queue positions, kills, tokens, samples), not how it said so.
+fn decisions(effects: &[Effect]) -> Vec<Value> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Record { .. }
+            | Effect::DebugLog { .. }
+            | Effect::Warn { .. }
+            | Effect::Publish { .. } => None,
+            Effect::StartWatch { watcher, conn, .. } => Some(json!({ "watch": [watcher, conn] })),
+            Effect::Send { conn, frame } => {
+                Some(json!({ "send": conn, "frame": frame_decision(frame) }))
+            }
+            Effect::SampleMachine {
+                op,
+                snapshot_roots,
+                run_pids,
+                sample_daemon_mem,
+                task_cgroups,
+            } => Some(json!({
+                "sample": op,
+                "roots": snapshot_roots,
+                "runs": run_pids.len(),
+                "daemon": sample_daemon_mem,
+                "cgroups": task_cgroups.iter().map(|(owner, _)| owner).collect::<Vec<_>>(),
+            })),
+            other => serde_json::to_value(other).ok(),
+        })
+        .collect()
+}
+
+fn frame_decision(frame: &ServerFrame) -> Value {
+    match frame {
+        ServerFrame::Wait { line } => json!({
+            "wait": line
+                .split(' ')
+                .filter(|f| !f.starts_with("why=") && !f.starts_with("head="))
+                .collect::<Vec<_>>()
+        }),
+        ServerFrame::StatusText { .. } => json!("status_text"),
+        ServerFrame::Err { .. } => json!("err"),
+        ServerFrame::RefuseUnavailable { .. } => json!("refuse_unavailable"),
+        other => serde_json::to_value(other).unwrap_or(Value::Null),
+    }
+}
+
+/// Writes `lines` gzipped (`-n`: no source name or time in the header) as `out_dir/name`, `0600`.
+fn write_gz(out_dir: &Path, name: &str, lines: &[String]) -> io::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let tmp = out_dir.join(format!(".{name}.tmp"));
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let written = (|| {
+        let mut child = Command::new("gzip")
+            .arg("-nc")
+            .stdin(Stdio::piped())
+            .stdout(file)
+            .spawn()?;
+        let mut stdin = BufWriter::new(child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?);
+        for line in lines {
+            stdin.write_all(line.as_bytes())?;
+            stdin.write_all(b"\n")?;
+        }
+        drop(stdin.into_inner().map_err(|e| e.into_error())?);
+        if !child.wait()?.success() {
+            return Err(io::Error::other("gzip failed"));
+        }
+        std::fs::rename(&tmp, out_dir.join(name))
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::engine::types::OwnerId;
+    use crate::engine::types::{ConnId, EngineConfig, OpId, PriorityClass, ProcKey, RunId, UserId};
+    use crate::engine::wire::{
+        ClientFrame, MachineSample, RawNested, ReqObservation, RootUsage, WantFrame, WireKind,
+    };
+    use crate::pool::Want;
+    use crate::runtime::replay::input_log::InputLogWriter;
+    use crate::runtime::replay::replay_inputs_file;
+
+    const START_WALL: u64 = 1_700_000_000_000;
+    /// Fragments of the made-up private data below; none may reach an export.
+    const PRIVATE: &[&str] = &[
+        "globex", "initech", "hunter", "/home", "cgroup/", "ACME-", "deadbeef", "thread-", "cargo",
+        "make ", "nightly", "secret",
+    ];
+    const GROUP_A: &str = "globex/checkout#feature/hunter-login";
+    const GROUP_B: &str = "initech/payroll#fix/secret-rates";
+
+    fn want(group: &str, project: &str) -> ClientFrame {
+        ClientFrame::Want(Box::new(WantFrame {
+            want: Want {
+                cpu_min: 2,
+                cpu_max: 2,
+                mem_per_worker: 100,
+                mem_fixed: 0,
+                mem_cap: None,
+            },
+            class: PriorityClass::Gate,
+            est_ms: 60_000,
+            group: group.into(),
+            task: format!("cargo test -p {project}-secret"),
+            run: format!("nightly /home/hunter/{project}"),
+            thread: Some(format!("thread-{project}-launch")),
+            task_id: Some("deadbeefcafef00d".into()),
+            tags: BTreeMap::from([("ticket".into(), format!("ACME-{project}"))]),
+            repo: Some(format!("{project}/secret")),
+            pid: Some(100),
+            enforce: Some("cgroup".into()),
+            hist_mb: Some(300),
+            hist_cores: Some(1.5),
+            hist_cap: None,
+            hist_peak_mc: Some(1800),
+            model: vec![(1000, 4000, 0.5)],
+            wait_updates: true,
+            container_mem_mb: 0,
+            container_mem_per_worker_mb: 0,
+            unmeasured: false,
+            unscoped: false,
+            arrived_ms: None,
+        }))
+    }
+
+    fn sample(groups: &[&str]) -> MachineSample {
+        MachineSample {
+            dt_ms: 1000,
+            busy_mc: 2500,
+            ours_mc: 1900,
+            yielding_mc: 0,
+            per_root: vec![RootUsage {
+                id: OwnerId::Task(crate::engine::types::TaskId(1)),
+                cpu_ms: 1900,
+                rss_kb: 200_000,
+                slice_nonreclaimable_kb: None,
+                overlaps_surviving_root: false,
+            }],
+            mem_avail_mb: 6000,
+            mem_ceiling_mb: None,
+            container_vm_mem_mb: None,
+            daemon_mem_mb: None,
+            daemon_anon_mb: None,
+            slice_mem_supported: true,
+            mem_pressure: false,
+            pressure_label: "psi 3.25%".into(),
+            load1: 2.5,
+            psi_cpu_pct: Some(1.0),
+            run_liveness: groups
+                .iter()
+                .map(|g| {
+                    let run = RunId {
+                        user: Some(UserId(1001)),
+                        group: (*g).into(),
+                    };
+                    (run, true)
+                })
+                .collect(),
+        }
+    }
+
+    /// Steps the engine batch by batch, logging batches once `writer` is set.
+    struct Host {
+        state: EngineState,
+        writer: Option<InputLogWriter>,
+        seq: u64,
+        batch: u64,
+        mono: u64,
+        effects: Vec<Vec<Effect>>,
+    }
+
+    impl Host {
+        fn step(&mut self, kinds: Vec<WireKind>) -> Vec<Effect> {
+            self.batch += 1;
+            self.mono += 250;
+            let pkts: Vec<WirePacket> = kinds
+                .into_iter()
+                .map(|kind| {
+                    self.seq += 1;
+                    WirePacket {
+                        seq: self.seq,
+                        batch_id: self.batch,
+                        mono_ms: self.mono,
+                        wall_ms: START_WALL + self.mono,
+                        kind,
+                    }
+                })
+                .collect();
+            if let Some(w) = self.writer.as_mut() {
+                w.record_batch(&self.state, &pkts);
+            }
+            let fx = engine::step_batch(&mut self.state, &pkts);
+            self.effects.push(fx.clone());
+            fx
+        }
+
+        fn frame(&mut self, conn: u64, frame: ClientFrame) -> Vec<Effect> {
+            self.step(vec![WireKind::Frame {
+                conn: ConnId(conn),
+                frame,
+            }])
+        }
+
+        fn open(&mut self, conn: u64) -> WireKind {
+            WireKind::ConnOpened {
+                conn: ConnId(conn),
+                peer: Some(ProcKey {
+                    pid: 100 + conn as i32,
+                    start_time: 7,
+                }),
+                user: Some(UserId(1001)),
+            }
+        }
+    }
+
+    /// Two projects' private data in every free field, some of it already in the checkpoint's
+    /// state: task A1 of group A runs while B1 waits, then A2 joins group A. Groups schedule by
+    /// their first arrival, so A2 must still go before B1 after the export renames the groups.
+    fn record_segment(dir: &Path) -> PathBuf {
+        let mut host = Host {
+            state: EngineState::new(EngineConfig::new(2, 8000), START_WALL),
+            writer: None,
+            seq: 0,
+            batch: 0,
+            mono: 0,
+            effects: Vec::new(),
+        };
+        let open = host.open(1);
+        host.step(vec![open]);
+        host.frame(1, want(GROUP_A, "globex"));
+        let cgroup = "/sys/fs/cgroup/user.slice/globex-secret.slice";
+        host.frame(
+            1,
+            ClientFrame::KillHandle {
+                slice: cgroup.into(),
+                cgroup: Some(cgroup.into()),
+                refused: None,
+            },
+        );
+        let open = host.open(2);
+        host.step(vec![open]);
+        host.frame(2, want(GROUP_B, "initech"));
+
+        host.writer = Some(InputLogWriter::new(dir, "4242-1700000000000".into()));
+        let open = host.open(3);
+        host.step(vec![open]);
+        host.frame(3, want(GROUP_A, "globex"));
+        let op = host
+            .step(vec![WireKind::Tick])
+            .iter()
+            .find_map(|e| match e {
+                Effect::SampleMachine { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("a tick asks for a sample");
+        host.step(vec![WireKind::Sampled {
+            op,
+            sample: sample(&[GROUP_A, GROUP_B]),
+        }]);
+        let open = host.open(4);
+        host.step(vec![open]);
+        let req = ReqObservation {
+            task: "make secret-target".into(),
+            ..ReqObservation::new(1, PriorityClass::Gate, None, (None, Vec::new(), None))
+        };
+        host.frame(4, ClientFrame::Req(req));
+        for frame in [
+            ClientFrame::ProtocolMismatch {
+                client_proto: "9 /home/hunter".into(),
+            },
+            ClientFrame::FifoRefused {
+                reason: "fd from /home/hunter/secret".into(),
+            },
+            ClientFrame::Nested {
+                record: RawNested {
+                    fields: serde_json::Map::from_iter([(
+                        "cmd".into(),
+                        Value::from("cargo build --secret"),
+                    )]),
+                },
+            },
+            ClientFrame::Stopped {
+                sig: "SIGTTIN /home/hunter".into(),
+            },
+        ] {
+            let open = host.open(9);
+            host.step(vec![open]);
+            host.frame(9, frame);
+            host.step(vec![WireKind::ConnClosed { conn: ConnId(9) }]);
+        }
+        host.step(vec![WireKind::OpFailed {
+            op: OpId(999),
+            error: "/home/hunter/secret: denied".into(),
+        }]);
+        host.frame(1, ClientFrame::Done);
+        let kill = host
+            .step(vec![WireKind::ConnClosed { conn: ConnId(1) }])
+            .iter()
+            .find_map(|e| match e {
+                Effect::KillSlice { op, target, .. } => Some((*op, *target)),
+                _ => None,
+            })
+            .expect("closing a task with a kill handle kills its slice");
+        host.step(vec![WireKind::KillDone {
+            op: kill.0,
+            target: kill.1,
+            killed: true,
+        }]);
+        host.step(vec![WireKind::Tick]);
+
+        let grants: Vec<ConnId> = host
+            .effects
+            .iter()
+            .flatten()
+            .filter_map(|e| match e {
+                Effect::Send {
+                    conn,
+                    frame: ServerFrame::GrantTask { .. },
+                } => Some(*conn),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            grants,
+            [ConnId(1), ConnId(3)],
+            "the fixture runs A1, then A2 ahead of B1"
+        );
+        let writer = host.writer.take();
+        drop(writer);
+        let segment = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "jsonl"))
+            .unwrap();
+        age(&segment);
+        segment
+    }
+
+    fn age(path: &Path) {
+        File::options()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(2 * 3600))
+            .unwrap();
+    }
+
+    fn gunzip(path: &Path) -> String {
+        let out = Command::new("gzip").arg("-dc").arg(path).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn an_export_keeps_every_scheduling_decision_and_no_private_text() {
+        let src = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let segment = record_segment(src.path());
+        let source = std::fs::read_to_string(&segment).unwrap();
+        for fragment in PRIVATE {
+            assert!(source.contains(fragment), "fixture lacks {fragment:?}");
+        }
+
+        let mut scrubber = Scrubber::with_key([1; 32]);
+        let report = export_segment(&segment, out.path(), &mut scrubber);
+        assert_eq!(report.status, ExportStatus::Exact, "{report:?}");
+        assert!(report.decisions_equivalent && report.state_equivalent);
+
+        let exported = out.path().join(report.output.unwrap());
+        let text = gunzip(&exported);
+        for fragment in PRIVATE {
+            assert!(!text.contains(fragment), "export leaks {fragment:?}");
+        }
+        let original = replay_inputs_file(&segment).unwrap();
+        let replayed = replay_inputs_file(&exported).unwrap();
+        assert!(replayed.deterministic && !replayed.approximate);
+        assert!(replayed.invariant_violations.is_empty());
+        assert_eq!(replayed.tasks_granted, original.tasks_granted);
+        assert_eq!(replayed.batches, original.batches);
+    }
+
+    #[test]
+    fn records_the_boundary_cannot_read_are_never_exported_and_never_called_exact() {
+        let src = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let segment = record_segment(src.path());
+        let source = std::fs::read_to_string(&segment).unwrap();
+        let mut scrubber = Scrubber::with_key([1; 32]);
+        let mut export = |name: &str, body: String| {
+            let path = src.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            age(&path);
+            export_segment(&path, out.path(), &mut scrubber)
+        };
+
+        // A field this build doesn't know, from a newer writer.
+        let (header, rest) = source.split_once('\n').unwrap();
+        let (first, rest) = rest.split_once('\n').unwrap();
+        let mut unknown: Value = serde_json::from_str(first).unwrap();
+        unknown["kind"]["newer_field"] = "initech secret".into();
+        let report = export(
+            "inputs-unknown.jsonl",
+            format!("{header}\n{unknown}\n{rest}"),
+        );
+        assert_eq!(report.status, ExportStatus::Approximate, "{report:?}");
+        assert_eq!(report.malformed_lines, 1);
+        let text = gunzip(&out.path().join(report.output.unwrap()));
+        assert!(!text.contains("initech") && text.contains("unexportable_record"));
+
+        let mut odd_header: Value = serde_json::from_str(header).unwrap();
+        odd_header["state"]["world"]["newer_field"] = "initech secret".into();
+        let report = export("inputs-header.jsonl", format!("{odd_header}\n{rest}"));
+        assert_eq!(report.reason, Some("unknown_checkpoint_fields"));
+        assert!(report.output.is_none());
+
+        let open = src.path().join("inputs-open.jsonl");
+        std::fs::write(&open, &source).unwrap();
+        let report = export_segment(&open, out.path(), &mut Scrubber::with_key([1; 32]));
+        assert_eq!(report.reason, Some("segment_open"));
+
+        let report = export_segment(&segment, src.path(), &mut Scrubber::with_key([1; 32]));
+        assert_eq!(report.reason, Some("output_beside_source"));
+        assert_eq!(std::fs::read_dir(src.path()).unwrap().count(), 4);
+    }
+}

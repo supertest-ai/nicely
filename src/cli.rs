@@ -63,6 +63,18 @@ pub(crate) struct ReplayOptions {
     args_override_self = true,
     disable_help_flag = true
 )]
+pub(crate) struct ReplayExportOptions {
+    #[arg(long)]
+    pub out: std::path::PathBuf,
+    pub paths: Vec<std::path::PathBuf>,
+}
+
+#[derive(Parser)]
+#[command(
+    no_binary_name = true,
+    args_override_self = true,
+    disable_help_flag = true
+)]
 pub(crate) struct RunOptions {
     #[arg(short = 'n')]
     pub n: Option<usize>,

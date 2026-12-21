@@ -11,8 +11,8 @@ use crate::engine::types::TRACE_SCHEMA_VERSION;
 use crate::engine::wire::WirePacket;
 
 const INPUT_RETENTION_DAYS: u64 = 14;
-const SEGMENT_MS: u64 = 3_600_000;
-const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const SEGMENT_MS: u64 = 3_600_000;
+pub(super) const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 const ROTATION_RETRY_MS: u64 = 60_000;
 
 /// Format UTC `YYYY-MM-DD` from epoch milliseconds.

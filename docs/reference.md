@@ -638,6 +638,7 @@ Print it again after an upgrade to pick up changes. Agents that load skills can 
 | Command | Purpose |
 |---|---|
 | `nicely replay PATH [--events] [--charge-rule whole\|peak]` | Replay a per-instance `inputs-*.jsonl` (or gzipped `.jsonl.gz`) trace deterministically through the pure engine, or pass `--events` to replay a historical `events-*.jsonl` file approximately (`--charge-rule` applies with `--events`). Prints a JSON `ReplayReport`. See [Telemetry & Replay](analysis.md#offline-replay). |
+| `nicely replay-export --out DIR [PATH...]` | Copy closed input segments (default: every one in the state directory) through the privacy boundary into `DIR`, for upload by a separate exporter. Prints one JSON line per segment: `exact`, `approximate` or `refused`. Exits `1` if any segment was refused. See [Exporting input segments](replay-export.md). |
 | `nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json\|--csv]` | Fold one or more `events-*.jsonl` files offline into per-minute utilisation buckets, `queue>0` and `any running` p10/p50/p90 tables, wait-cause share, idle-while-queued share, and the ten worst hours. See [`nicely report`](#nicely-report). |
 | `nicely bench --key K [flags] -- CMD...` | Sweep task widths, bisect the scaling knee, fit fixed + per-worker memory, and print a JSON sizing report. See [Sizing tasks: `nicely bench`](#sizing-tasks-nicely-bench). |
 | `nicely --version` | Print `nicely X.Y.Z` (for example `nicely 0.9.4`). |
@@ -738,6 +739,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files in the running server'
 | `$XDG_STATE_HOME/nicely/mem/` | Per-task rolling history (last 10 runs per task key; default base `~/.local/state/nicely/`). |
 | `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` | Monthly UTC append-only event record (`server_start`, `run_start`, `run_finish`, `task`, `sample`). |
 | `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl` | Checkpointed `0600` input segment for `nicely replay`. A running server gzips it to `.jsonl.gz` once it is unmodified for over an hour and its writer is this server or has exited; it is deleted after 14 days unmodified. |
+| `$XDG_STATE_HOME/nicely/export-key` | `0600` host key for `nicely replay-export`'s run-group pseudonyms. Made on the first export. Never upload it. |
 | `$XDG_STATE_HOME/nicely/serve.log` | Stderr output of an auto-started server. |
 | `$XDG_STATE_HOME/nicely/autostart-fail-*.marker` | Short-lived (15 s TTL) autostart failure markers preventing repeated probe delays under concurrent wrappers. |
 | `$XDG_RUNTIME_DIR/nicely-<uid>/` (`0700`) | Runtime socket `nicely.sock`, the server's identity `nicely.sock.identity.json`, lock files (`nicely.lock`, `nicely.start`), nested wrapper sockets (`n<pid>.sock`), and the jobserver FIFOs each `nicely run` makes (`r<pid>.fifo`). Falls back to `$TMPDIR/nicely-<uid>/` or `/tmp/nicely-<uid>/`. |

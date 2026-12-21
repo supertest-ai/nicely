@@ -15,7 +15,9 @@ use crate::engine::wire::{ClientFrame, MachineSample, WantFrame, WireKind, WireP
 use crate::engine::{self, EngineState};
 use crate::pool::{ChargeRule, Want};
 
+pub mod export;
 pub mod input_log;
+mod scrub;
 
 pub(super) const MAX_LINE_BYTES: usize = 64 * 1024;
 pub(super) const CHECKPOINT_SCHEMA_VERSION: u32 = 3;
@@ -135,6 +137,12 @@ pub(super) fn read_input_start(first: &str) -> io::Result<(EngineState, u64)> {
         let header: ServerStartHeader = serde_json::from_value(value).map_err(bad_header)?;
         return Ok((EngineState::from_header(&header), 1));
     }
+    let checkpoint = parse_checkpoint(value)?;
+    Ok((checkpoint.state, checkpoint.next_seq))
+}
+
+/// A checkpoint header of this build's schemas.
+pub(super) fn parse_checkpoint(value: serde_json::Value) -> io::Result<Checkpoint<EngineState>> {
     if value["checkpoint_schema_version"].as_u64() != Some(CHECKPOINT_SCHEMA_VERSION.into())
         || value["trace_schema_version"].as_u64() != Some(TRACE_SCHEMA_VERSION.into())
     {
@@ -143,14 +151,15 @@ pub(super) fn read_input_start(first: &str) -> io::Result<(EngineState, u64)> {
             "unsupported input checkpoint schema",
         ));
     }
-    let checkpoint: Checkpoint<EngineState> = serde_json::from_value(value).map_err(bad_header)?;
+    let checkpoint: Checkpoint<EngineState> = serde_json::from_value(value)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("bad header: {err}")))?;
     if checkpoint.next_seq == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid checkpoint sequence",
         ));
     }
-    Ok((checkpoint.state, checkpoint.next_seq))
+    Ok(checkpoint)
 }
 
 /// Converts a historical `events-*.jsonl` file into an approximate `(ServerStartHeader, Vec<WirePacket>)`

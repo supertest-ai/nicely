@@ -3,6 +3,20 @@
 Release notes for each version are on the [GitHub releases page](https://github.com/supertest-ai/nicely/releases).
 This file collects what the next release changes, so its notes are complete when it is tagged.
 
+## Unreleased
+
+### Features
+
+- **`nicely replay-export --out DIR` takes input segments off the host without private text.**
+  It copies closed `inputs-*` segments through a privacy boundary. The boundary keeps everything
+  the scheduler decides from: timing, batches, requests, grants and waits, and host load. It
+  replaces each run group with a pseudonym keyed by a host key that never leaves the host. It
+  drops commands, paths, labels, threads, task ids, repos, tags and error text. Every record is
+  rebuilt from its type, and a string the rebuild doesn't classify refuses the record.
+  - Each export is replayed against its original. It is written only if both make the same
+    decisions. It is labelled `exact` only if no record was lost. See
+    [Exporting input segments](docs/replay-export.md).
+
 ## 0.11.2
 
 ### Features
