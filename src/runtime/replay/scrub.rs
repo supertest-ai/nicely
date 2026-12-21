@@ -417,9 +417,7 @@ impl Scrubber {
     }
 }
 
-/// Empties a state's labels, paths and explanations. An export is checked by replaying it and its
-/// original and comparing their final states, and this runs on both first. The replay of the
-/// export writes its explanations from empty labels, so they differ from the original's.
+/// Empties a state's labels, cgroup paths, error text, and the text saying why each task waits.
 pub fn blank_text(state: &mut EngineState) {
     let w = &mut state.world;
     w.config.mem_ceiling_cgroup = w.config.mem_ceiling_cgroup.take().map(|_| String::new());
