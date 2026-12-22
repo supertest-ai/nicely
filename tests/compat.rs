@@ -32,6 +32,21 @@ fn proto(sock: &Path) -> u64 {
 /// (flags before `--`, the command after it, expected outcome when off).
 const CORPUS: &[(&[&str], &[&str], Expected)] = &[
     (
+        &[
+            "build",
+            "--builder",
+            "pilot",
+            "--key",
+            "ci",
+            "--cpus",
+            "0",
+            "--mem",
+            "1G",
+        ],
+        &["--load", "."],
+        Exit(64),
+    ),
+    (
         &[],
         &["echo", "{cpus}", "{workers}", "{mem}"],
         Stdout("1 1 0"),

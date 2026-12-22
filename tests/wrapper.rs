@@ -4784,3 +4784,84 @@ fn a_queued_wrapper_whose_binary_is_replaced_still_starts_its_command() {
     assert!(out.status.success(), "{out:?}");
     assert!(e.dir.join("ran").exists());
 }
+
+#[test]
+fn build_admission_uses_only_its_own_completed_records_and_survives_loss() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new("build", &["--pool", "8", "--mem-budget", "8000"]);
+    let docker = e.dir.join("docker");
+    fs::write(&docker, r#"#!/bin/sh
+case "$*" in
+  'buildx inspect '*)
+    test -e down && exit 1
+    printf 'Driver: remote\nStatus: running\n org.mobyproject.buildkit.worker.executor: oci\n';;
+  'buildx build '*)
+    echo "$NICELY_CPUS $NICELY_MEM_MB" > grant
+    echo build >> calls
+    test -e fail && exit 37
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = --metadata-file ]; then
+        echo '{"buildx.build.ref":"pilot/node/ownref"}' > "$2"
+        break
+      fi
+      shift
+    done;;
+  'buildx history inspect attachment '*ownref)
+    test -e lost && exit 1
+    echo '{"runDetails":{"metadata":{"startedOn":"2026-12-22T12:00:00Z"}},"buildDefinition":{"internalParameters":{"buildConfig":{"digestMapping":{"vertex":"step1"},"llbDefinition":[{"id":"step1","op":{"Op":{"exec":{}}},"resourceUsage":{"samples":[{"timestamp":"2026-12-22T12:00:01Z","memoryStat":{"peak":1610612736},"cpuStat":{"usageNanos":2500000000}}]}}]}}}}';;
+  'buildx history logs '*ownref)
+    echo '{"vertexes":[{"digest":"vertex","started":"2026-12-22T12:00:00Z","completed":"2026-12-22T12:00:01Z"}]}' >&2;;
+  *) exit 42;;
+esac
+"#).unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |key: &str, flag: &str, code| {
+        let result = e
+            .nicely(&[
+                "build",
+                "--builder",
+                "pilot",
+                "--key",
+                key,
+                "--cpus",
+                "1",
+                "--mem",
+                "512M",
+                "--",
+                flag,
+                ".",
+            ])
+            .env(
+                "PATH",
+                format!("{}:{}", e.dir.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(code), "{stderr}");
+        if e.dir.join("lost").exists() || e.dir.join("down").exists() {
+            assert!(!stderr.is_empty());
+        }
+        let values: Vec<usize> = e
+            .read("grant")
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect();
+        (values[0], values[1])
+    };
+    let initial = run("one", "--load", 0);
+    assert_eq!(run("one", "--no-cache", 0), initial);
+    let learned = run("one", "--load", 0);
+    assert!(learned.0 >= 3 && learned.1 >= 1536, "{learned:?}");
+    assert_eq!(run("two", "--load", 0), initial);
+    // A second task sees the same physical execution in its own attachment.
+    assert_eq!(run("two", "--load", 0), initial);
+    e.go("lost");
+    run("one", "--load", 0);
+    assert_eq!(run("one", "--load", 0), initial);
+    e.go("down");
+    assert_eq!(run("two", "--load", 0), initial);
+    e.go("fail");
+    run("two", "--load", 37);
+    assert_eq!(e.read("calls").lines().count(), 9);
+}

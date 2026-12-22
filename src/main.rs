@@ -9,6 +9,7 @@
 mod agent;
 mod bench;
 mod bench_cli;
+mod buildkit;
 mod cli;
 mod config;
 mod engine;
@@ -466,7 +467,7 @@ pub(crate) fn is_served_by_parent(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely retire --when-idle\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely build --builder NAME --key K --cpus N --mem SIZE -- BUILDX_ARGS...\n       nicely ensure\n       nicely retire --when-idle\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
     );
     exit(64)
 }
@@ -514,26 +515,30 @@ fn top_handoff(my_ver: &str, server: &identity::Identity, once: bool) -> TopHand
     }
 }
 
+fn print_agent(args: &[String]) {
+    let result = match args[1..]
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["print"] => io::stdout().write_all(agent::GUIDANCE.as_bytes()),
+        _ => usage(),
+    };
+    if let Err(err) = result {
+        eprintln!("nicely agent: {err}");
+        exit(1);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let nproc = thread::available_parallelism().map_or(1, |n| n.get());
     match args.first().map(String::as_str) {
         Some(wrapper::GATE_ARG) => wrapper::launch_gate(&args[1..]),
-        Some("agent") => {
-            let result = match args[1..]
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .as_slice()
-            {
-                ["print"] => io::stdout().write_all(agent::GUIDANCE.as_bytes()),
-                _ => usage(),
-            };
-            if let Err(err) = result {
-                eprintln!("nicely agent: {err}");
-                exit(1);
-            }
-        }
+        Some("agent") => print_agent(&args),
+        Some("build") => exit(buildkit::main(&args[1..])),
+        Some("__buildkit") => exit(buildkit::execute(&args[1..])),
         Some("serve") => {
             let nproc = match machine::from_env() {
                 Ok(m) => m.map_or(nproc, |m| m.cpus),
