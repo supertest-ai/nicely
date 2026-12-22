@@ -89,6 +89,11 @@ const CORPUS: &[(&[&str], &[&str], Expected)] = &[
         &["echo", "{cpus}"],
         Stdout("2"),
     ),
+    (
+        &["--docker", "--cpus", "1..4"],
+        &["echo", "{cpus}", "{mem}"],
+        Stdout("4 0"),
+    ),
     (&["--mem", "2g"], &["echo", "{mem}"], Stdout("2048")),
     (&["--mem", "700"], &["echo", "{mem}"], Stdout("700")),
     (

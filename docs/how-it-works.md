@@ -259,7 +259,10 @@ without its containers, a **marked** entry is a history line carrying the `clien
     - Requests without container memory ignore marked entries so undeclared containers still count via
       history.
     - Duration and CPU-peak learning still use all measured runs, marked or unmarked.
-  - **Container and daemon telemetry tokens (`cmb=`, `dmb=`, `dsh=`, `danon=`):** Optional trailing history
+  - **Measured Docker memory** uses `docker_mb=` from labelled containers for separate
+    bookings with [`--docker`](containers.md#measuring-running-containers). It also
+    supplies `cmb=` and `container_peak_mb` on those runs, including on macOS.
+  - **Legacy container and daemon telemetry tokens (`cmb=`, `dmb=`, `dsh=`, `danon=`):** Optional trailing history
     tokens recorded for observation only (no sizing or admission decision reads them; omitted on
     macOS and when unavailable):
     - `cmb=<MB>` (mirrored as `container_peak_mb` in `task` events): whole-group peak minus `CMD`'s
@@ -397,15 +400,13 @@ only when waiting for running `nicely` work to end could actually make the head 
 
 ### Oversize jobs: running alone, grace draining, and ceiling refusal
 
-A job is **oversize** when its lowest-width booking exceeds what the machine can ever budget for it:
-either the host memory budget (`mem_budget_mb`), or on macOS the container VM budget. An oversize job
+An impossible minimum Docker VM booking exits `69` before the queue can drain.
+A job is **oversize** when its lowest-width host booking exceeds `mem_budget_mb`. An oversize job
 must neither starve forever nor silently block the whole queue from the moment it arrives:
 
 - **Admission and exclusivity:** An oversize job waits until no other `nicely` task, pending kill,
   or live lease holds anything on the machine, then runs **alone** at its lowest width. Host-oversize
-  jobs ignore `mem_avail` and memory pressure once the machine is clear (a container-VM-only oversize
-  job on macOS has a client-only host booking that still fits inside `mem_budget_mb`, so it
-  continues to check host `mem_avail` against its client booking only). While running alone, the
+  jobs ignore `mem_avail` and memory pressure once the machine is clear. While running alone, the
   job's host booking is recorded as the full `mem_budget_mb` and every other task or lease queues
   normally behind it.
 - **Warning and status text:** At grant time the wrapper prints a clear warning on stderr naming what
@@ -431,7 +432,7 @@ must neither starve forever nor silently block the whole queue from the moment i
     request immediately (`ERR unavailable <message>`) and the wrapper exits `69` (`EX_UNAVAILABLE`)
     with a message naming what was asked and the ceiling.
   - If it exceeds the 75% budget but **fits under the ceiling**, it runs alone as above.
-  - macOS and uncapped Linux hosts always run an oversize task alone and never refuse that task.
+  - macOS and uncapped Linux hosts can run host-oversize tasks alone.
     A `nicely run` lease whose first token's memory exceeds the budget still exits `69` on any host.
 - **Version skew:** The extra `GRANT` fields (`alone`, `asked_client_mb`, `mem_ceiling_mb`) are
   additive `key=value` tokens that older wrappers ignore. If an older wrapper receives
@@ -499,8 +500,7 @@ must neither starve forever nor silently block the whole queue from the moment i
   host budget (`cmem_host = 0`) and instead books `C(w)` against a lazily probed Docker VM budget
   (`⌊75% × V⌋`), while the default host budget temporarily switches from `75% × physical_RAM` to
   `⌊75% × (physical_RAM − V)⌋` while container-memory tasks are booked (returning to `75%` when none
-  are active). Oversize VM bookings follow the unified
-  [run-alone rule](#oversize-jobs-running-alone-grace-draining-and-ceiling-refusal). For full probe
+  are active). A minimum booking above the VM budget exits `69`. For full probe
   resilience, VM lifecycle, and platform enforcement details, see
   [Governing Containers](containers.md#lazy-docker-vm-probe-and-vm-budget-macos).
 - **Memory-pressure backstop:** While the OS reports severe memory pressure, the server pauses new

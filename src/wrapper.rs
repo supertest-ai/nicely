@@ -38,8 +38,10 @@
 //! Group: the run a task belongs to, for `nicely serve --sched group` (oldest run first). It is
 //! NICELY_GROUP, else the pid of the nearest `moon` ancestor, else the wrapper's own pid; the wrapper
 //! exports it to CMD, so everything under one run shares it.
+mod docker;
 mod handoff;
 mod slice;
+mod watch;
 use handoff::hand_off;
 pub use handoff::{exec_server_binary, other_server, route_run, server_to_hand_to};
 pub(crate) use slice::{GATE_ARG, launch as launch_gate, reap_task_slice, sweep_stale_slices};
@@ -135,7 +137,7 @@ pub(crate) fn container_mem_at(fixed: usize, per_worker: usize, width: usize) ->
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class interactive|gate|background] [--key K] [--docker] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
@@ -221,6 +223,9 @@ struct TaskOptions {
     class: Option<String>,
     #[arg(long, allow_hyphen_values = true)]
     key: Option<String>,
+    /// Measure labelled containers through the local Docker Engine.
+    #[arg(long, conflicts_with = "unmeasured")]
+    docker: bool,
     /// Its real work runs where nicely can't measure it (a `docker build`'s, in the daemon): it's
     /// granted its declaration at its whole width, and its history sizes nothing.
     #[arg(long)]
@@ -246,10 +251,12 @@ impl TaskOptions {
             container_mem_per_worker,
             class: _,
             key: _,
+            docker,
             unmeasured,
             command: _,
         } = self;
         let flags = [
+            (*docker, "--docker", "0.12.0"),
             (off_cpus.is_some(), "--off-cpus", "0.8.6"),
             (*unmeasured, "--unmeasured", "0.8.9"),
             (container_mem.is_some(), "--container-mem", "0.8.14"),
@@ -326,7 +333,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     };
     let container_mem_mb = options.container_mem.unwrap_or(0);
     let container_mem_per_worker_mb = options.container_mem_per_worker.unwrap_or(0);
-    let container_mem_declared = container_mem_mb > 0 || container_mem_per_worker_mb > 0;
+    let container_floor = container_mem_mb > 0 || container_mem_per_worker_mb > 0;
     // Only a declaration limits memory: history sizes what an undeclared task is charged, but a
     // measurement can miss its real work (a `docker build`'s, in the daemon), so it never caps it.
     // `--container-mem` also counts as declared memory when the server folds it into the host booking.
@@ -361,10 +368,22 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     } else {
         hist.iter().filter(|r| !r.unmeasured).copied().collect()
     };
+    let nested = std::env::var_os("NICELY_PARENT").is_some();
+    let (docker, container_mem_mb, container_mem_per_worker_mb) = match docker::Docker::prepare(
+        options.docker && !nested,
+        &measured,
+        &mut want,
+        container_mem_mb,
+        container_mem_per_worker_mb,
+    ) {
+        Ok(request) => request,
+        Err(code) => return code,
+    };
+    let separate_container_booking = container_mem_mb > 0 || container_mem_per_worker_mb > 0;
     let declared = want;
     let kept_fit = (!unmeasured).then(|| history::kept_fit(&key)).flatten();
     let hist_mb;
-    (want, hist_mb) = history::size_memory(&measured, kept_fit, want, container_mem_declared);
+    (want, hist_mb) = history::size_memory(&measured, kept_fit, want, separate_container_booking);
     let fallback_want = want;
 
     let group = std::env::var("NICELY_GROUP")
@@ -375,7 +394,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
 
     // A nested task stays in its parent's scope: a scope of its own would be a sibling, and its
     // memory would escape the parent's measurement and MemoryMax. Its own cap is then the watchdog's.
-    let nested = std::env::var_os("NICELY_PARENT").is_some();
     let top_level_linux = cfg!(target_os = "linux") && !nested;
     // Why a top-level Linux task can't have a scope though nothing turned scopes off.
     let no_scope = (top_level_linux && !cgroup_off())
@@ -595,27 +613,17 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             )
         }
     };
+    if docker
+        .as_ref()
+        .is_some_and(|d| stream.is_none() || !d.accepts(grant_reply.cmem_vm_mb))
+    {
+        eprintln!("nicely: no matching Docker grant, check the server and Docker context");
+        return 69;
+    }
     let grant = grant_reply.grant;
     let cmem_host_mb = grant_reply.cmem_host_mb;
     let cmem_vm_mb = grant_reply.cmem_vm_mb;
-    if std::env::var_os("NICELY_VERBOSE").is_some() {
-        if cmem_host_mb > 0 {
-            eprintln!(
-                "nicely: granted {} CPUs, {} MB (+ {} MB container) for {key:?}",
-                grant.cpus, grant.mem, cmem_host_mb
-            );
-        } else if cmem_vm_mb > 0 {
-            eprintln!(
-                "nicely: granted {} CPUs, {} MB (+ {} MB container VM) for {key:?}",
-                grant.cpus, grant.mem, cmem_vm_mb
-            );
-        } else {
-            eprintln!(
-                "nicely: granted {} CPUs, {} MB for {key:?}",
-                grant.cpus, grant.mem
-            );
-        }
-    }
+    grant_reply.log(&key);
 
     // Nested wrappers subdivide this grant; their records go up the way this grant came down.
     let _ = crate::private_runtime_dir();
@@ -784,12 +792,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         c.env_remove("NICELY_CONTAINER_ARGS");
         c.env_remove("NICELY_TASK_ID");
     } else if !nested {
-        let cmem_for_cap = if container_mem_declared {
+        let cmem_for_cap = if container_floor {
             declared_cmem_at_grant.max(cap_cmem_host_mb).max(cmem_vm_mb)
         } else {
             0
         };
-        let container_cap = container_cap_mb(cmem_for_cap, cap, grant_reply.mem_ceiling_mb);
+        let container_cap = container_cap_mb(
+            cmem_for_cap,
+            if options.docker { 0 } else { cap },
+            grant_reply.mem_ceiling_mb,
+        );
         c.env("NICELY_TASK_ID", &task_id);
         c.env(
             "NICELY_CONTAINER_ARGS",
@@ -805,90 +817,26 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // on macOS). Without a cgroup this is also the enforcement: past the cap the whole task is
     // killed. Its CPU time likewise: the slice's or scope's cpu.stat, else the tree's own plus
     // reaped children's time.
-    let peak = Arc::new(AtomicU64::new(0));
-    let scope_peak = Arc::new(AtomicU64::new(0));
-    let cpu_ms = Arc::new(AtomicU64::new(0));
-    let peak_mc = Arc::new(AtomicU64::new(0));
-    let throttled_usec = Arc::new(AtomicU64::new(0));
-    let throttled_seen = Arc::new(AtomicBool::new(false));
-    let over = Arc::new(AtomicBool::new(false));
-    let sampler_done = Arc::new(AtomicBool::new(false));
+    let stats = Arc::new(watch::Watch::default());
     let twin = Arc::new(Mutex::new(
         crate::runtime::sampler::RootfulTwinTracker::new(Path::new("/sys/fs/cgroup"), unit_pid),
     ));
-    let watch = {
-        let (
-            peak,
-            scope_peak,
-            cpu_ms,
-            peak_mc,
-            throttled_usec,
-            throttled_seen,
-            over,
-            sampler_done,
-            twin,
-        ) = (
-            peak.clone(),
-            scope_peak.clone(),
-            cpu_ms.clone(),
-            peak_mc.clone(),
-            throttled_usec.clone(),
-            throttled_seen.clone(),
-            over.clone(),
-            sampler_done.clone(),
-            twin.clone(),
-        );
-        let cg = cgroup(sliced, unit_pid);
-        let scope_cg = sliced.then(|| scope_cgroup(unit_pid));
-        move |child_pid: i32, own_pgrp: bool| {
-            // From launch, not from when the sampler first gets a CPU: a startup burst counts.
-            let mut window = PeakWindow::new(std::time::Instant::now());
-            thread::spawn(move || {
-                loop {
-                    if sampler_done.load(Relaxed) {
-                        break;
-                    }
-                    let mb = if scoped {
-                        let (ms, mb, thr) = if sliced {
-                            let mut t = twin.lock().unwrap_or_else(|e| e.into_inner());
-                            sample_sliced(Path::new(&cg), &mut t)
-                        } else {
-                            cgroup_usage(&cg)
-                        };
-                        cpu_ms.fetch_max(ms, Relaxed);
-                        if let Some(us) = thr {
-                            throttled_usec.fetch_max(us, Relaxed);
-                            throttled_seen.store(true, Relaxed);
-                        }
-                        if let Some(ref scg) = scope_cg {
-                            scope_peak.fetch_max(cgroup_mem_peak_mb(scg), Relaxed);
-                        }
-                        mb
-                    } else {
-                        let (kb, cpu, pids) = task_usage(child_pid, own_pgrp);
-                        cpu_ms.fetch_max((cpu * 1000.0) as u64, Relaxed);
-                        let own_peak = crate::runtime::sampler::largest_peak_kb(&pids);
-                        if cap > 0 && (kb >> 10) as usize > cap && !over.swap(true, Relaxed) {
-                            if own_pgrp {
-                                unsafe { libc::killpg(child_pid, libc::SIGKILL) };
-                            }
-                            for p in pids {
-                                unsafe { libc::kill(p, libc::SIGKILL) };
-                            }
-                        }
-                        kb.max(own_peak) >> 10
-                    };
-                    peak.fetch_max(mb, Relaxed);
-                    if let Some(mc) =
-                        window.observe(std::time::Instant::now(), cpu_ms.load(Relaxed))
-                    {
-                        peak_mc.fetch_max(mc, Relaxed);
-                    }
-                    thread::sleep(Duration::from_millis(200));
-                }
-            });
-        }
+    let docker_usage = docker.map(|d| {
+        d.start(
+            task_id,
+            sliced.then(|| PathBuf::from(cgroup(true, unit_pid))),
+            stats.done.clone(),
+        )
+    });
+    let watch = watch::CommandWatch {
+        scoped,
+        sliced,
+        unit_pid,
+        cap,
+        twin: twin.clone(),
+        docker: docker_usage.clone(),
     };
+    let counters = stats.clone();
     if let Some(why) = &no_scope {
         eprintln!(
             "nicely: {why}: running without a systemd scope, so the kernel won't hold this task to \
@@ -905,7 +853,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             if let Some(gate) = gate {
                 gate.open();
             }
-            watch(pid, own_pgrp)
+            watch.start(counters, pid, own_pgrp)
         },
         |line| up.send(line),
     ) else {
@@ -940,7 +888,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             .filter(|&r| r > reaped_before)
             .unwrap_or(0)
     };
-    sampler_done.store(true, Relaxed);
+    stats.done.store(true, Relaxed);
+    let docker = docker::finish(docker_usage);
+
     // The slice outlives CMD: read it last, then stop it, and with it any work left in it (a
     // container still running would go on using a grant that's been given back). On an unclean
     // close (e.g. SIGKILL), the server stops the slice immediately (reap_task_slice), and a
@@ -954,11 +904,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             let leftovers = t.leftover_containers();
             (ms, mb, thr, detected, leftovers)
         };
-        cpu_ms.fetch_max(ms, Relaxed);
-        peak.fetch_max(mb, Relaxed);
+        stats.cpu_ms.fetch_max(ms, Relaxed);
+        stats.peak.fetch_max(mb, Relaxed);
         if let Some(us) = thr {
-            throttled_usec.fetch_max(us, Relaxed);
-            throttled_seen.store(true, Relaxed);
+            stats.throttled_usec.fetch_max(us, Relaxed);
+            stats.throttled_seen.store(true, Relaxed);
         }
         if leftovers.0 {
             eprintln!("{}", format_leftover_warning(&slice, &leftovers.1));
@@ -976,13 +926,14 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         (false, false, false)
     };
     drop(slice_lock);
-    let peak = peak
+    let peak = stats
+        .peak
         .load(Relaxed)
         .max(reaped)
         .max(outcome.leader_peak_kb >> 10);
     let kernel_oom = (scoped && oom_killed(&unit)) || slice_oom;
     // Without a cap, nothing of nicely's killed it: the machine ran out of memory.
-    let killed = over.load(Relaxed) || (cap > 0 && kernel_oom);
+    let killed = stats.over.load(Relaxed) || (cap > 0 && kernel_oom);
     if kernel_oom && cap == 0 {
         eprintln!("nicely: the kernel OOM-killed in the task (no memory declared, so no cap)");
     }
@@ -1002,30 +953,25 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             peak.max(cap as u64)
         ));
     }
-    let reported_peak = if killed { peak.max(cap as u64) } else { peak };
-    // The kernel's count for the reaped command and the descendants it waited for is exact, and
-    // has the last moments the sampler missed; the sampler has descendants nobody waited for.
-    let cpu_ms = cpu_ms.load(Relaxed).max(reaped_cpu);
-    // A run shorter than a window is its own: its average.
-    let peak_mc = peak_mc.load(Relaxed).max(cpu_ms * 1000 / dur_ms.max(1));
-    let scope_peak_mb = scope_peak.load(Relaxed);
-    let container_peak_mb =
-        observed_container_peak_mb(sliced, container_mem_declared, peak, scope_peak_mb);
-    // Additive lines older hops ignore (CONTRIBUTING: versions on one machine).
-    up.send(&format!("CPU {cpu_ms}"));
-    up.send(&format!("PEAK_MC {peak_mc}"));
-    if throttled_seen.load(Relaxed) {
-        up.send(&format!("THROTTLED_USEC {}", throttled_usec.load(Relaxed)));
-    }
-    if let Some(cmb) = container_peak_mb {
-        up.send(&format!("CONTAINER_PEAK_MB {cmb}"));
-    }
-    if twin_detected {
-        up.send("CONTAINER_CGROUP rootful-twin");
-    }
-    if container_left_running {
-        up.send("CONTAINER_LEFT_RUNNING 1");
-    }
+    let (reported_peak, history_peak) = docker.memory_peaks(
+        peak,
+        stats.combined_peak.load(Relaxed),
+        cmem_vm_mb > 0,
+        separate_container_booking,
+    );
+    let reported_peak = if killed {
+        reported_peak.max(cap as u64)
+    } else {
+        reported_peak
+    };
+    let scope_peak_mb = stats.scope_peak.load(Relaxed);
+    let container_peak_mb = if options.docker {
+        docker.peak_mb
+    } else {
+        observed_container_peak_mb(sliced, separate_container_booking, peak, scope_peak_mb)
+    };
+    let (cpu_ms, peak_mc) = stats.report_cpu(&up, reaped_cpu, docker.extra_cpu_ms, dur_ms);
+    up.report_containers(container_peak_mb, twin_detected, container_left_running);
     up.send(&format!("EXIT {rc} {reported_peak}"));
     let (daemon_peak_mb, daemon_shared, daemon_anon_peak_mb) = if unmeasured && !nested {
         up.finish_and_read_daemon_stats()
@@ -1036,7 +982,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         sliced,
         &grant_reply,
         declared_cmem_at_grant,
-        peak,
+        history_peak,
         scope_peak_mb,
         killed,
         cap,
@@ -1058,6 +1004,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 cpu_ms: Some(cpu_ms),
                 peak_mc: Some(peak_mc),
                 container_peak_mb,
+                docker_mb: docker.peak_mb,
                 daemon_peak_mb,
                 daemon_anon_peak_mb,
                 daemon_shared,
@@ -2145,6 +2092,25 @@ struct GrantReply {
     host_pid: Option<i32>,
 }
 
+impl GrantReply {
+    fn log(&self, key: &str) {
+        if std::env::var_os("NICELY_VERBOSE").is_none() {
+            return;
+        }
+        let extra = if self.cmem_host_mb > 0 {
+            format!(" (+ {} MB container)", self.cmem_host_mb)
+        } else if self.cmem_vm_mb > 0 {
+            format!(" (+ {} MB container VM)", self.cmem_vm_mb)
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "nicely: granted {} CPUs, {} MB{extra} for {key:?}",
+            self.grant.cpus, self.grant.mem
+        );
+    }
+}
+
 /// Parses `GRANT <cpus> <mem> [cmem_host=<MB> cmem_vm=<MB> alone=... asked_client=<MB> ceiling=<MB> ...]`.
 /// Unknown trailing key=value fields are ignored for additive wire compatibility.
 fn parse_grant_line(line: &str) -> Option<GrantReply> {
@@ -2933,6 +2899,8 @@ pub(crate) mod history {
         pub peak_mc: Option<u64>,
         /// Observed container peak memory (MB) when measurable (`cmb=<MB>`). Telemetry only.
         pub container_peak_mb: Option<u64>,
+        /// Measured labelled containers only. Legacy cmb= values can be differences of peaks.
+        pub docker_mb: Option<u64>,
         /// Max positive delta (MB) of the Linux Docker daemon cgroup over an `--unmeasured`
         /// task's window (`dmb=<MB>`). Telemetry only.
         pub daemon_peak_mb: Option<u64>,
@@ -2970,6 +2938,9 @@ pub(crate) mod history {
             container_peak_mb: f
                 .iter()
                 .find_map(|tok| tok.strip_prefix("cmb=")?.parse().ok()),
+            docker_mb: f
+                .iter()
+                .find_map(|tok| tok.strip_prefix("docker_mb=")?.parse().ok()),
             daemon_peak_mb: f
                 .iter()
                 .find_map(|tok| tok.strip_prefix("dmb=")?.parse().ok()),
@@ -3546,7 +3517,7 @@ pub(crate) mod history {
 
     fn format_line(r: &Run) -> String {
         format!(
-            "{}{} {} {}{}{}{}{}{}{}{}{}{}{}\n",
+            "{}{} {} {}{}{}{}{}{}{}{}{}{}{}{}\n",
             if r.failed && !r.killed { "failed " } else { "" },
             r.workers,
             r.mb,
@@ -3560,6 +3531,8 @@ pub(crate) mod history {
             if r.client_only { " client_only" } else { "" },
             r.container_peak_mb
                 .map_or_else(String::new, |c| format!(" cmb={c}")),
+            r.docker_mb
+                .map_or_else(String::new, |m| format!(" docker_mb={m}")),
             r.daemon_peak_mb
                 .map_or_else(String::new, |d| format!(" dmb={d}")),
             r.daemon_shared

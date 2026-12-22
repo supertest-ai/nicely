@@ -3,6 +3,19 @@
 Release notes for each version are on the [GitHub releases page](https://github.com/supertest-ai/nicely/releases).
 This file collects what the next release changes, so its notes are complete when it is tagged.
 
+## Unreleased
+
+### Breaking
+
+- Starting with 0.12.0, a minimum container booking above the active Docker VM budget
+  exits 69 immediately. It previously drained the host queue and ran alone.
+
+### Features
+
+- [`--docker`](docs/containers.md#measuring-running-containers) measures labelled
+  running containers through the local Engine and Linux cgroups. Their CPU and memory
+  inform future task bookings.
+
 ## 0.11.2
 
 ### Features

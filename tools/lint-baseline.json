@@ -10,7 +10,7 @@
   "src/engine/world/leases.rs::begin_close_lease": [68],
   "src/main.rs::main": [35],
   "src/runtime/mod.rs::serve": [27],
-  "src/wrapper.rs::main": [65]
+  "src/wrapper.rs::main": [61]
  },
  "files": {
   "src/bench.rs": [1424],
@@ -21,7 +21,7 @@
   "src/runtime/mod.rs": [858],
   "src/runtime/sampler.rs": [1897],
   "src/top.rs": [1940],
-  "src/wrapper.rs": [2920]
+  "src/wrapper.rs": [2894]
  },
  "too_many_lines": {
   "src/bench.rs::analyze": [223],
@@ -54,7 +54,7 @@
   "src/top.rs::running_table": [220],
   "src/top.rs::section": [109],
   "src/top.rs::title_line": [117],
-  "src/wrapper.rs::main": [684],
+  "src/wrapper.rs::main": [628],
   "src/wrapper.rs::nested": [201],
   "src/wrapper.rs::size_memory": [124]
  }

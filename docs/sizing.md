@@ -380,10 +380,9 @@ for OS memory-pressure pauses), `mem`, `container_mem`, `reservation`, `backstop
   - **Linux, sliced, rootful Docker (systemd driver, `≥ 0.9.3`):** Containers are measured for
     memory and CPU (`container_cgroup: "rootful-twin"`), without `MemoryMax`, `CPUQuota`, or
     automatic teardown.
-  - **macOS (Docker VM) and unsliced Linux:** Containers are not measured by history, `nicely bench`,
-    or `nicely bench`.
-  - Declare `--container-mem` and/or `--container-mem-per-worker` for cross-OS and macOS Docker VM
-    budgeting. Client `--mem` / `--mem-per-worker` is optional alongside `--container-mem*` (history
+  - **macOS (Docker VM) and unsliced Linux:** Use [`--docker`](containers.md#measuring-running-containers)
+    on the outer leaf and label all containers with `nicely.task=$NICELY_TASK_ID` for measured bookings.
+  - Use `--container-mem` and/or `--container-mem-per-worker` for explicit floors. Client `--mem` / `--mem-per-worker` is optional alongside `--container-mem*` (history
     learns `client_only` client memory, including undeclared ranged auto-fit), unless you need a
     run-one client floor under Linux slice `MemoryMax`. **Never add `--unmeasured` to ranged
     `--container-mem*` tasks** — it disables elastic narrowing and client history. See
@@ -412,5 +411,3 @@ for OS memory-pressure pauses), `mem`, `container_mem`, `reservation`, `backstop
 > - **`nicely suggest`:** history-driven multi-run sizing recommendations across past runs.
 > - **Drift view:** a built-in view comparing declared task lines against ongoing observed peaks and
 >   widths.
-> - **macOS container measurement by label:** measuring per-task container memory inside the macOS
->   Docker VM via the `nicely.task=<id>` label.

@@ -1683,3 +1683,93 @@ fn http_status(addr: &str) -> serde_json::Value {
     let body = resp.split_once("\r\n\r\n").map_or("", |(_, b)| b);
     serde_json::from_str(body).unwrap_or_default()
 }
+
+#[test]
+fn docker_task_counts_only_its_label_and_learns_the_next_container_booking() {
+    let dir = tempfile::tempdir().unwrap();
+    let docker = write_fake_docker(dir.path(), "#!/bin/sh\necho '4294967296 linux'\n");
+    let e = Env::new_with_env(
+        "engine",
+        &["--pool", "4", "--reserve", "0"],
+        &[("NICELY_TEST_DOCKER", docker.to_str().unwrap())],
+    );
+    let socket = e.dir.join("engine");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    for run in 1..=2 {
+        let mut child = e
+            .nicely(&[
+                "--docker",
+                "--container-mem",
+                "100M",
+                "--mem",
+                "120M",
+                "--key",
+                "labelled",
+                "--",
+                "sh",
+                "-c",
+                "echo $NICELY_TASK_ID > id; while [ ! -f go ]; do sleep 0.02; done",
+            ])
+            .env("DOCKER_HOST", format!("unix://{}", socket.display()))
+            .env_remove("DOCKER_CONTEXT")
+            .spawn()
+            .unwrap();
+        let mut seen = 0;
+        until(20, "two complete labelled samples", || {
+            assert!(child.try_wait().unwrap().is_none());
+            let Ok((mut stream, _)) = listener.accept() else {
+                return false;
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+            let request = lines.next().unwrap();
+            for line in lines {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let id = fs::read_to_string(e.dir.join("id")).unwrap_or_default();
+            let body = if request.contains("/info ") {
+                serde_json::json!({"MemTotal":4294967296u64,"OSType":"linux"})
+            } else if request.contains("/containers/json") {
+                serde_json::json!([
+                    {"Id":"a".repeat(64),"Labels":{"nicely.task":id.trim()}},
+                    {"Id":"b".repeat(64),"Labels":{"nicely.task":"ffffffffffffffff"}}
+                ])
+            } else if request.contains("/stats?") {
+                let ours = request.contains(&"a".repeat(64));
+                if ours {
+                    seen += 1;
+                }
+                serde_json::json!({"memory_stats":{"usage":if ours {400u64<<20} else {2000u64<<20}},
+                    "cpu_stats":{"cpu_usage":{"total_usage":2_000_000_000u64}}})
+            } else {
+                serde_json::json!({})
+            };
+            write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}").unwrap();
+            seen >= 2
+        });
+        fs::write(e.dir.join("go"), "").unwrap();
+        assert!(child.wait().unwrap().success());
+        fs::remove_file(e.dir.join("go")).unwrap();
+        fs::remove_file(e.dir.join("id")).unwrap();
+        until(10, "task recorded", || e.records("task").len() >= run);
+        let task = &e.records("task")[run - 1];
+        assert_eq!(task["container_peak_mb"], 400, "{task}");
+        assert!(
+            task["cpu_ms"]
+                .as_u64()
+                .is_some_and(|ms| (2000..4000).contains(&ms)),
+            "{task}"
+        );
+        assert_eq!(
+            task["container_mem_vm_mb"],
+            if run == 1 { 100 } else { 500 },
+            "{task}"
+        );
+        assert_eq!(task["mem_mb"], 120, "{task}");
+    }
+}
