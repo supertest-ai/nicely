@@ -10,6 +10,54 @@ platform enforces, what stays outside `nicely`'s scope, and how to size containe
 - Want the rationale behind the current model, past approaches, and open proposals? See [Container Governing: Design History and Trade-offs](container-design-history.md).
 - Auditing peaks and wait reasons from `events-YYYY-MM.jsonl`? See [Telemetry & Replay](analysis.md).
 
+## Measuring running containers
+
+Use `--docker` on the outermost container task. Give native and container
+implementations distinct history keys. Keep the worker count elastic.
+
+```sh
+nicely --docker --cpus 1..4 --key api:integration -- sh -c '
+  docker run --rm $NICELY_CONTAINER_ARGS my-test-image --workers "$NICELY_CPUS"
+'
+```
+
+The wrapper uses the current Docker context or `DOCKER_HOST` to find a local
+Unix socket (Engine API 1.44). Use the same local engine for the command and
+the server's VM probe. Governing off skips Docker entirely. With governing on,
+an unavailable Engine or missing matching VM grant exits 69. Nested tasks
+share the outer label and sampler. Putting the flag only on a child cannot
+activate a sampler in its parent. The flag conflicts with `--unmeasured`.
+
+Forward `nicely.task=$NICELY_TASK_ID` on **every** create, including test
+helpers and Compose services. Keep `NICELY_CGROUP_PARENT` where available.
+The wrapper polls labelled containers every 200 ms plus request time. Linux
+reads the cgroup if the inspected PID belongs to that container. Otherwise
+the wrapper uses Engine stats, including for Colima. The largest simultaneous
+sum of current memory and the largest individual kernel peak both set floors
+under `container_peak_mb`. The task's `cpu_ms` and `peak_mc` include CPU
+outside its slices. In-slice work already counts. The server's live process
+sampler still sees only local processes and cgroups.
+
+- **Linux without container floors** learns the combined host peak, including
+  labelled containers outside the slice. With floors, the client scope or
+  process tree and labelled containers are sized separately.
+- **macOS with Colima** keeps the event's `peak_mb` and client learning
+  host-only. With neither container history nor floors, the first run uses
+  minimum width and reserves 75% of the Engine's `MemTotal` on the VM.
+  Host tasks can still run. This reservation is not a guest memory limit.
+- **Separate container bookings** apply 25% headroom to measured
+  `docker_mb=` history using the same width fit as client memory. Explicit
+  container declarations remain floors. Without a container declaration,
+  `--docker` does not copy a client cap onto each container. A Linux slice
+  with a declared client limit still caps the entire slice.
+
+A container can start and finish between polls. Current-only stats miss
+short spikes and the last CPU increment before removal. Missing samples
+produce no `docker_mb=` evidence. Keep test harness cleanup and check for
+missing labels if the wrapper warns. Colima does not expose guest cgroup
+files, and image builds remain outside this feature. See
+[ADR 0004](adr/0004-docker-container-accounting.md).
+
 ## What nicely handles
 
 ### Admission, width choice, and placeholders
@@ -29,7 +77,7 @@ starting:
 
 ### Container memory declarations (`--container-mem`, `--container-mem-per-worker`)
 
-A task that starts containers declares its containers' memory (client `--mem` / `--mem-per-worker`
+A task can declare a floor for container memory (client `--mem` / `--mem-per-worker`
 is optional — history learns `client_only` client memory, including undeclared ranged auto-fit —
 unless you need a run-one client floor under Linux slice `MemoryMax`):
 
@@ -216,12 +264,13 @@ arrives.
   `NICELY_CONTAINER_ARGS --memory`) by that ceiling, and refuses impossible tasks immediately with
   exit `69`. See
   [Machine backstops](how-it-works.md#4-machine-backstops).
-- **Oversize run-alone:** Tasks whose lowest-width booking exceeds `mem_budget_mb` or the macOS
-  Docker VM budget wait non-blocking for `alone_grace_s` (default `600` s; configured via
+- **Impossible VM requests** exit `69` immediately when even the minimum width exceeds
+  the active VM budget. The scheduler narrows a range that fits at a smaller width.
+- **Oversize run-alone:** Tasks whose lowest-width host booking exceeds `mem_budget_mb` wait non-blocking for `alone_grace_s` (default `600` s; configured via
   `--alone-grace`, `NICELY_ALONE_GRACE_S`, or `alone_grace_s` in `config.toml`), then drain the
   machine and run alone at their lowest width with caps computed from what they asked for. See
   [Oversize jobs](how-it-works.md#oversize-jobs-running-alone-grace-draining-and-ceiling-refusal).
-- **Relevant exit codes:** `69` (lowest-width host booking exceeds Linux hard cgroup ceiling), `70`
+- **Relevant exit codes:** `69` (lowest-width booking exceeds the Linux ceiling or VM budget), `70`
   (server refusal or unreachable), and `76` (running server predates a requested flag and cannot
   safely be retired — see
   [flag minimum versions](troubleshooting.md#how-a-wrapper-handles-version-differences) and
@@ -265,19 +314,21 @@ services:
   app:
     image: my-app:test
     cgroup_parent: "${NICELY_CGROUP_PARENT:-}"
+    labels:
+      nicely.task: "${NICELY_TASK_ID:-}"
 ```
 
 ### 2. Forward the task slice from test harnesses (testcontainers)
 
 Code that talks to the Docker API directly (such as testcontainers) cannot shell-split
 `$NICELY_CONTAINER_ARGS`. Read `NICELY_CGROUP_PARENT` and set `HostConfig.CgroupParent` when it is
-non-empty (optionally forwarding `NICELY_TASK_ID` as the `nicely.task` label for diagnostics or
-cleanup):
+non-empty. With `--docker`, also forward `NICELY_TASK_ID` as the `nicely.task` label.
 
 With testcontainers-go, set it through `HostConfigModifier`:
 
 ```go
 req := testcontainers.ContainerRequest{
+    Labels: map[string]string{"nicely.task": os.Getenv("NICELY_TASK_ID")},
 	Image: "my-test-image",
 	HostConfigModifier: func(hc *container.HostConfig) {
 		if p := os.Getenv("NICELY_CGROUP_PARENT"); p != "" {
@@ -368,6 +419,8 @@ docker run -d $NICELY_CONTAINER_ARGS --label "client.run=$run_id" my-service
 ```
 
 ## Enforcement by platform
+
+The table describes the default path. [Measured Docker tasks](#measuring-running-containers) also sample labelled containers outside Linux slices and inside Colima.
 
 Linux splits three ways. *Sliced* means `systemd-run` and `busctl` are present, the systemd user
 bus is reachable, `NICELY_CGROUP` is not `0`, and the task is top-level. A top-level task with no
