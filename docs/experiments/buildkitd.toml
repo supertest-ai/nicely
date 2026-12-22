@@ -1,0 +1,12 @@
+[worker.oci]
+  enabled = true
+  max-parallelism = 4
+  gc = true
+  reservedSpace = "4GB"
+  maxUsedSpace = "48GB"
+  minFreeSpace = "80GB"
+[worker.containerd]
+  enabled = false
+[history]
+  maxEntries = 128
+  maxAge = 86400

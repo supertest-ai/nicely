@@ -499,3 +499,20 @@ Fit a non-decreasing line `peak(w) = base + per_worker · w` lying on or above t
   the job oversize.
 - **Ceiling (`B` in `--cpus A..B`):** Set `B` to the scaling knee measured from `nicely bench` or
   Query 1 in [docs/analysis.md](analysis.md#1-the-knee-per-task-width-against-duration).
+
+## Experimental image build accounting
+
+The [shared BuildKit trial](experiments/buildkit-soak.md) covers an opt-in Linux
+command for a managed, single-node remote builder. For instance, with a builder
+named `ci-runc` and a Dockerfile frontend that records usage:
+
+```sh
+nicely build --builder ci-runc --key app:ci-image --cpus 2 --mem 1536M -- --load -t app:ci .
+```
+
+Pass the arguments to `docker buildx build` after the separator, including
+`--load` for a local image. Nicely supplies `--builder` and `--metadata-file`.
+The CPU and memory values are fallbacks and learned values can go below them.
+Use a distinct key per image and target. The command supports the standard
+`--class` override before the separator. See [ADR 0005](adr/0005-shared-buildkit.md)
+for attribution, limits, cache handling and failure behavior.
