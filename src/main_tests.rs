@@ -1705,7 +1705,7 @@ fn serve_takes_each_share_as_name_memory_and_members_and_refuses_a_malformed_one
     let parse = |args: &[&str]| cli::ServeOptions::try_parse_from(args).map(|o| o.share);
     let shares = parse(&["--share", "docker-build:16G:2", "--share", "lint.x_1:512:1"]).unwrap();
     let got: Vec<_> = (shares.iter())
-        .map(|s| (s.name.as_str(), s.mem_mb, s.max))
+        .map(|s| (s.name.as_str(), s.mem_mb, s.max_running))
         .collect();
     assert_eq!(got, [("docker-build", 16_384, 2), ("lint.x_1", 512, 1)]);
     for bad in [

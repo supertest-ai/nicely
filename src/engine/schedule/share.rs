@@ -1,4 +1,5 @@
-//! Holding `--share` members while their share runs its most (ADR 0005).
+//! Holding back a task that joins a share (`nicely serve --share NAME:MEM:MAX`, see
+//! docs/adr/0005-standing-share-bookings.md) while MAX of the share's members already run.
 use std::collections::BTreeMap;
 
 use crate::engine::types::{BlockReason, QueueId, TaskId};
@@ -13,7 +14,7 @@ pub(super) fn hold(
     held: &mut BTreeMap<TaskId, (BlockReason, String)>,
 ) -> Vec<QueueId> {
     let mut free: BTreeMap<&str, (usize, usize)> = (w.config.shares.iter())
-        .map(|s| (s.name.as_str(), (s.max, s.max)))
+        .map(|s| (s.name.as_str(), (s.max_running, s.max_running)))
         .collect();
     let share = |tid: &TaskId| w.tasks[tid].want.share.as_deref();
     for (tid, _) in w.tasks.iter().filter(|(_, t)| t.grant.is_some()) {

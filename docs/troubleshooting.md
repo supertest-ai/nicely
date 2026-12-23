@@ -163,6 +163,7 @@ What the `blocked by` reason means:
 | `reservation` | Fits in the current room, but held behind the queue head's EASY reservation or no-backfill rule so it does not delay the head. |
 | `backstop` | OS memory pressure paused new memory grants (`mem_backstop`). |
 | `priority` | Fits in the current room, but a higher priority class (`interactive` or `gate`) holds the head. |
+| `share` | Its `--share` already runs as many members as the server allows; it starts when a member ends. |
 | `parent` | Nested task waiting for room inside its parent wrapper's grant. |
 
 If you want earlier stderr progress messages from waiting wrappers, lower `NICELY_WAIT_EVERY`

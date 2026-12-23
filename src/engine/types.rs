@@ -443,14 +443,15 @@ pub struct EngineConfig {
 }
 
 /// One standing booking for work nicely can't measure per task, such as the builds Docker's
-/// embedded BuildKit runs in its own cgroup (`--share NAME:MEM:MAX`, ADR 0005). Its memory comes off
-/// the host budget once, whether or not a member runs, and at most `max` tasks that join it with
-/// `--share NAME` run at once.
+/// embedded BuildKit runs in its own cgroup (`--share NAME:MEM:MAX`, ADR 0005). Its memory comes
+/// off the host budget once, whether or not a member runs, and at most `max_running` tasks that
+/// join it with `--share NAME` run at once.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareConfig {
     pub name: String,
     pub mem_mb: usize,
-    pub max: usize,
+    /// How many of its members may hold a grant at once.
+    pub max_running: usize,
 }
 
 impl EngineConfig {
