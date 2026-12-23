@@ -264,13 +264,17 @@ arrives.
   `NICELY_CONTAINER_ARGS --memory`) by that ceiling, and refuses impossible tasks immediately with
   exit `69`. See
   [Machine backstops](how-it-works.md#4-machine-backstops).
-- **Impossible VM requests** exit `69` immediately when even the minimum width exceeds
-  the active VM budget. The scheduler narrows a range that fits at a smaller width.
-- **Oversize run-alone:** Tasks whose lowest-width host booking exceeds `mem_budget_mb` wait non-blocking for `alone_grace_s` (default `600` s; configured via
+- **Oversize run-alone:** Tasks whose lowest-width booking exceeds `mem_budget_mb` or the macOS
+  Docker VM budget wait non-blocking for `alone_grace_s` (default `600` s; configured via
   `--alone-grace`, `NICELY_ALONE_GRACE_S`, or `alone_grace_s` in `config.toml`), then drain the
   machine and run alone at their lowest width with caps computed from what they asked for. See
   [Oversize jobs](how-it-works.md#oversize-jobs-running-alone-grace-draining-and-ceiling-refusal).
-- **Relevant exit codes:** `69` (lowest-width booking exceeds the Linux ceiling or VM budget), `70`
+- **Refusing impossible VM requests (opt-in):** Start the server with `nicely serve
+  --refuse-oversize-vm` to have a task exit `69` at once when even its lowest-width container
+  booking exceeds the Docker VM budget, instead of draining the machine to run alone. A range that
+  fits at a smaller width still narrows.
+- **Relevant exit codes:** `69` (lowest-width host booking exceeds Linux hard cgroup ceiling, or
+  with `--refuse-oversize-vm` the container booking exceeds the VM budget), `70`
   (server refusal or unreachable), and `76` (running server predates a requested flag and cannot
   safely be retired — see
   [flag minimum versions](troubleshooting.md#how-a-wrapper-handles-version-differences) and

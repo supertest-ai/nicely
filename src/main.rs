@@ -466,7 +466,7 @@ pub(crate) fn is_served_by_parent(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--docker] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely retire --when-idle\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--refuse-oversize-vm] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--docker] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely retire --when-idle\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
     );
     exit(64)
 }
@@ -592,6 +592,7 @@ fn main() {
                 exit(64);
             }
             cfg.queue_aware_growth = options.queue_aware_growth;
+            cfg.refuse_oversize_vm = options.refuse_oversize_vm;
             cfg.args_source = Some(
                 std::env::var(config::SERVE_ARGS_SOURCE_ENV)
                     .ok()

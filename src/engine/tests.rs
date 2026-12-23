@@ -2159,13 +2159,14 @@ fn container_mem_tasks_exceeding_budget_run_serially_with_container_mem_wait() {
 }
 
 #[test]
-fn impossible_vm_minimum_is_refused_without_blocking_other_work() {
+fn refuse_oversize_vm_refuses_impossible_vm_minimum_without_blocking_other_work() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
         for running in [false, true] {
             let mut cfg = EngineConfig::new(8, 16_000);
             cfg.sched = sched;
             cfg.alone_grace_s = 0;
             cfg.container_vm_mem_mb = Some(4_096);
+            cfg.refuse_oversize_vm = true;
             let mut s = EngineState::new(cfg, 1_700_000_000_000);
             let mut seq = 0;
             if running {
@@ -2207,6 +2208,169 @@ fn impossible_vm_minimum_is_refused_without_blocking_other_work() {
             assert_eq!(s.world.reserved_container_mem_mb(), 500);
             s.world.check_invariants().unwrap();
         }
+    }
+}
+
+#[test]
+fn oversize_container_mem_task_runs_alone_without_deadlocking() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.sched = sched;
+        cfg.alone_grace_s = 0; // test immediate draining once an oversize VM head waits
+        cfg.container_vm_mem_mb = Some(4_096); // budget = 3072 MB
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0;
+
+        // Oversize task (5000 > 3072) starts immediately when no other cmem task runs.
+        let e1 = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_cmem(1, 1, PriorityClass::Gate, 5_000),
+        );
+        assert!(
+            e1.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(1),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )),
+            "{sched:?}: lone oversize cmem task must run"
+        );
+        s.world.check_invariants().unwrap();
+
+        // While oversize runs, even a small cmem task must wait.
+        let e2 = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_cmem(1, 1, PriorityClass::Gate, 500),
+        );
+        assert!(!e2.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                conn: ConnId(2),
+                frame: ServerFrame::GrantTask { .. }
+            }
+        )));
+
+        // Finish oversize -> small task starts.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_rel = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        assert!(e_rel.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                conn: ConnId(2),
+                frame: ServerFrame::GrantTask { .. }
+            }
+        )));
+
+        // Another oversize arrives while small (500 MB) runs -> waits on container_mem.
+        let e3 = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame_cmem(1, 1, PriorityClass::Gate, 5_000),
+        );
+        assert!(!e3.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                conn: ConnId(3),
+                frame: ServerFrame::GrantTask { .. }
+            }
+        )));
+        assert_eq!(
+            s.world.tasks[&TaskId(3)].last_blocked.as_ref().map(|b| b.0),
+            Some(crate::engine::types::BlockReason::ContainerMem),
+            "{sched:?}: oversize task waiting behind active cmem task"
+        );
+
+        // While oversize task 3 waits behind task 2, a small cmem task 4 that would fit alongside
+        // task 2 (500 + 500 <= 3072) must not backfill past the waiting head (EASY/Group guard
+        // spare_cmem == 0 for an oversize head; FIFO head blocks it too).
+        let e4 = request(
+            &mut s,
+            &mut seq,
+            ConnId(4),
+            None,
+            want_frame_cmem(1, 1, PriorityClass::Gate, 500),
+        );
+        assert!(
+            !e4.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(4),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )),
+            "{sched:?}: small cmem task must not backfill past waiting oversize cmem head"
+        );
+        s.world.check_invariants().unwrap();
+
+        // Finish task 2 -> oversize task 3 is granted before task 4, while task 4 still waits.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_rel2 = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+        assert!(
+            e_rel2.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(3),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )),
+            "{sched:?}: oversize task 3 must be granted when task 2 finishes"
+        );
+        assert!(
+            !e_rel2.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(4),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )),
+            "{sched:?}: task 4 must still wait while oversize task 3 runs"
+        );
+        s.world.check_invariants().unwrap();
+
+        // Finish task 3 -> task 4 finally gets its grant.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(3),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_rel3 = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(3) });
+        assert!(
+            e_rel3.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(4),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )),
+            "{sched:?}: task 4 must run once oversize task 3 finishes"
+        );
+        s.world.check_invariants().unwrap();
     }
 }
 
@@ -4622,6 +4786,80 @@ fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
 }
 
 #[test]
+fn oversize_container_vm_task_waits_for_non_container_tasks_and_runs_alone() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.container_vm_mem_mb = Some(4_096); // VM budget = 3072 MB
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Non-container task 1 is running (cmem = 0).
+        let e1 = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 500),
+        );
+        assert_eq!(granted_conns(&e1), vec![ConnId(1)], "{sched:?}");
+
+        // Oversize VM task 2 (cmem=5000 > 3072, fits 16000 host budget) arrives: must wait for
+        // non-container task 1 too (not run alongside it).
+        let e2 = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_mem_and_cmem(1, 4, 0, 100, 5_000, PriorityClass::Gate),
+        );
+        assert!(
+            granted_conns(&e2).is_empty(),
+            "{sched:?}: oversize VM task must wait for non-container tasks too: {e2:?}"
+        );
+
+        // When non-container task 1 finishes, oversize VM task 2 runs alone at lo=1 with full
+        // host budget booked.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_rel = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        assert_eq!(
+            granted_conns(&e_rel),
+            vec![ConnId(2)],
+            "{sched:?}: oversize VM task must start once non-container task ends"
+        );
+        assert_eq!(s.world.tasks[&TaskId(2)].grant.map(|g| g.cpus), Some(1));
+        assert_eq!(
+            s.world.reserved_mem_mb(),
+            s.world.host_mem_budget_mb(),
+            "{sched:?}"
+        );
+        assert_eq!(s.world.host_mem_budget_mb(), 12_928, "{sched:?}");
+
+        // Non-container task 3 arriving while oversize VM task runs alone must queue.
+        let e3 = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame(1, 1, PriorityClass::Gate, None),
+        );
+        assert!(
+            granted_conns(&e3).is_empty(),
+            "{sched:?}: non-container task must queue while oversize VM task runs alone"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
 fn hard_ceiling_refuses_above_ceiling_and_runs_alone_between_budget_and_ceiling() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
         // Hard ceiling 24000 MB -> budget 18000 MB, mem_avail 12000 MB.
@@ -5194,12 +5432,65 @@ fn container_mem_per_worker_lowest_booking_drives_oversize_run_alone_and_ceiling
             want_cmem_pw(4, 8, 200, 500, 1_000),
         );
         assert!(
-            e_vm_wait.iter().any(|e| matches!(e, Effect::Send {
-            conn: ConnId(2), frame: ServerFrame::RefuseUnavailable {message}
-        } if message.contains("4500") && message.contains("3072"))),
-            "{sched:?}: {e_vm_wait:?}"
+            granted_conns(&e_vm_wait).is_empty(),
+            "{sched:?}: VM-oversize cmem_pw task must wait for non-container task too"
         );
-        assert_eq!(s_vm.world.reserved_container_mem_mb(), 0);
+        let why_vm = s_vm.world.tasks[&TaskId(2)]
+            .last_blocked
+            .as_ref()
+            .map(|b| b.1.clone())
+            .unwrap_or_default();
+        assert!(
+            why_vm.contains("4500") && why_vm.contains("3072"),
+            "{sched:?}: expected VM oversize reason naming 4500/3072, got {why_vm:?}"
+        );
+
+        send(
+            &mut s_vm,
+            &mut seq_vm,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_vm_alone = send(
+            &mut s_vm,
+            &mut seq_vm,
+            WireKind::ConnClosed { conn: ConnId(1) },
+        );
+        let vm_grant = e_vm_alone
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::Send {
+                    conn: ConnId(2),
+                    frame:
+                        ServerFrame::GrantTask {
+                            cpus,
+                            mem_mb,
+                            cmem_host_mb,
+                            alone,
+                            asked_client_mb,
+                            ..
+                        },
+                } => Some((*cpus, *mem_mb, *cmem_host_mb, *alone, *asked_client_mb)),
+                _ => None,
+            })
+            .expect("VM-oversize cmem_pw task must run alone once machine clears");
+        assert_eq!(
+            vm_grant,
+            (
+                4,
+                200,
+                0,
+                Some(OversizeKind::ContainerVm {
+                    asked_mb: 4_500,
+                    budget_mb: 3_072,
+                }),
+                Some(200),
+            ),
+            "{sched:?}"
+        );
+        assert_eq!(s_vm.world.reserved_container_mem_mb(), 4_500, "{sched:?}");
         s_vm.world.check_invariants().unwrap();
 
         // 3. Hard memory ceiling refusal ONLY because of `per_worker * lo`:

@@ -29,8 +29,11 @@ Keep the client and container histories separate when booking the VM or
 using container floors. Reuse the width fit and headroom. Linux without
 container floors learns the combined task footprint. A Mac without evidence
 or floors starts with the measured VM budget reserved for one learning run.
-Reject an impossible minimum before scheduling, even when the host is idle.
-A fitting range can still narrow. Leave host-only oversize behavior intact.
+A minimum that can never fit the VM keeps today's default: it waits and runs
+alone. `nicely serve --refuse-oversize-vm` opts in to rejecting it before
+scheduling, even when the host is idle, so an impossible booking exits 69
+instead of draining the queue. A fitting range can still narrow. Leave
+host-only oversize behavior intact.
 
 ## Limits
 
