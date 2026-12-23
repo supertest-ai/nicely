@@ -10496,11 +10496,11 @@ fn a_req_without_its_protocol_is_refused_naming_the_minimum_nicely_run() {
     );
 }
 
-fn docker_build(mem_mb: usize, max: usize) -> crate::engine::types::ShareConfig {
+fn docker_build(mem_mb: usize, max_running: usize) -> crate::engine::types::ShareConfig {
     crate::engine::types::ShareConfig {
         name: "docker-build".into(),
         mem_mb,
-        max,
+        max_running,
     }
 }
 
@@ -10562,8 +10562,9 @@ fn a_share_books_its_memory_once_and_real_use_inside_it_is_not_counted_again() {
         );
         assert!(granted_conns(&e).is_empty(), "{sched:?}: {e:?}");
 
-        // The builds now really use the share: available memory falls by it, but the budget
-        // already counted it, so once the other task ends the waiting one fits both.
+        // The builds now really use the share's memory, so the machine reports 8000 MB available.
+        // The budget already counted that memory and doesn't count it again: once the 5000 MB
+        // task ends, the waiting 5000 MB task fits under both the budget and available memory.
         sample_mem(&mut s, &mut seq, 8_000, false, vec![]);
         let e = finish(&mut s, &mut seq, ConnId(3));
         assert_eq!(granted_conns(&e), vec![ConnId(4)], "{sched:?}: {e:?}");
@@ -10572,7 +10573,7 @@ fn a_share_books_its_memory_once_and_real_use_inside_it_is_not_counted_again() {
 }
 
 #[test]
-fn a_share_runs_at_most_its_members_in_arrival_order_and_a_held_member_blocks_no_one() {
+fn a_full_share_holds_its_next_member_until_one_ends_without_holding_other_work() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
         let mut cfg = EngineConfig::new(8, 24_000);
         cfg.sched = sched;

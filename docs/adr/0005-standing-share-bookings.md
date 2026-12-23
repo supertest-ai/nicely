@@ -8,11 +8,11 @@ On our build hosts, nicely overbooks Docker image builds. Each build task books 
 under 2 GB. The hosts queue work at 87–91% of the memory budget booked while about 16 GB is free.
 
 Docker's embedded BuildKit runs a build's `RUN` steps in its own cgroup, outside the task's slice,
-so nicely can't measure one build. Two builds can also share one step execution. ADR 0004 confirms
-that image builds are outside per-task container accounting. Running BuildKit as a separate service
-was tried and parked. We keep the embedded builder.
+so nicely can't measure one build. Two builds can also share one step execution, so its cost
+can't be split between them. Running BuildKit as a separate service was tried and parked. We keep
+the embedded builder.
 
-Before this change, nicely could express neither of the two things we need:
+Up to 0.11, nicely can express neither of the two things we need:
 
 - A booking held for a group of tasks rather than for any one of them. A `nicely run --mem` lease
   could stand in for it, but only while a process stays alive to hold it. The lease also holds a
@@ -35,8 +35,9 @@ nicely --cpus 4 --share docker-build -- docker build .
 - **Members book only their own cost.** A member is sized like any task, from its declaration or
   its history. For `docker build` that cost is the measured client, about 110 MB.
 - **At most `MAX` members run.** Further members wait with reason `share`. Free slots go to members
-  in queue order, so a member never passes one that arrived earlier. A held member is left out of
-  the queue walk, so it is never the head. It holds no reservation and blocks no work behind it.
+  in queue order, so a member never passes one that arrived earlier. A member waiting for a slot is
+  left out of the queue walk, so it is never the head. It holds no reservation and blocks no work
+  behind it.
 - **Defaults are unchanged.** A server without `--share` behaves as before. A task naming a share
   the server doesn't have is an ordinary task. Wrappers send the name as the additive `share=` wire
   key. A wrapper with `--share` won't hand off to a server older than 0.12.0. It waits to replace
@@ -49,8 +50,9 @@ Size `MEM` as `MAX` times a cold build's peak, for example 2 × 8 GB.
 Admission uses `min(budget − bookings, available memory)`. The share sits on the budget side only.
 It is never subtracted from the available memory the server samples.
 
-- BuildKit's real use lowers available memory. Both sides are taken as a minimum and never added,
-  so memory BuildKit really uses inside its share is counted once.
+- BuildKit's real use lowers available memory. Admission takes the smaller of the budget side and
+  available memory and never adds them, so memory BuildKit really uses inside its share is counted
+  once.
 - When BuildKit uses more than its share, the excess shows in available memory. It then limits
   admission like any other use outside nicely.
 - While no build runs, the budget side keeps the share free for the next build.

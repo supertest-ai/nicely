@@ -369,7 +369,8 @@ The monthly log under `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` records `kin
 
 `wait_by` labels are `cpu`, `cpu_feedback` (split out of `backstop` in `0.9.0`, leaving `backstop`
 for OS memory-pressure pauses), `mem`, `container_mem`, `reservation`, `backstop`, `priority`,
-`unknown`, and `parent` (nested tasks).
+`share` (its `--share` already runs as many members as it allows), `unknown`, and `parent` (nested
+tasks).
 
 ## 6. Containers and image builds
 

@@ -155,11 +155,13 @@ fn share(value: &str) -> Result<ShareConfig, &'static str> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     match (crate::wrapper::size_mb(mem), max.parse::<usize>()) {
-        (Some(mem_mb), Ok(max)) if name_ok && mem_mb > 0 && max > 0 => Ok(ShareConfig {
-            name: name.to_string(),
-            mem_mb,
-            max,
-        }),
+        (Some(mem_mb), Ok(max_running)) if name_ok && mem_mb > 0 && max_running > 0 => {
+            Ok(ShareConfig {
+                name: name.to_string(),
+                mem_mb,
+                max_running,
+            })
+        }
         _ => Err(bad),
     }
 }

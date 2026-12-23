@@ -846,12 +846,12 @@ pub(super) fn a_task_fits_with_another_pool_core(w: &WorldState) -> bool {
         return false;
     }
     let room = SimRoom::from_world(w);
-    let mut held = BTreeMap::new();
-    share::hold(w, unified_queue(w), &mut held);
+    let mut held_by_share = BTreeMap::new();
+    share::hold(w, unified_queue(w), &mut held_by_share);
     w.tasks
         .values()
         .filter(|t| t.grant.is_none() && !t.done && container_vm_ready(w, t))
-        .filter(|t| !held.contains_key(&t.id))
+        .filter(|t| !held_by_share.contains_key(&t.id))
         .any(|t| {
             let mut input = task_decide_input(w, t, policy, room, 0, None);
             if pool::decide_mc(&input).is_some() {

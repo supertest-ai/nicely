@@ -356,7 +356,7 @@ one-line error (exiting `76`) if the server speaks another protocol.
     (see [how-it-works.md](how-it-works.md#4-machine-backstops)).
   - `head`, `runs`, `running`, `queue`: current queue head reservation, per-run summaries, running
     tasks (carrying `task_id` when sent by the wrapper), and queued tasks with `task_id`, `blocked`
-    (`cpu`, `cpu_feedback`, `mem`, `container_mem`, `reservation`, `backstop`, `priority`), `why`,
+    (`cpu`, `cpu_feedback`, `mem`, `container_mem`, `reservation`, `backstop`, `priority`, `share`), `why`,
     `start_in_s`, and `start_at_least`. Task `pid` and `pgid` use host IDs as seen by the server.
     Each task carries `uid`, the kernel-verified uid of the user who asked (new in schema 3; never
     in `/v1/status`).

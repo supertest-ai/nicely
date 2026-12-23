@@ -4775,3 +4775,51 @@ fn a_queued_wrapper_whose_binary_is_replaced_still_starts_its_command() {
     assert!(out.status.success(), "{out:?}");
     assert!(e.dir.join("ran").exists());
 }
+
+#[test]
+fn a_full_share_holds_its_next_member_until_one_ends_and_books_its_memory_once() {
+    let e = Env::new(
+        "share",
+        &[
+            "--pool",
+            "4",
+            "--mem-budget",
+            "4000",
+            "--share",
+            "builds:1G:1",
+        ],
+    );
+    assert_eq!(status_json(&e)["mem_budget_mb"], 4000 - 1024);
+    let a = e
+        .nicely(&[
+            "--key",
+            "a",
+            "--share",
+            "builds",
+            "--",
+            "sh",
+            "-c",
+            "echo > a; exec ./hold",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("a"));
+    let b = e
+        .nicely(&[
+            "--key", "b", "--share", "builds", "--", "sh", "-c", "echo > b",
+        ])
+        .spawn()
+        .unwrap();
+    let q = until_listed(&e, "queue", "b");
+    assert_eq!(q["blocked"], "share", "{q}");
+    // A task outside the share runs while `b` waits for its slot.
+    let c = e.nicely(&["--key", "c", "--", "true"]).spawn().unwrap();
+    assert!(finish(c).success());
+    assert!(
+        !e.dir.join("b").exists(),
+        "b ran while a held the share's only slot"
+    );
+    e.go("go");
+    assert!(finish(b).success());
+    assert!(finish(a).success());
+}
