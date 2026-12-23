@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 mod lease;
 #[path = "support/reap.rs"]
 mod reap;
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 
@@ -97,17 +99,14 @@ impl Env {
     }
 
     fn nicely(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(NICELY);
+        let mut c = scrubbed::command(NICELY);
         c.args(args)
             .env("NICELY", "1")
             .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
-            .env_remove("NICELY_SERVE_ARGS")
             .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("XDG_STATE_HOME", &self.dir)
             .env("NICELY_CGROUP", "0")
-            .env_remove("NICELY_PARENT")
-            .env_remove("NICELY_GROUP")
             .env("NICELY_TEST_MACHINE", MACHINE) // a server it starts, if any
             .current_dir(&self.dir);
         self.reaper.adopt(&mut c);
@@ -170,7 +169,7 @@ impl Drop for Env {
 }
 
 fn spawn_server(dir: &Path, serve_args: &[&str], machine: &str, reaper: &reap::Reaper) -> Child {
-    let mut command = Command::new(NICELY);
+    let mut command = scrubbed::command(NICELY);
     let stderr = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -185,7 +184,6 @@ fn spawn_server(dir: &Path, serve_args: &[&str], machine: &str, reaper: &reap::R
         .env("NICELY_LOG", dir.join("server.jsonl"))
         .env("NICELY_TEST_MACHINE", machine)
         .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
-        .env_remove("NICELY_SERVE_ARGS")
         .stderr(stderr);
     reaper.adopt(&mut command).spawn().unwrap()
 }
@@ -218,7 +216,10 @@ fn the_server_records_its_identity() {
 
 #[test]
 fn sample_over_zero_seconds_is_a_usage_error() {
-    let o = Command::new(NICELY).args(["sample", "0"]).output().unwrap();
+    let o = scrubbed::command(NICELY)
+        .args(["sample", "0"])
+        .output()
+        .unwrap();
     assert_eq!(o.status.code(), Some(64), "{o:?}");
     assert!(
         String::from_utf8_lossy(&o.stderr).contains("usage"),
@@ -310,15 +311,13 @@ fn a_socket_that_cannot_be_bound_is_named_in_the_error() {
     // A non-empty directory where the socket belongs can't be removed or bound over.
     fs::create_dir_all(dir.join("s/occupied")).unwrap();
     let sock = dir.join("s");
-    let out = Command::new(NICELY)
+    let out = scrubbed::command(NICELY)
         .arg("serve")
         .env("NICELY_SOCK", &sock)
         .env("XDG_RUNTIME_DIR", &dir)
         .env("XDG_STATE_HOME", &dir)
         .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("NICELY_TEST_MACHINE", MACHINE)
-        .env_remove("NICELY_SERVE_ARGS")
-        .env_remove("NICELY_LOG")
         .output()
         .unwrap();
     fs::remove_dir_all(&dir).unwrap();
@@ -345,13 +344,12 @@ fn a_server_that_cannot_publish_its_identity_never_leaves_a_socket() {
     let dir = PathBuf::from("/tmp").join(format!("nl-ident-{}", std::process::id()));
     fs::create_dir_all(dir.join("s.identity.json")).unwrap();
     let sock = dir.join("s");
-    let out = Command::new(NICELY)
+    let out = scrubbed::command(NICELY)
         .arg("serve")
         .env("NICELY_SOCK", &sock)
         .env("XDG_RUNTIME_DIR", &dir)
         .env("XDG_STATE_HOME", &dir)
         .env("NICELY_TEST_MACHINE", MACHINE)
-        .env_remove("NICELY_LOG")
         .output()
         .unwrap();
     let left_socket = sock.exists();
@@ -697,7 +695,7 @@ fn a_lazily_started_server_outlives_its_callers_cgroup() {
     // wrapper starts the server.
     let caller = format!("nicely-test-caller-{}", std::process::id());
     let bus = format!("unix:path=/run/user/{}/bus", unsafe { libc::getuid() });
-    let out = Command::new("systemd-run")
+    let out = scrubbed::command("systemd-run")
         .args(["--user", "--scope", "-q", "--unit", &caller, "--"])
         .args([NICELY, "--cpus", "1", "--", "true"])
         .env("DBUS_SESSION_BUS_ADDRESS", &bus)
@@ -707,9 +705,6 @@ fn a_lazily_started_server_outlives_its_callers_cgroup() {
         .env("XDG_STATE_HOME", &dir)
         .env("NICELY_SERVE_ARGS", "--pool 2")
         .env("NICELY_TEST_MACHINE", MACHINE)
-        .env_remove("NICELY_CGROUP")
-        .env_remove("NICELY_PARENT")
-        .env_remove("NICELY_GROUP")
         .current_dir(&dir)
         .output()
         .unwrap();
@@ -723,7 +718,7 @@ fn a_lazily_started_server_outlives_its_callers_cgroup() {
     let pid = id["pid"].as_i64().unwrap() as i32;
     let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
     // Stopping the caller's unit (if it's still there) kills what's in its cgroup.
-    let stopped = Command::new("systemctl")
+    let stopped = scrubbed::command("systemctl")
         .args(["--user", "stop", &format!("{caller}.scope")])
         .env("DBUS_SESSION_BUS_ADDRESS", &bus)
         .env("LC_ALL", "C")
@@ -751,7 +746,7 @@ fn admission_follows_the_test_machine_not_the_host() {
     // (Alone, an oversized task would be clamped to run by itself.)
     let e = Env::on_machine("machine", &["--mem-budget", "2000"], "cpus=3,mem_avail=400");
     let status = || {
-        let out = Command::new(NICELY)
+        let out = scrubbed::command(NICELY)
             .args(["status", "--json"])
             .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_SOCK", e.dir.join("s"))
@@ -820,7 +815,7 @@ fn a_malformed_test_machine_stops_the_server_with_why() {
     let dir = PathBuf::from("/tmp").join(format!("nl-badmachine-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let mut server = Command::new(NICELY)
+    let mut server = scrubbed::command(NICELY)
         .args(["serve", "--pool", "2"])
         .env("NICELY_SOCK", dir.join("s"))
         .env("XDG_RUNTIME_DIR", &dir)
@@ -1088,7 +1083,7 @@ fn a_pgid_that_is_not_the_clients_own_child_is_never_signalled() {
     // The bystander is not the test's child.
     let ready = e.dir.join("bystander");
     e.reaper
-        .adopt(&mut Command::new("sh"))
+        .adopt(&mut scrubbed::command("sh"))
         .args([
             "-c",
             r#"python3 -c "$0" "$1" "$2" </dev/null >/dev/null 2>&1 &"#,
@@ -1172,7 +1167,7 @@ os._exit(0)
     let ready = e.dir.join("command");
     let mut client = e
         .reaper
-        .adopt(&mut Command::new("python3"))
+        .adopt(&mut scrubbed::command("python3"))
         .args(["-c", client_py])
         .env("WIRE_PROTO", e.proto().to_string())
         .arg(e.dir.join("s"))

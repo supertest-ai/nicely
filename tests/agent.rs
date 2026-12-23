@@ -1,15 +1,16 @@
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn agent(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_nicely"))
+    scrubbed::command(env!("CARGO_BIN_EXE_nicely"))
         .args(["agent"])
         .args(args)
         .env("HOME", home)
         .env("CODEX_HOME", home.join("codex"))
         .env("CLAUDE_CONFIG_DIR", home.join("claude"))
-        .env_remove("NICELY")
         .env("XDG_CONFIG_HOME", home.join("xdg"))
         .output()
         .unwrap()

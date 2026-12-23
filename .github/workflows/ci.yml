@@ -42,6 +42,12 @@ jobs:
       - run: cargo test
         env:
           PROPTEST_CASES: 200
+          # What a host that runs nicely exports. The tests must not pass these on to what they
+          # start (tests/support/scrubbed.rs), so a test that does fails here, not only on such hosts.
+          NICELY: "1"
+          NICELY_SUPERVISED: "1"
+          NICELY_SOCK: /nonexistent/nicely.sock
+          NICELY_SERVE_ARGS: --idle-exit 0
       # A check of the host, not of nicely, so outside the default suite: the runner is a
       # controlled host. An overloaded runner makes it inconclusive: a warning annotation, not a
       # failure (--nocapture lets the annotation through).

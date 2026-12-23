@@ -19,6 +19,8 @@ fn proto(sock: &Path) -> u64 {
 
 #[path = "support/reap.rs"]
 mod reap;
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
@@ -52,10 +54,8 @@ impl Env {
     }
 
     fn nicely(&self, exe: &Path, args: &[&str]) -> Command {
-        let mut c = Command::new(exe);
+        let mut c = scrubbed::command(exe);
         c.args(args)
-            .env_remove("NICELY")
-            .env_remove("NICELY_SUPERVISED")
             .env("XDG_CONFIG_HOME", self.dir.join("config"))
             .env("NICELY_SOCK", self.sock())
             .env("XDG_RUNTIME_DIR", &self.dir)
@@ -64,10 +64,6 @@ impl Env {
             .env("NICELY_TEST_MACHINE", MACHINE)
             .env("NICELY_TEST_MISE", self.dir.join("no-mise"))
             .env("NICELY_SERVE_ARGS", "--pool 3")
-            .env_remove("NICELY_PARENT")
-            .env_remove("NICELY_GROUP")
-            .env_remove("NICELY_HANDOFF")
-            .env_remove("NICELY_TEST_VERSION")
             .current_dir(&self.dir);
         self.reaper.adopt(&mut c);
         c
@@ -134,7 +130,7 @@ impl Env {
         let other = self.dir.join("other-nicely");
         // `cp`, not fs::copy: see tests/ensure.rs (ETXTBSY on Linux).
         assert!(
-            Command::new("cp")
+            scrubbed::command("cp")
                 .arg(NICELY)
                 .arg(&other)
                 .status()
