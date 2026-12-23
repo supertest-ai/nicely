@@ -73,6 +73,7 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
                 container_mem_mb: 0,
                 container_mem_per_worker_mb: 0,
                 unmeasured: false,
+                share: None,
                 unscoped: false,
                 arrived_ms: None,
             },

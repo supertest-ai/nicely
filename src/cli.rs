@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use crate::engine::types::SchedMode;
+use crate::engine::types::{SchedMode, ShareConfig};
 use crate::pool::ChargeRule;
 
 #[derive(Parser)]
@@ -42,6 +42,9 @@ pub(crate) struct ServeOptions {
     /// over from an idle unsupervised server at start.
     #[arg(long)]
     pub supervised: bool,
+    /// A standing booking, `NAME:MEM:MAX`, that tasks join with `--share NAME` (ADR 0005).
+    #[arg(long, value_parser = share)]
+    pub share: Vec<ShareConfig>,
 }
 
 #[derive(Parser)]
@@ -137,6 +140,29 @@ fn scheduler(value: &str) -> Result<SchedMode, &'static str> {
         "easy" => Ok(SchedMode::Easy),
         "group" => Ok(SchedMode::Group),
         _ => Err("expected fifo, easy, or group"),
+    }
+}
+
+/// `NAME:MEM:MAX`, such as `docker-build:16G:2`: a name of letters, digits, `.`, `_` and `-`, a
+/// memory size above zero and at least one member.
+fn share(value: &str) -> Result<ShareConfig, &'static str> {
+    let bad = "expected NAME:MEM:MAX, such as docker-build:16G:2";
+    let [name, mem, max] = value.split(':').collect::<Vec<_>>()[..] else {
+        return Err(bad);
+    };
+    let name_ok = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    match (crate::wrapper::size_mb(mem), max.parse::<usize>()) {
+        (Some(mem_mb), Ok(max_running)) if name_ok && mem_mb > 0 && max_running > 0 => {
+            Ok(ShareConfig {
+                name: name.to_string(),
+                mem_mb,
+                max_running,
+            })
+        }
+        _ => Err(bad),
     }
 }
 

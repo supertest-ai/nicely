@@ -466,9 +466,17 @@ pub(crate) fn is_served_by_parent(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely retire --when-idle\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised] [--share NAME:MEM:MAX]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] [--share NAME] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely retire --when-idle\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
     );
     exit(64)
+}
+
+/// `r`'s value, or exits `64` with `nicely serve`'s error.
+fn serve_or_exit<T>(r: Result<T, String>) -> T {
+    r.unwrap_or_else(|e| {
+        eprintln!("nicely serve: {e}");
+        exit(64)
+    })
 }
 
 fn top_usage() -> ! {
@@ -578,6 +586,7 @@ fn main() {
                 options.mem_budget.map(|n| n as usize),
             );
             let mut cfg = EngineConfig::new(pool, mem_budget);
+            serve_or_exit(cfg.book_shares(options.share));
             cfg.mem_phys_mb = Some(phys_mb);
             cfg.mem_budget_explicit = options.mem_budget.is_some();
             cfg.pid = std::process::id();
@@ -608,16 +617,8 @@ fn main() {
             } else {
                 0
             };
-            cfg.alone_grace_s = match options.alone_grace {
-                Some(s) => s,
-                None => match config::alone_grace_s() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("nicely serve: {e}");
-                        exit(64);
-                    }
-                },
-            };
+            cfg.alone_grace_s =
+                serve_or_exit(options.alone_grace.map_or_else(config::alone_grace_s, Ok));
             cfg.supervised = options.supervised;
 
             if let Some(addr) = options.status_http

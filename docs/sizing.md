@@ -21,6 +21,7 @@ and MB ([Intrinsic declarations only](#intrinsic-declarations-only)).
 | Genuinely serial task | `nicely --cpus 1 --key <project>:<task> -- CMD` | Only after confirming no inner parallelism or missing knob; leave memory undeclared so flat history learns with `1.25×` headroom. |
 | Task starting containers | `nicely --cpus 1..N --container-mem … --key <project>:<task> -- CMD {cpus}` | Pass `$NICELY_CONTAINER_ARGS` (or `NICELY_CGROUP_PARENT`) and `{cpus}`; client `--mem` is optional. See [§ 6](#6-containers-and-image-builds). |
 | Daemon-only work (`docker build` / BuildKit) | `nicely --cpus N --mem M --unmeasured --key <project>:<task> -- CMD` | Stand-in booking only; see [§ 3](#floors-hard-caps-and---unmeasured) for hard-cap rules. |
+| Image builds on a host whose server has `--share docker-build:MEM:MAX` | `nicely --cpus N --share docker-build --key <project>:<task> -- CMD` | The share books the builder once and caps concurrent builds; the task books only its measured client. See [ADR 0005](adr/0005-standing-share-bookings.md). |
 
 ## 1. Day one: wrap the leaf and leave memory undeclared
 
@@ -368,7 +369,8 @@ The monthly log under `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` records `kin
 
 `wait_by` labels are `cpu`, `cpu_feedback` (split out of `backstop` in `0.9.0`, leaving `backstop`
 for OS memory-pressure pauses), `mem`, `container_mem`, `reservation`, `backstop`, `priority`,
-`unknown`, and `parent` (nested tasks).
+`share` (its `--share` already runs as many members as it allows), `unknown`, and `parent` (nested
+tasks).
 
 ## 6. Containers and image builds
 
