@@ -19,7 +19,7 @@ pub(super) struct CommandWatch {
     pub scoped: bool,
     pub sliced: bool,
     pub unit_pid: i32,
-    pub cap: usize,
+    pub mem_cap_mb: usize,
     pub twin: Arc<Mutex<RootfulTwinTracker>>,
     pub docker: Option<Arc<Mutex<docker::Usage>>>,
 }
@@ -61,8 +61,8 @@ impl CommandWatch {
                     let (kb, cpu, pids) = task_usage(child_pid, own_pgrp);
                     stats.cpu_ms.fetch_max((cpu * 1000.0) as u64, Relaxed);
                     let own_peak = largest_peak_kb(&pids);
-                    if self.cap > 0
-                        && (kb >> 10) as usize > self.cap
+                    if self.mem_cap_mb > 0
+                        && (kb >> 10) as usize > self.mem_cap_mb
                         && !stats.over.swap(true, Relaxed)
                     {
                         if own_pgrp {

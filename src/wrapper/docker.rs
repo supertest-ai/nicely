@@ -1,5 +1,6 @@
 //! Per-task read-only Docker Engine client. No Docker socket in the shared server.
 use super::{history, run_bounded_probe};
+use crate::engine::types::OversizeKind;
 use crate::pool::Want;
 use crate::runtime::sampler::{read_cgroup_u64, read_cpu_stat_usec};
 use serde_json::Value;
@@ -333,9 +334,22 @@ impl Docker {
         }
     }
 
-    pub fn accepts(&self, vm_grant: usize) -> bool {
-        self.vm_budget
-            .is_none_or(|budget| vm_grant > 0 && vm_grant <= budget)
+    /// True when a grant was booked against this Engine's VM. A grant above the budget is valid
+    /// only when the server runs the task alone in a VM with the same budget.
+    pub fn fits_vm_grant(&self, vm_grant: usize, alone: Option<&OversizeKind>) -> bool {
+        let alone_budget = match alone {
+            Some(
+                OversizeKind::ContainerVm { budget_mb, .. }
+                | OversizeKind::Both {
+                    vm_budget_mb: budget_mb,
+                    ..
+                },
+            ) => Some(*budget_mb),
+            _ => None,
+        };
+        self.vm_budget.is_none_or(|budget| {
+            vm_grant > 0 && (vm_grant <= budget || alone_budget == Some(budget))
+        })
     }
 
     pub fn start(
@@ -425,5 +439,22 @@ mod tests {
         assert_eq!(fixed + per, 1000);
         assert_eq!(fixed + per * 4, 2500);
         assert!(fixed + per * 8 > 3000);
+    }
+
+    #[test]
+    fn vm_grant_above_budget_fits_only_when_running_alone_in_the_same_vm() {
+        let docker = Docker {
+            engine: Engine(PathBuf::new()),
+            vm_budget: Some(3000),
+        };
+        let alone = |budget_mb| OversizeKind::ContainerVm {
+            asked_mb: 5000,
+            budget_mb,
+        };
+        assert!(docker.fits_vm_grant(3000, None));
+        assert!(!docker.fits_vm_grant(0, None));
+        assert!(!docker.fits_vm_grant(5000, None));
+        assert!(docker.fits_vm_grant(5000, Some(&alone(3000))));
+        assert!(!docker.fits_vm_grant(5000, Some(&alone(6000))));
     }
 }

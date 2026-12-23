@@ -435,8 +435,7 @@ must neither starve forever nor silently block the whole queue from the moment i
     with a message naming what was asked and the ceiling.
   - If it exceeds the 75% budget but **fits under the ceiling**, it runs alone as above.
   - macOS and uncapped Linux hosts always run an oversize task alone and never refuse that task,
-    unless the server runs with `--refuse-oversize-vm`: then a task whose lowest-width container
-    booking exceeds the Docker VM budget exits `69` at once instead of draining the machine.
+    unless [`--refuse-oversize-vm`](reference.md#server-nicely-serve) refuses a VM-oversize one.
     A `nicely run` lease whose first token's memory exceeds the budget still exits `69` on any host.
 - **Version skew:** The extra `GRANT` fields (`alone`, `asked_client_mb`, `mem_ceiling_mb`) are
   additive `key=value` tokens that older wrappers ignore. If an older wrapper receives
