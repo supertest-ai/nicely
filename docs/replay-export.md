@@ -26,7 +26,9 @@ An export keeps everything the scheduler decides from:
   and PSI. That is the host's load from all work, governed or not.
 
 Connection, task, lease and op ids are kept, and so are pids, process start times, process
-groups and uids. The engine matches processes by them, and they hold no text.
+groups and uids. The engine matches processes by them, and they hold no text. A uid with
+wall-clock times still says which account on the host was working when, so treat an export as
+personal data: store and share it the way the host's other usage records are.
 
 A run's group is the only text the scheduler compares, and only for equality. Each group becomes
 `p` followed by 16 hex digits: an HMAC-SHA256 of the group under this host's export key. Equal
@@ -101,7 +103,7 @@ directory a segment is in.
 | `status` | Meaning |
 |---|---|
 | `exact` | Every record exported, and replaying the export reproduces the original's decisions. |
-| `approximate` | Written, and the decisions match, but the export has gaps, each an explicit gap marker, so `nicely replay` reports the export as approximate. A gap is one of three things. It may be a gap the source already had (`input_log_gaps`, `seq_gaps`). It may be a record this build can't read (`malformed_lines`), which neither replay sees. Or it may be a record the guard refused (`dropped_records`). The original's replay still sees a refused record, so the export is written only if leaving it out changes no decision. Otherwise the segment is refused as `not_equivalent`. |
+| `approximate` | Written, and the decisions match, but the export has gaps. Each gap is an explicit marker, so `nicely replay` reports the export as approximate. The gaps are counted as `input_log_gaps` and `seq_gaps` (already in the source), `malformed_lines` (records this build can't read, which neither replay sees) and `dropped_records` (records the guard refused). The original's replay still sees a refused record, so if leaving it out changes a decision, the segment is refused as `not_equivalent` instead. |
 | `refused` | Nothing written. `reason` says why. |
 
 `reason` is one of:

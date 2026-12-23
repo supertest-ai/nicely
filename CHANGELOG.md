@@ -7,17 +7,10 @@ This file collects what the next release changes, so its notes are complete when
 
 ### Features
 
-- **`nicely replay-export --out DIR` takes input segments off the host without private text.**
-  It copies the replayable `inputs-*` segments the server has finished writing, through a privacy
-  boundary. The boundary keeps everything the scheduler decides from: timing, batches, requests,
-  grants and waits, and host load. A task's group (the `NICELY_GROUP` that puts tasks in one run)
-  becomes a pseudonym, keyed by a host key that never leaves the host. Commands, paths, labels,
-  threads, task ids, repos, tags and error text are dropped. Each record is rebuilt field by field
-  from its Rust type, keeping only the fields above. If a string is left that the boundary doesn't
-  recognise, the record is refused.
-  - Each export is replayed against its original. It is written only if both make the same
-    decisions. It is labelled `exact` only if every record was exported; one with gaps is labelled
-    `approximate`. See [Exporting input segments](docs/replay-export.md).
+- **`nicely replay-export --out DIR` copies finished input segments without private text,** for
+  scheduler analysis off the host. It keeps what the scheduler decides from, pseudonymises run
+  groups with a host key, drops commands, paths and labels, and writes a segment only if replaying
+  it makes the original's decisions. See [Exporting input segments](docs/replay-export.md).
 
 ## 0.11.2
 
