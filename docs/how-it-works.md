@@ -261,8 +261,8 @@ without its containers, a **marked** entry is a history line carrying the `clien
     - Duration and CPU-peak learning still use all measured runs, marked or unmarked.
   - **Measured Docker memory** uses `docker_mb=` from labelled containers for separate
     bookings with [`--docker`](containers.md#measuring-running-containers). It also
-    supplies `cmb=` and `container_peak_mb` on those runs, including on macOS.
-  - **Legacy container and daemon telemetry tokens (`cmb=`, `dmb=`, `dsh=`, `danon=`):** Optional trailing history
+    records the labelled peak as `docker_peak_mb` in `task` events, including on macOS.
+  - **Container and daemon telemetry tokens (`cmb=`, `dmb=`, `dsh=`, `danon=`):** Optional trailing history
     tokens recorded for observation only (no sizing or admission decision reads them; omitted on
     macOS and when unavailable):
     - `cmb=<MB>` (mirrored as `container_peak_mb` in `task` events): whole-group peak minus `CMD`'s

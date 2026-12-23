@@ -483,7 +483,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}{} task_id={task_id}{}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}{}{} task_id={task_id}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -510,6 +510,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 } else {
                     String::new()
                 },
+                docker::want_key(docker.as_ref()),
                 if unmeasured { " unmeasured=1" } else { "" },
                 if unscoped { " unscoped=1" } else { "" },
                 std::env::var("T3CODE_THREAD_ID")
@@ -964,13 +965,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         reported_peak
     };
     let scope_peak_mb = stats.scope_peak.load(Relaxed);
-    let container_peak_mb = if options.docker {
-        docker_summary.peak_mb
-    } else {
-        observed_container_peak_mb(sliced, separate_container_booking, peak, scope_peak_mb)
-    };
+    let container_peak_mb =
+        observed_container_peak_mb(sliced, container_flags_given, peak, scope_peak_mb);
     let (cpu_ms, peak_mc) = stats.report_cpu(&up, reaped_cpu, docker_summary.extra_cpu_ms, dur_ms);
-    up.report_containers(container_peak_mb, twin_detected, container_left_running);
+    let sent_peak_mb = docker_summary.sent_peak_mb(container_peak_mb);
+    up.report_containers(sent_peak_mb, twin_detected, container_left_running);
     up.send(&format!("EXIT {rc} {reported_peak}"));
     let (daemon_peak_mb, daemon_shared, daemon_anon_peak_mb) = if unmeasured && !nested {
         up.finish_and_read_daemon_stats()

@@ -34,7 +34,10 @@ The wrapper polls labelled containers every 200 ms plus request time. Linux
 reads the cgroup if the inspected PID belongs to that container. Otherwise
 the wrapper uses Engine stats, including for Colima. The largest simultaneous
 sum of current memory and the largest individual kernel peak both set floors
-under `container_peak_mb`. The task's `cpu_ms` and `peak_mc` include CPU
+under `docker_peak_mb`. The `task` event marks the run `docker: true`, keeps
+the declared floors in `container_mem_mb` and `container_mem_per_worker_mb`,
+and records the learned booking in `container_mem_learned_mb` and
+`container_mem_learned_per_worker_mb`. The task's `cpu_ms` and `peak_mc` include CPU
 outside its slices. In-slice work already counts. The server's live process
 sampler still sees only local processes and cgroups.
 

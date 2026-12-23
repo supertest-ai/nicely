@@ -258,7 +258,8 @@ pub struct TaskState {
     pub reported_peak_mc: Option<u64>,
     #[serde(default)]
     pub reported_throttled_usec: Option<u64>,
-    /// Observed container peak memory (MB) reported by the wrapper (Linux sliced only). Telemetry only.
+    /// Observed container peak memory (MB) reported by the wrapper (Linux sliced only, or a
+    /// `--docker` task's labelled containers). Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_container_peak_mb: Option<u64>,
     /// True when the task's containers were measured through rootful Docker's root-level cgroup

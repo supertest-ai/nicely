@@ -49,6 +49,7 @@ fn want_frame(min: usize, max: usize, class: PriorityClass, peak_mc: Option<u64>
         container_mem_mb: 0,
         container_mem_per_worker_mb: 0,
         unmeasured: false,
+        docker_declared: None,
         unscoped: false,
         arrived_ms: None,
     }))
@@ -5821,55 +5822,63 @@ fn container_peak_mb_is_mirrored_in_task_event_and_omitted_when_absent() {
     let mut s = EngineState::new(EngineConfig::new(4, 8_000), 1_700_000_000_000);
     let mut seq = 0u64;
 
-    // Task 1 reports CONTAINER_PEAK_MB -> mirrored in TaskRecord.
-    request(
-        &mut s,
-        &mut seq,
-        ConnId(1),
-        None,
-        want_frame_mem_and_cmem(1, 1, 0, 256, 1_024, PriorityClass::Gate),
-    );
-    send(
-        &mut s,
-        &mut seq,
-        WireKind::Frame {
-            conn: ConnId(1),
-            frame: ClientFrame::Done,
-        },
-    );
-    send(
-        &mut s,
-        &mut seq,
-        WireKind::Frame {
-            conn: ConnId(1),
-            frame: ClientFrame::ContainerPeakMb { mb: 840 },
-        },
-    );
-    send(
-        &mut s,
-        &mut seq,
-        WireKind::Frame {
-            conn: ConnId(1),
-            frame: ClientFrame::Exit {
+    // Task 1 reports CONTAINER_PEAK_MB -> mirrored in TaskRecord. A `--docker` task (conn 3)
+    // reports its labelled containers' peak on the same line and books what it learned (1024 MB):
+    // the record keeps its declared floors and files the peak as `docker_peak_mb`.
+    for (conn, docker) in [(1, None), (3, Some((0, 300)))] {
+        let mut want = want_frame_mem_and_cmem(1, 1, 0, 256, 1_024, PriorityClass::Gate);
+        if let ClientFrame::Want(w) = &mut want {
+            w.docker_declared = docker;
+        }
+        request(&mut s, &mut seq, ConnId(conn), None, want);
+        for frame in [
+            ClientFrame::Done,
+            ClientFrame::ContainerPeakMb { mb: 840 },
+            ClientFrame::Exit {
                 rc: 0,
                 peak_mb: 1_100,
             },
-        },
-    );
-    let e_close1 = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
-    let rec1 = e_close1
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::Record { record } => match record.as_ref() {
-                EventRecord::Task(t) => Some(t),
+        ] {
+            let conn = ConnId(conn);
+            send(&mut s, &mut seq, WireKind::Frame { conn, frame });
+        }
+        let closed = send(
+            &mut s,
+            &mut seq,
+            WireKind::ConnClosed { conn: ConnId(conn) },
+        );
+        let rec = closed
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::Task(t) => Some(t),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        })
-        .expect("task 1 record");
-    assert_eq!(rec1.container_peak_mb, Some(840));
-    let j1 = serde_json::to_value(rec1).unwrap();
-    assert_eq!(j1["container_peak_mb"], 840);
+            })
+            .expect("task record");
+        let peak = (rec.container_peak_mb, rec.docker_peak_mb);
+        let floors = (rec.container_mem_mb, rec.container_mem_per_worker_mb);
+        let learned = (
+            rec.container_mem_learned_mb,
+            rec.container_mem_learned_per_worker_mb,
+        );
+        if docker.is_none() {
+            assert_eq!(
+                (peak, floors, learned),
+                ((Some(840), None), (1_024, 0), (None, None))
+            );
+            let j = serde_json::to_value(rec).unwrap();
+            assert_eq!(j["container_peak_mb"], 840);
+            assert!(j.get("docker").is_none(), "{j}");
+        } else {
+            assert!(rec.docker);
+            assert_eq!(
+                (peak, floors, learned),
+                ((None, Some(840)), (0, 300), (Some(1_024), Some(0)))
+            );
+        }
+    }
 
     // Task 2 does not report CONTAINER_PEAK_MB -> omitted from JSON.
     request(

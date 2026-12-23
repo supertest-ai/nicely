@@ -1758,18 +1758,21 @@ fn docker_task_counts_only_its_label_and_learns_the_next_container_booking() {
         fs::remove_file(e.dir.join("id")).unwrap();
         until(10, "task recorded", || e.records("task").len() >= run);
         let task = &e.records("task")[run - 1];
-        assert_eq!(task["container_peak_mb"], 400, "{task}");
+        // The labelled peak and learned booking get their own fields; the existing ones keep the
+        // declared floor and the slice-based peak this unsliced run doesn't have.
+        assert_eq!(task["docker"], true, "{task}");
+        assert_eq!(task["docker_peak_mb"], 400, "{task}");
+        assert!(task.get("container_peak_mb").is_none(), "{task}");
+        assert_eq!(task["container_mem_mb"], 100, "{task}");
         assert!(
             task["cpu_ms"]
                 .as_u64()
                 .is_some_and(|ms| (2000..4000).contains(&ms)),
             "{task}"
         );
-        assert_eq!(
-            task["container_mem_vm_mb"],
-            if run == 1 { 100 } else { 500 },
-            "{task}"
-        );
+        for booked in ["container_mem_vm_mb", "container_mem_learned_mb"] {
+            assert_eq!(task[booked], if run == 1 { 100 } else { 500 }, "{task}");
+        }
         assert_eq!(task["mem_mb"], 120, "{task}");
     }
 }
