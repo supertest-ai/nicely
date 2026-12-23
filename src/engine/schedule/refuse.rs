@@ -5,14 +5,17 @@ use crate::engine::world::WorldState;
 use crate::pool::PolicyBounds;
 
 /// Returns the reason `q` can never run on this host, or `None`. A task can never run when its
-/// lowest booking exceeds the host's hard ceiling or the usable Docker VM budget.
-/// Draining the host cannot expand the VM. A lease never runs alone, so the first
-/// token must fit the host budget.
+/// lowest booking exceeds the host's hard memory ceiling. The kernel would OOM-kill that task even
+/// running alone. With `--refuse-oversize-vm`, a task whose lowest container booking exceeds the
+/// Docker VM budget is refused too, instead of waiting to run alone. A lease can never run when
+/// its first token's memory exceeds the memory budget. A lease never runs alone.
 pub(super) fn refusal(w: &WorldState, q: QueueId, policy: PolicyBounds) -> Option<String> {
     match q {
         QueueId::Task(tid) => {
             let ceiling = w.machine.mem_ceiling_mb.filter(|&c| c > 0);
-            let vm = w.container_budget_mb();
+            let vm = w
+                .container_budget_mb()
+                .filter(|_| w.config.refuse_oversize_vm);
             if ceiling.is_none() && vm.is_none() {
                 return None;
             }

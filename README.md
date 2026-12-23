@@ -116,7 +116,9 @@ or `--mem-per-worker` only when you need a run-one floor or a hard cap (see
 [Sizing Tasks](docs/sizing.md)).
 
 Use [`--docker`](docs/containers.md#measuring-running-containers) for running containers.
-Forward the task label and Linux cgroup parent through every container start.
+Forward the task label and Linux cgroup parent through every container start. A task whose minimum
+container booking can never fit the Docker VM waits and runs alone; start the server with
+`nicely serve --refuse-oversize-vm` to make it exit `69` instead.
 
 `--unmeasured` marks daemon-only work whose real work runs outside `nicely`'s measurement, such as
 `docker build` / BuildKit (or containers without `--container-mem*` whose work runs outside a Linux
