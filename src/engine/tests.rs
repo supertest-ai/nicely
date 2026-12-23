@@ -2159,7 +2159,7 @@ fn container_mem_tasks_exceeding_budget_run_serially_with_container_mem_wait() {
 }
 
 #[test]
-fn refuse_oversize_vm_refuses_impossible_vm_minimum_without_blocking_other_work() {
+fn refuse_oversize_vm_refuses_without_blocking_later_tasks() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
         for running in [false, true] {
             let mut cfg = EngineConfig::new(8, 16_000);

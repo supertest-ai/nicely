@@ -333,7 +333,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     };
     let container_mem_mb = options.container_mem.unwrap_or(0);
     let container_mem_per_worker_mb = options.container_mem_per_worker.unwrap_or(0);
-    let container_floor = container_mem_mb > 0 || container_mem_per_worker_mb > 0;
+    let container_declared = container_mem_mb > 0 || container_mem_per_worker_mb > 0;
     // Only a declaration limits memory: history sizes what an undeclared task is charged, but a
     // measurement can miss its real work (a `docker build`'s, in the daemon), so it never caps it.
     // `--container-mem` also counts as declared memory when the server folds it into the host booking.
@@ -613,10 +613,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             )
         }
     };
-    if docker
-        .as_ref()
-        .is_some_and(|d| stream.is_none() || !d.accepts(grant_reply.cmem_vm_mb))
-    {
+    if docker.as_ref().is_some_and(|d| {
+        stream.is_none() || !d.fits_vm_grant(grant_reply.cmem_vm_mb, grant_reply.alone.as_ref())
+    }) {
         eprintln!("nicely: no matching Docker grant, check the server and Docker context");
         return 69;
     }
@@ -792,7 +791,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         c.env_remove("NICELY_CONTAINER_ARGS");
         c.env_remove("NICELY_TASK_ID");
     } else if !nested {
-        let cmem_for_cap = if container_floor {
+        let cmem_for_cap = if container_declared {
             declared_cmem_at_grant.max(cap_cmem_host_mb).max(cmem_vm_mb)
         } else {
             0
@@ -832,7 +831,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         scoped,
         sliced,
         unit_pid,
-        cap,
+        mem_cap_mb: cap,
         twin: twin.clone(),
         docker: docker_usage.clone(),
     };
@@ -889,7 +888,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             .unwrap_or(0)
     };
     stats.done.store(true, Relaxed);
-    let docker = docker::finish(docker_usage);
+    let docker_summary = docker::finish(docker_usage);
 
     // The slice outlives CMD: read it last, then stop it, and with it any work left in it (a
     // container still running would go on using a grant that's been given back). On an unclean
@@ -953,7 +952,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             peak.max(cap as u64)
         ));
     }
-    let (reported_peak, history_peak) = docker.memory_peaks(
+    let (reported_peak, history_peak) = docker_summary.memory_peaks(
         peak,
         stats.combined_peak.load(Relaxed),
         cmem_vm_mb > 0,
@@ -966,11 +965,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     };
     let scope_peak_mb = stats.scope_peak.load(Relaxed);
     let container_peak_mb = if options.docker {
-        docker.peak_mb
+        docker_summary.peak_mb
     } else {
         observed_container_peak_mb(sliced, separate_container_booking, peak, scope_peak_mb)
     };
-    let (cpu_ms, peak_mc) = stats.report_cpu(&up, reaped_cpu, docker.extra_cpu_ms, dur_ms);
+    let (cpu_ms, peak_mc) = stats.report_cpu(&up, reaped_cpu, docker_summary.extra_cpu_ms, dur_ms);
     up.report_containers(container_peak_mb, twin_detected, container_left_running);
     up.send(&format!("EXIT {rc} {reported_peak}"));
     let (daemon_peak_mb, daemon_shared, daemon_anon_peak_mb) = if unmeasured && !nested {
@@ -1004,7 +1003,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 cpu_ms: Some(cpu_ms),
                 peak_mc: Some(peak_mc),
                 container_peak_mb,
-                docker_mb: docker.peak_mb,
+                docker_mb: docker_summary.peak_mb,
                 daemon_peak_mb,
                 daemon_anon_peak_mb,
                 daemon_shared,
