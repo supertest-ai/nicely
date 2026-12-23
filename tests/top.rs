@@ -281,7 +281,6 @@ fn top_once_renders_live_server_and_respects_size() {
     // Default size (no tty -> 160x40).
     let out = e
         .nicely(&["top", "--once"])
-        .env_remove("NICELY_TEST_TOP")
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -304,12 +303,7 @@ fn top_once_renders_live_server_and_respects_size() {
         &["top", "--once", "80x24"][..],
         &["top", "--once=80x24"][..],
     ] {
-        let out = e
-            .nicely(args)
-            .env_remove("NICELY_TEST_TOP")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+        let out = e.nicely(args).stdin(Stdio::null()).output().unwrap();
         let stdout = String::from_utf8(out.stdout).unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
