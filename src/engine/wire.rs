@@ -222,6 +222,9 @@ pub struct WantFrame {
     /// True when the task ran with `--unmeasured` (`unmeasured=1` additive wire key).
     #[serde(default)]
     pub unmeasured: bool,
+    /// The standing booking it joins, from the additive `share=` wire key (`None` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<String>,
     /// True when a top-level Linux task runs without a systemd scope, so no cgroup holds it to its
     /// grant (`unscoped=1` additive wire key).
     #[serde(default)]
@@ -699,6 +702,17 @@ fn parse_req(
     }
 }
 
+/// A `PGID P [START]` line's fields after `PGID`.
+fn parse_pgid(p: &str, start: Option<&str>) -> ClientFrame {
+    match (p.parse::<i32>(), start.map(str::parse::<u64>).transpose()) {
+        (Ok(pgid), Ok(leader_start_time)) => ClientFrame::Pgid {
+            pgid,
+            leader_start_time,
+        },
+        _ => ClientFrame::Unknown,
+    }
+}
+
 pub fn parse_client_line(
     line: &str,
     expected_proto: u32,
@@ -713,20 +727,8 @@ pub fn parse_client_line(
     match parts.as_slice() {
         ["REQ", n, c, rest @ ..] => parse_req(n, c, rest, expected_proto, req_obs),
         ["REQ", ..] => ClientFrame::BadRequest,
-        ["PGID", p] => match p.parse::<i32>() {
-            Ok(pgid) => ClientFrame::Pgid {
-                pgid,
-                leader_start_time: None,
-            },
-            Err(_) => ClientFrame::Unknown,
-        },
-        ["PGID", p, st] => match (p.parse::<i32>(), st.parse::<u64>()) {
-            (Ok(pgid), Ok(start)) => ClientFrame::Pgid {
-                pgid,
-                leader_start_time: Some(start),
-            },
-            _ => ClientFrame::Unknown,
-        },
+        ["PGID", p] => parse_pgid(p, None),
+        ["PGID", p, st] => parse_pgid(p, Some(st)),
         ["KILL_HANDLE", slice] => ClientFrame::KillHandle {
             slice: (*slice).to_string(),
             cgroup: None,
@@ -753,6 +755,7 @@ pub fn parse_client_line(
             let mut container_mem_mb = 0usize;
             let mut container_mem_per_worker_mb = 0usize;
             let mut unmeasured = false;
+            let mut share = None;
             let mut unscoped = false;
             let mut arrived_ms = None;
 
@@ -776,6 +779,7 @@ pub fn parse_client_line(
                     "cmem" => container_mem_mb = v.parse().unwrap_or(0),
                     "cmem_pw" => container_mem_per_worker_mb = v.parse().unwrap_or(0),
                     "unmeasured" => unmeasured = v == "1",
+                    "share" => share = Some(dec_wire(v)),
                     "unscoped" => unscoped = v == "1",
                     "arrived_ms" => arrived_ms = v.parse().ok(),
                     _ => {}
@@ -828,6 +832,7 @@ pub fn parse_client_line(
                         container_mem_mb,
                         container_mem_per_worker_mb,
                         unmeasured,
+                        share,
                         unscoped,
                         arrived_ms,
                     }))
@@ -1283,12 +1288,15 @@ mod tests {
     #[test]
     fn telemetry_wire_frames_parse_unmeasured_container_peak_and_format_daemon_stats() {
         let f_unm = parse_client_line(
-            "WANT 4 4 0 512 gate 0 g1 task=build run=ci unmeasured=1 proto=1",
+            "WANT 4 4 0 512 gate 0 g1 task=build run=ci unmeasured=1 share=docker-build proto=1",
             1,
             dummy_obs,
         );
         match f_unm {
-            ClientFrame::Want(w) => assert!(w.unmeasured),
+            ClientFrame::Want(w) => {
+                assert!(w.unmeasured);
+                assert_eq!(w.share.as_deref(), Some("docker-build"));
+            }
             other => panic!("unexpected frame: {other:?}"),
         }
         let f_meas = parse_client_line(
@@ -1297,7 +1305,7 @@ mod tests {
             dummy_obs,
         );
         match f_meas {
-            ClientFrame::Want(w) => assert!(!w.unmeasured),
+            ClientFrame::Want(w) => assert!(!w.unmeasured && w.share.is_none()),
             other => panic!("unexpected frame: {other:?}"),
         }
 

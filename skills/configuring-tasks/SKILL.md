@@ -144,6 +144,9 @@ To make a repository's tasks play nicely, when asked to:
   work cannot be measured); never add `--unmeasured` to ranged `--container-mem*` tasks. Hard caps
   still apply to `CMD` when memory is declared with `--unmeasured` (see
   [docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#floors-hard-caps-and---unmeasured)).
+  Where the host's server runs `--share docker-build:MEM:MAX`, join image builds with
+  `--share docker-build` instead of a stand-in `--mem` (see
+  [ADR 0005](https://github.com/supertest-ai/nicely/blob/main/docs/adr/0005-standing-share-bookings.md)).
   See [docs/containers.md](https://github.com/supertest-ai/nicely/blob/main/docs/containers.md).
 
 ## Class and key
