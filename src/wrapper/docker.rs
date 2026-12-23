@@ -334,8 +334,9 @@ impl Docker {
         }
     }
 
-    /// True when a grant was booked against this Engine's VM. A grant above the budget is valid
-    /// only when the server runs the task alone in a VM with the same budget.
+    /// True when the grant fits this Engine. With no VM budget (Linux) every grant fits. With a VM
+    /// budget the grant must be positive and within it, or the server ran the task alone under
+    /// that same budget.
     pub fn fits_vm_grant(&self, vm_grant: usize, alone: Option<&OversizeKind>) -> bool {
         let alone_budget = match alone {
             Some(
