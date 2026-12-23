@@ -183,7 +183,6 @@ pub fn convert_events_jsonl_to_trace(
     let mut reserve: Option<usize> = None;
     let mut feedback = false;
     let mut queue_aware_growth = false;
-    let mut refuse_oversize_vm = false;
     let mut sched = SchedMode::Group;
     let mut args_source: Option<crate::engine::types::ServeArgsSource> = None;
     let mut start_wall_ms: Option<u64> = None;
@@ -239,10 +238,6 @@ pub fn convert_events_jsonl_to_trace(
                 feedback = v.get("feedback").and_then(|x| x.as_bool()).unwrap_or(false);
                 queue_aware_growth = v
                     .get("queue_aware_growth")
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(false);
-                refuse_oversize_vm = v
-                    .get("refuse_oversize_vm")
                     .and_then(|x| x.as_bool())
                     .unwrap_or(false);
                 sched = match v.get("sched").and_then(|x| x.as_str()) {
@@ -305,7 +300,6 @@ pub fn convert_events_jsonl_to_trace(
     cfg.sched = sched;
     cfg.feedback = feedback;
     cfg.queue_aware_growth = queue_aware_growth;
-    cfg.refuse_oversize_vm = refuse_oversize_vm;
     cfg.args_source = args_source;
     cfg.mem_ceiling_cgroup = mem_ceiling_cgroup;
     cfg.mem_ceiling_mb = mem_ceiling_mb;
