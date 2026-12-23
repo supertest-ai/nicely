@@ -259,6 +259,9 @@ without its containers, a **marked** entry is a history line carrying the `clien
     - Requests without container memory ignore marked entries so undeclared containers still count via
       history.
     - Duration and CPU-peak learning still use all measured runs, marked or unmarked.
+  - **Measured Docker memory** uses `docker_mb=` from labelled containers for separate
+    bookings with [`--docker`](containers.md#measuring-running-containers). It also
+    records the labelled peak as `docker_peak_mb` in `task` events, including on macOS.
   - **Container and daemon telemetry tokens (`cmb=`, `dmb=`, `dsh=`, `danon=`):** Optional trailing history
     tokens recorded for observation only (no sizing or admission decision reads them; omitted on
     macOS and when unavailable):
@@ -431,7 +434,8 @@ must neither starve forever nor silently block the whole queue from the moment i
     request immediately (`ERR unavailable <message>`) and the wrapper exits `69` (`EX_UNAVAILABLE`)
     with a message naming what was asked and the ceiling.
   - If it exceeds the 75% budget but **fits under the ceiling**, it runs alone as above.
-  - macOS and uncapped Linux hosts always run an oversize task alone and never refuse that task.
+  - macOS and uncapped Linux hosts always run an oversize task alone and never refuse that task,
+    unless [`--refuse-oversize-vm`](reference.md#server-nicely-serve) refuses a VM-oversize one.
     A `nicely run` lease whose first token's memory exceeds the budget still exits `69` on any host.
 - **Version skew:** The extra `GRANT` fields (`alone`, `asked_client_mb`, `mem_ceiling_mb`) are
   additive `key=value` tokens that older wrappers ignore. If an older wrapper receives

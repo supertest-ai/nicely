@@ -362,14 +362,14 @@ pub fn convert_events_jsonl_to_trace(
                     .and_then(|x| x.as_u64())
                     .filter(|&c| c > 0)
                     .map(|x| x as usize);
-            let container_mem_mb =
-                ev.v.get("container_mem_mb")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0) as usize;
-            let container_mem_per_worker_mb =
-                ev.v.get("container_mem_per_worker_mb")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0) as usize;
+            // A `--docker` task booked the container memory it learned, not its declared floors.
+            let mb = |k: &str| ev.v.get(k).and_then(|x| x.as_u64()).map(|x| x as usize);
+            let container_mem_mb = mb("container_mem_learned_mb")
+                .or_else(|| mb("container_mem_mb"))
+                .unwrap_or(0);
+            let container_mem_per_worker_mb = mb("container_mem_learned_per_worker_mb")
+                .or_else(|| mb("container_mem_per_worker_mb"))
+                .unwrap_or(0);
             let class =
                 ev.v.get("class")
                     .and_then(|x| x.as_str())
@@ -475,6 +475,7 @@ pub fn convert_events_jsonl_to_trace(
                         container_mem_mb,
                         container_mem_per_worker_mb,
                         unmeasured: false,
+                        docker_declared: None,
                         unscoped: false,
                         arrived_ms: None,
                     })),
@@ -791,7 +792,7 @@ mod tests {
                 "t": 1_700_000_005_000u64, "kind": "task",
                 "run": "r", "task": "a", "group": "g1", "class": "gate",
                 "cpus_min": 1, "cpus_max": 1, "mem_per_worker_mb": 0, "mem_fixed_mb": 7000,
-                "container_mem_mb": 2000,
+                "container_mem_mb": 0, "container_mem_learned_mb": 2000, "docker": true,
                 "width": 1, "wait_ms": 0, "duration_ms": 3000, "start_ms": 1_700_000_002_000u64,
                 "est_ms": 3000, "cpu_ms": 1000, "exit": 0, "peak_mb": 500
             }),
@@ -813,8 +814,9 @@ mod tests {
         assert!(report.deterministic);
         assert!(report.invariant_violations.is_empty(), "{report:?}");
         // With mem_budget_mb=16000 (inferred phys=21334) and V=8192, active host budget is
-        // floor(0.75 * (21334 - 8192)) = 9856 MB while a container task runs; task `a` books client
-        // 7000 on host (cmem_host=0) and 2000 on VM (cmem_vm=2000), fitting without oversize clamping.
+        // floor(0.75 * (21334 - 8192)) = 9856 MB while a container task runs; `--docker` task `a`
+        // books client 7000 on host (cmem_host=0) and its learned 2000 on VM (cmem_vm=2000), fitting
+        // without oversize clamping.
         assert!(
             effects.iter().any(|ef| matches!(
                 ef,

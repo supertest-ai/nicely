@@ -6,13 +6,30 @@ use crate::pool::PolicyBounds;
 
 /// Returns the reason `q` can never run on this host, or `None`. A task can never run when its
 /// lowest booking exceeds the host's hard memory ceiling. The kernel would OOM-kill that task even
-/// running alone. A lease can never run when its first token's memory exceeds the memory budget.
-/// A lease never runs alone.
+/// running alone. With `--refuse-oversize-vm`, a task whose lowest container booking exceeds the
+/// Docker VM budget is refused too, instead of waiting to run alone. A lease can never run when
+/// its first token's memory exceeds the memory budget. A lease never runs alone.
 pub(super) fn refusal(w: &WorldState, q: QueueId, policy: PolicyBounds) -> Option<String> {
     match q {
         QueueId::Task(tid) => {
-            let ceiling = w.machine.mem_ceiling_mb.filter(|&c| c > 0)?;
-            let need = lowest_booking(w, &w.tasks[&tid], policy).asked_host_mb;
+            let ceiling = w.machine.mem_ceiling_mb.filter(|&c| c > 0);
+            let vm = w
+                .container_budget_mb()
+                .filter(|_| w.config.refuse_oversize_vm);
+            if ceiling.is_none() && vm.is_none() {
+                return None;
+            }
+            let booking = lowest_booking(w, &w.tasks[&tid], policy);
+            let container = booking.asked_cmem_vm_mb;
+            if let Some(budget) = vm
+                && container > budget
+            {
+                return Some(format!(
+                    "needs {container} MB at lowest width, exceeds the Docker VM budget of {budget} MB"
+                ));
+            }
+            let ceiling = ceiling?;
+            let need = booking.asked_host_mb;
             (need > ceiling).then(|| {
                 format!("needs {need} MB at lowest width, exceeds this host's {ceiling} MB memory ceiling")
             })

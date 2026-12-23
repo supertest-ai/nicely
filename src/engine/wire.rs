@@ -222,6 +222,10 @@ pub struct WantFrame {
     /// True when the task ran with `--unmeasured` (`unmeasured=1` additive wire key).
     #[serde(default)]
     pub unmeasured: bool,
+    /// The container floors `(Cfix, Cpw)` a `--docker` task declared (`docker=F,P` additive wire
+    /// key). Its `container_mem_*` then carry the learned booking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_declared: Option<(usize, usize)>,
     /// True when a top-level Linux task runs without a systemd scope, so no cgroup holds it to its
     /// grant (`unscoped=1` additive wire key).
     #[serde(default)]
@@ -676,6 +680,123 @@ fn parse_nested(json: &str) -> ClientFrame {
     }
 }
 
+/// A `WANT LO HI PER FIXED CLASS [EST GROUP] [key=value...]` line's fields after `WANT`.
+fn parse_want(
+    [lo, hi, per, fixed, c]: [&str; 5],
+    rest: &[&str],
+    expected_proto: u32,
+) -> ClientFrame {
+    let est_ms = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let group = rest.get(1).map_or_else(String::new, |g| (*g).to_string());
+    let mut task = String::new();
+    let mut run = String::new();
+    let mut thread = None;
+    let mut task_id = None;
+    let mut tags = BTreeMap::new();
+    let mut repo = None;
+    let mut pid = None;
+    let mut enforce = None;
+    let mut hist_mb = None;
+    let mut hist_cores = None;
+    let mut hist_cap = None;
+    let mut hist_peak_mc = None;
+    let mut model = Vec::new();
+    let mut wait_updates = false;
+    let mut mem_cap = None;
+    let mut container_mem_mb = 0usize;
+    let mut container_mem_per_worker_mb = 0usize;
+    let mut unmeasured = false;
+    let mut unscoped = false;
+    let mut arrived_ms = None;
+
+    for (k, v) in rest.iter().skip(2).filter_map(|f| f.split_once('=')) {
+        match k {
+            "task" => task = dec_wire(v),
+            "run" => run = dec_wire(v),
+            "thread" => thread = Some(dec_wire(v)),
+            "task_id" => task_id = is_valid_task_id(v).then(|| v.to_string()),
+            "tags" => tags = parse_tags(&dec_wire(v)).unwrap_or_default(),
+            "repo" => repo = is_valid_repo(v).then(|| v.to_string()),
+            "pid" => pid = v.parse().ok(),
+            "enforce" => enforce = Some(dec_wire(v)),
+            "hist" => hist_mb = v.parse().ok(),
+            "cores" => hist_cores = v.parse().ok().filter(|c: &f64| c.is_finite()),
+            "cap" => hist_cap = v.parse().ok().filter(|c: &f64| c.is_finite()),
+            "peak_mc" => hist_peak_mc = v.parse().ok(),
+            "model" => model = parse_model(v),
+            "wait" => wait_updates = v == "1",
+            "mem_cap_mb" => mem_cap = v.parse::<usize>().ok().filter(|&c| c > 0),
+            "cmem" => container_mem_mb = v.parse().unwrap_or(0),
+            "cmem_pw" => container_mem_per_worker_mb = v.parse().unwrap_or(0),
+            "unmeasured" => unmeasured = v == "1",
+            "unscoped" => unscoped = v == "1",
+            "arrived_ms" => arrived_ms = v.parse().ok(),
+            _ => {}
+        }
+    }
+
+    let docker_declared = rest.iter().copied().find_map(parse_docker_key);
+    let raw_proto = rest.iter().find_map(|f| f.strip_prefix("proto="));
+    let proto = raw_proto.map_or(Some(1), |v| v.parse::<u32>().ok());
+    if proto != Some(expected_proto) {
+        return ClientFrame::ProtocolMismatch {
+            client_proto: raw_proto.unwrap_or("?").to_string(),
+        };
+    }
+
+    match (
+        lo.parse::<usize>(),
+        hi.parse::<usize>(),
+        per.parse::<usize>(),
+        fixed.parse::<usize>(),
+        PriorityClass::parse(c),
+    ) {
+        (Ok(cpu_min), Ok(cpu_max), Ok(mem_per_worker), Ok(mem_fixed), Some(class))
+            if cpu_min >= 1 && cpu_max >= cpu_min =>
+        {
+            ClientFrame::Want(Box::new(WantFrame {
+                want: Want {
+                    cpu_min,
+                    cpu_max,
+                    mem_per_worker,
+                    mem_fixed,
+                    mem_cap,
+                },
+                class,
+                est_ms,
+                group,
+                task,
+                run,
+                thread,
+                task_id,
+                tags,
+                repo,
+                pid,
+                enforce,
+                hist_mb,
+                hist_cores,
+                hist_cap,
+                hist_peak_mc,
+                model,
+                wait_updates,
+                container_mem_mb,
+                container_mem_per_worker_mb,
+                unmeasured,
+                docker_declared,
+                unscoped,
+                arrived_ms,
+            }))
+        }
+        _ => ClientFrame::BadRequest,
+    }
+}
+
+/// `docker=F,P`: the container memory floors a `--docker` task declared.
+fn parse_docker_key(field: &str) -> Option<(usize, usize)> {
+    let (fixed, per) = field.strip_prefix("docker=")?.split_once(',')?;
+    Some((fixed.parse().ok()?, per.parse().ok()?))
+}
+
 /// A `REQ N CLASS proto=P [key=value...]` line's fields after `REQ`.
 fn parse_req(
     n: &str,
@@ -733,107 +854,7 @@ pub fn parse_client_line(
             refused: Some("no descriptor".into()),
         },
         ["WANT", lo, hi, per, fixed, c, rest @ ..] => {
-            let est_ms = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let group = rest.get(1).map_or_else(String::new, |g| (*g).to_string());
-            let mut task = String::new();
-            let mut run = String::new();
-            let mut thread = None;
-            let mut task_id = None;
-            let mut tags = BTreeMap::new();
-            let mut repo = None;
-            let mut pid = None;
-            let mut enforce = None;
-            let mut hist_mb = None;
-            let mut hist_cores = None;
-            let mut hist_cap = None;
-            let mut hist_peak_mc = None;
-            let mut model = Vec::new();
-            let mut wait_updates = false;
-            let mut mem_cap = None;
-            let mut container_mem_mb = 0usize;
-            let mut container_mem_per_worker_mb = 0usize;
-            let mut unmeasured = false;
-            let mut unscoped = false;
-            let mut arrived_ms = None;
-
-            for (k, v) in rest.iter().skip(2).filter_map(|f| f.split_once('=')) {
-                match k {
-                    "task" => task = dec_wire(v),
-                    "run" => run = dec_wire(v),
-                    "thread" => thread = Some(dec_wire(v)),
-                    "task_id" => task_id = is_valid_task_id(v).then(|| v.to_string()),
-                    "tags" => tags = parse_tags(&dec_wire(v)).unwrap_or_default(),
-                    "repo" => repo = is_valid_repo(v).then(|| v.to_string()),
-                    "pid" => pid = v.parse().ok(),
-                    "enforce" => enforce = Some(dec_wire(v)),
-                    "hist" => hist_mb = v.parse().ok(),
-                    "cores" => hist_cores = v.parse().ok().filter(|c: &f64| c.is_finite()),
-                    "cap" => hist_cap = v.parse().ok().filter(|c: &f64| c.is_finite()),
-                    "peak_mc" => hist_peak_mc = v.parse().ok(),
-                    "model" => model = parse_model(v),
-                    "wait" => wait_updates = v == "1",
-                    "mem_cap_mb" => mem_cap = v.parse::<usize>().ok().filter(|&c| c > 0),
-                    "cmem" => container_mem_mb = v.parse().unwrap_or(0),
-                    "cmem_pw" => container_mem_per_worker_mb = v.parse().unwrap_or(0),
-                    "unmeasured" => unmeasured = v == "1",
-                    "unscoped" => unscoped = v == "1",
-                    "arrived_ms" => arrived_ms = v.parse().ok(),
-                    _ => {}
-                }
-            }
-
-            let raw_proto = rest.iter().find_map(|f| f.strip_prefix("proto="));
-            let proto = raw_proto.map_or(Some(1), |v| v.parse::<u32>().ok());
-            if proto != Some(expected_proto) {
-                return ClientFrame::ProtocolMismatch {
-                    client_proto: raw_proto.unwrap_or("?").to_string(),
-                };
-            }
-
-            match (
-                lo.parse::<usize>(),
-                hi.parse::<usize>(),
-                per.parse::<usize>(),
-                fixed.parse::<usize>(),
-                PriorityClass::parse(c),
-            ) {
-                (Ok(cpu_min), Ok(cpu_max), Ok(mem_per_worker), Ok(mem_fixed), Some(class))
-                    if cpu_min >= 1 && cpu_max >= cpu_min =>
-                {
-                    ClientFrame::Want(Box::new(WantFrame {
-                        want: Want {
-                            cpu_min,
-                            cpu_max,
-                            mem_per_worker,
-                            mem_fixed,
-                            mem_cap,
-                        },
-                        class,
-                        est_ms,
-                        group,
-                        task,
-                        run,
-                        thread,
-                        task_id,
-                        tags,
-                        repo,
-                        pid,
-                        enforce,
-                        hist_mb,
-                        hist_cores,
-                        hist_cap,
-                        hist_peak_mc,
-                        model,
-                        wait_updates,
-                        container_mem_mb,
-                        container_mem_per_worker_mb,
-                        unmeasured,
-                        unscoped,
-                        arrived_ms,
-                    }))
-                }
-                _ => ClientFrame::BadRequest,
-            }
+            parse_want([lo, hi, per, fixed, c], rest, expected_proto)
         }
         ["WANT", ..] => ClientFrame::BadRequest,
         ["DONE"] => ClientFrame::Done,
@@ -1283,12 +1304,18 @@ mod tests {
     #[test]
     fn telemetry_wire_frames_parse_unmeasured_container_peak_and_format_daemon_stats() {
         let f_unm = parse_client_line(
-            "WANT 4 4 0 512 gate 0 g1 task=build run=ci unmeasured=1 proto=1",
+            "WANT 4 4 0 512 gate 0 g1 task=build run=ci unmeasured=1 cmem=900 docker=0,300 proto=1",
             1,
             dummy_obs,
         );
         match f_unm {
-            ClientFrame::Want(w) => assert!(w.unmeasured),
+            ClientFrame::Want(w) => {
+                assert!(w.unmeasured);
+                assert_eq!(
+                    (w.container_mem_mb, w.docker_declared),
+                    (900, Some((0, 300)))
+                );
+            }
             other => panic!("unexpected frame: {other:?}"),
         }
         let f_meas = parse_client_line(
@@ -1297,7 +1324,7 @@ mod tests {
             dummy_obs,
         );
         match f_meas {
-            ClientFrame::Want(w) => assert!(!w.unmeasured),
+            ClientFrame::Want(w) => assert!(!w.unmeasured && w.docker_declared.is_none()),
             other => panic!("unexpected frame: {other:?}"),
         }
 

@@ -115,6 +115,11 @@ tasks once clean runs span `≥ 2×` in width) without enabling a hard OOM kill 
 or `--mem-per-worker` only when you need a run-one floor or a hard cap (see
 [Sizing Tasks](docs/sizing.md)).
 
+Use [`--docker`](docs/containers.md#measuring-running-containers) for running containers.
+Forward the task label and Linux cgroup parent through every container start. To refuse tasks that
+can never fit the Docker VM instead of running them alone, see
+[`--refuse-oversize-vm`](docs/reference.md#server-nicely-serve).
+
 `--unmeasured` marks daemon-only work whose real work runs outside `nicely`'s measurement, such as
 `docker build` / BuildKit (or containers without `--container-mem*` whose work runs outside a Linux
 slice). Such a task is granted the top of `--cpus` and its declared memory with no history applied,
@@ -387,7 +392,7 @@ flowchart LR
 
 - **Task syntax compatibility.** The task-side syntax (`--cpus`, `--off-cpus`,
   `--mem-per-worker`, `--mem`, `--container-mem`, `--container-mem-per-worker`, `--class`, `--key`,
-  `--unmeasured`, `--`, and `{cpus}`, `{workers}`, `{mem}`) is
+  `--docker`, `--unmeasured`, `--`, and `{cpus}`, `{workers}`, `{mem}`) is
   not yet frozen: until a declared stabilisation point, a release may break a line when needed to
   get the API right (listed under **Breaking** in the release notes with the first enforcing
   version). After stabilisation, the syntax is additive-only. See

@@ -419,6 +419,10 @@ pub struct EngineConfig {
     /// Seconds an oversize task lets other work run before draining the machine to run alone.
     #[serde(default = "default_alone_grace_s")]
     pub alone_grace_s: u64,
+    /// `--refuse-oversize-vm`: refuse a task whose container memory at its minimum width exceeds
+    /// the Docker VM budget, instead of letting it wait to run alone.
+    #[serde(default)]
+    pub refuse_oversize_vm: bool,
     /// A supervisor owns this server: it never idle-exits and refuses `SHUTDOWN_IF_IDLE`.
     #[serde(default)]
     pub supervised: bool,
@@ -459,6 +463,7 @@ impl EngineConfig {
             container_vm_mem_mb: None,
             idle_exit_s: 300,
             alone_grace_s: DEFAULT_ALONE_GRACE_S,
+            refuse_oversize_vm: false,
             supervised: false,
             status_http_error: None,
             args_source: None,

@@ -3,6 +3,19 @@
 Release notes for each version are on the [GitHub releases page](https://github.com/supertest-ai/nicely/releases).
 This file collects what the next release changes, so its notes are complete when it is tagged.
 
+## Unreleased
+
+### Features
+
+- [`--docker`](docs/containers.md#measuring-running-containers) measures labelled
+  running containers through the local Engine and Linux cgroups. Their CPU and memory
+  inform future task bookings. Their `task` events add `docker`, the learned booking
+  (`container_mem_learned_mb`, `container_mem_learned_per_worker_mb`) and the labelled peak
+  (`docker_peak_mb`); existing fields keep their meaning.
+- `nicely serve --refuse-oversize-vm` makes a task whose minimum container booking can
+  never fit the Docker VM exit 69 at once. Without it, such a task still waits and runs
+  alone.
+
 ## 0.11.2
 
 ### Features
