@@ -2,7 +2,8 @@
 //! `nicely --…` line in a fenced block of skills/configuring-tasks/SKILL.md has ` -- CMD`, parses,
 //! and leaves no placeholder unfilled (governing off, on a fixed machine, so this checks only the
 //! public task syntax).
-use std::process::Command;
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 const SKILL: &str = include_str!("../skills/configuring-tasks/SKILL.md");
@@ -45,14 +46,12 @@ fn every_nicely_line_in_the_skill_parses_and_fills_its_placeholders() {
             .split_whitespace()
             .map(str::to_string)
             .collect();
-        let out = Command::new(NICELY)
+        let out = scrubbed::command(NICELY)
             .args(&args)
             .args(["--", "echo"])
             .args(cmd.split_whitespace())
             // What the parser and the off path read, so the caller's settings can't change the verdict.
-            .env_remove("NICELY")
             .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
-            .env_remove("NICELY_CLASS")
             .env("NICELY_TEST_MACHINE", "cpus=4,mem_avail=8000")
             .output()
             .unwrap();
@@ -87,19 +86,24 @@ const FIND_TASKS: &str = concat!(
 );
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/skill");
 
-/// find-tasks' rows for the fixtures: the directory walked, and the script named.
+/// find-tasks' rows for the fixtures: the directory walked, and the script named. One run, shared
+/// by all tests: two `python3` mise shims started at once can race on mise's cache and warn on stderr.
 fn fixture_rows() -> Vec<serde_json::Value> {
-    let out = Command::new(FIND_TASKS)
-        .args(["--json", ".", "build.sh"])
-        .current_dir(FIXTURES)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success() && out.stderr.is_empty(),
-        "find-tasks: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).unwrap()
+    static ROWS: std::sync::OnceLock<Vec<serde_json::Value>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        let out = scrubbed::command(FIND_TASKS)
+            .args(["--json", ".", "build.sh"])
+            .current_dir(FIXTURES)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "find-tasks: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    })
+    .clone()
 }
 
 #[test]
@@ -192,12 +196,10 @@ fn every_suggested_wrap_runs_through_nicely_with_its_knob_filled() {
             &suggest[..at],
             &suggest[flags_end + " -- ".len()..]
         );
-        let out = Command::new("sh")
+        let out = scrubbed::command("sh")
             .args(["-c", &script, NICELY])
             .current_dir(&dir)
-            .env_remove("NICELY")
             .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
-            .env_remove("NICELY_CLASS")
             .env("NICELY_TEST_MACHINE", "cpus=4,mem_avail=8000")
             .output()
             .unwrap();

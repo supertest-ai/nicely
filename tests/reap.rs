@@ -1,11 +1,13 @@
 //! The test reaper (`support/reap.rs`): a test killed outright leaves none of its fixtures running.
 use std::fs;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 #[path = "support/reap.rs"]
 mod reap;
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 
 /// The environment variable naming the directory the fixture test writes its pids to. Only the
 /// test below sets it.
@@ -23,7 +25,7 @@ fn a_test_holding_a_fixture() {
     };
     let reaper = reap::Reaper::new();
     let mut fixture = reaper
-        .adopt(&mut Command::new("sh"))
+        .adopt(&mut scrubbed::command("sh"))
         .args([
             "-c",
             "set -m; sh -c 'echo $$ > inner; while [ ! -e go ]; do sleep 0.02; done' & echo $$ > outer; wait",
@@ -41,7 +43,7 @@ fn a_killed_test_leaves_no_fixture_running() {
     let dir = std::env::temp_dir().join(format!("nicely-reap-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let mut test = Command::new(std::env::current_exe().unwrap())
+    let mut test = scrubbed::command(std::env::current_exe().unwrap())
         .args(["--exact", "a_test_holding_a_fixture", "--ignored"])
         .env(DIR_VAR, &dir)
         .stdout(Stdio::null())

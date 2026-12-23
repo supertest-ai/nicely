@@ -1,5 +1,7 @@
 //! With NICELY=1 and no server running, the wrapper starts one itself: detached, one per socket,
 //! even when several wrappers race to start it.
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -20,7 +22,7 @@ impl Dir {
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(NICELY);
+        let mut c = scrubbed::command(NICELY);
         c.args(args)
             .env("NICELY", "1")
             .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
@@ -30,8 +32,6 @@ impl Dir {
             .env("NICELY_CGROUP", "0")
             .env("NICELY_SERVE_ARGS", "--pool 3")
             .env("NICELY_TEST_MACHINE", MACHINE)
-            .env_remove("NICELY_PARENT")
-            .env_remove("NICELY_GROUP")
             .current_dir(&self.0);
         c
     }
@@ -138,7 +138,7 @@ fn cwd_of(pid: i32) -> String {
             .display()
             .to_string();
     }
-    let out = Command::new("lsof")
+    let out = scrubbed::command("lsof")
         .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
         .output()
         .unwrap();

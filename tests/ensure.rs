@@ -1,5 +1,7 @@
 //! `nicely ensure`, run by a supervisor every minute: a server answers on the socket afterwards,
 //! started exactly as a wrapper starts one, and a running server is left alone.
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -35,9 +37,8 @@ impl Env {
 
     /// Governing is off (no NICELY, no `govern` in the config file): ensure starts a server anyway.
     fn nicely(&self, exe: &Path, args: &[&str]) -> Command {
-        let mut c = Command::new(exe);
+        let mut c = scrubbed::command(exe);
         c.args(args)
-            .env_remove("NICELY")
             .env("XDG_CONFIG_HOME", self.dir.join("config"))
             .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
@@ -46,11 +47,6 @@ impl Env {
             .env("NICELY_TEST_MACHINE", MACHINE)
             // No `mise which nicely` lookup of the user's own default nicely.
             .env("NICELY_TEST_MISE", self.dir.join("no-mise"))
-            .env_remove("NICELY_SERVE_ARGS")
-            .env_remove("NICELY_PARENT")
-            .env_remove("NICELY_GROUP")
-            .env_remove("NICELY_HANDOFF")
-            .env_remove("NICELY_TEST_VERSION")
             .current_dir(&self.dir);
         c
     }
@@ -103,14 +99,14 @@ impl Env {
         // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other tests'
         // children forked meanwhile, and exec of the copy fails with ETXTBSY (Linux).
         assert!(
-            Command::new("cp")
+            scrubbed::command("cp")
                 .arg(NICELY)
                 .arg(&other)
                 .status()
                 .unwrap()
                 .success()
         );
-        warm(Command::new(&other).arg("--version"));
+        warm(scrubbed::command(&other).arg("--version"));
         other
     }
 }
@@ -164,7 +160,7 @@ fn warm(c: &mut Command) {
 fn script(path: &Path, body: &str) {
     let (shebang, rest) = body.split_once('\n').unwrap();
     let body = format!("{shebang}\n[ -n \"$ENSURE_TEST_WARM\" ] && exit 0\n{rest}");
-    let mut c = Command::new("sh")
+    let mut c = scrubbed::command("sh")
         .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
         .arg(path)
         .stdin(Stdio::piped())
@@ -172,7 +168,7 @@ fn script(path: &Path, body: &str) {
         .unwrap();
     c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
     assert!(c.wait().unwrap().success());
-    warm(Command::new(path).env("ENSURE_TEST_WARM", "1"));
+    warm(scrubbed::command(path).env("ENSURE_TEST_WARM", "1"));
 }
 
 #[test]

@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/reap.rs"]
 mod reap;
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 const TEST_MACHINE_CAPACITY: &str = "cpus=8,mem_avail=16000";
@@ -34,7 +36,7 @@ impl Env {
         fs::create_dir_all(&dir).unwrap();
         let reaper = reap::Reaper::new();
         let server = reaper
-            .adopt(&mut Command::new(NICELY))
+            .adopt(&mut scrubbed::command(NICELY))
             .args(["serve", "--no-feedback", "--pool", "4"])
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
@@ -80,16 +82,13 @@ impl Env {
 
     /// `program` with this server's nicely environment, run in the test dir.
     fn command(&self, program: &str) -> Command {
-        let mut c = Command::new(program);
+        let mut c = scrubbed::command(program);
         c.env("NICELY", "1")
             .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("NICELY_CGROUP", "0")
             .env("XDG_STATE_HOME", &self.dir)
-            .env_remove("NICELY_PARENT")
-            .env_remove("NICELY_CLASS")
-            .env_remove("NICELY_GROUP")
             .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
             .current_dir(&self.dir);
         self.reaper.adopt(&mut c);
@@ -1248,7 +1247,7 @@ rc = inner.wait()
 os.tcsetpgrp(0, shell_pgrp)
 assert rc == 0, f"timeout-mimic failed: rc={rc}"
 "#;
-    let has_timeout = Command::new("sh")
+    let has_timeout = scrubbed::command("sh")
         .args(["-c", "command -v timeout >/dev/null 2>&1"])
         .status()
         .is_ok_and(|s| s.success());
@@ -1793,7 +1792,7 @@ fn case4_stopped_teardown_kills_descendants_that_outlive_the_leader() {
         "true && '{NICELY}' --cpus 1 -- sh '{}'; echo nicely-rc=$?",
         script.display()
     );
-    let mut c = Command::new("sh");
+    let mut c = scrubbed::command("sh");
     e.reaper.adopt(&mut c);
     c.args(["-c", &cmd])
         .env("NICELY", "1")
@@ -1803,9 +1802,6 @@ fn case4_stopped_teardown_kills_descendants_that_outlive_the_leader() {
         .env("NICELY_CGROUP", "0")
         .env("XDG_STATE_HOME", &e.dir)
         .env("NICELY_TEST_STOP_GRACE_MS", "100")
-        .env_remove("NICELY_PARENT")
-        .env_remove("NICELY_CLASS")
-        .env_remove("NICELY_GROUP")
         .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
         .current_dir(&e.dir);
     attach_as_pty_session_leader(&mut c, &slave);
@@ -2124,7 +2120,7 @@ fn copy_nicely_other(dir: &Path) -> PathBuf {
     let other = other_dir.join("nicely");
     // Copied by `cp`, not fs::copy, to avoid ETXTBSY when concurrent child processes fork.
     assert!(
-        Command::new("cp")
+        scrubbed::command("cp")
             .arg(NICELY)
             .arg(&other)
             .status()
@@ -2134,7 +2130,7 @@ fn copy_nicely_other(dir: &Path) -> PathBuf {
     // Run it once before the test's bounded waits: macOS scans a just-written executable on its
     // first exec, which on a loaded machine takes longer than those waits allow.
     assert!(
-        Command::new(&other)
+        scrubbed::command(&other)
             .arg("--version")
             .env("NICELY", "0")
             .output()
@@ -2161,7 +2157,7 @@ fn handoff_case4_redirected_stderr_stty_does_not_sigttou() {
         "stty -echo && stty echo && ps -ww -o args= -p $PPID > '{}' && printf 'handoff-case4-ok:%s:%s\\n' \"${{NICELY_HANDOFF-unset}}\" \"${{NICELY_NO_JOB_CONTROL-unset}}\"",
         parent_path.display()
     );
-    let mut c = Command::new(&other);
+    let mut c = scrubbed::command(&other);
     e.reaper.adopt(&mut c);
     c.args([
         "--cpus",
@@ -2179,10 +2175,6 @@ fn handoff_case4_redirected_stderr_stty_does_not_sigttou() {
     .env("XDG_RUNTIME_DIR", &e.dir)
     .env("NICELY_CGROUP", "0")
     .env("XDG_STATE_HOME", &e.dir)
-    .env_remove("NICELY_HANDOFF")
-    .env_remove("NICELY_PARENT")
-    .env_remove("NICELY_CLASS")
-    .env_remove("NICELY_GROUP")
     .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
     .current_dir(&e.dir);
     attach_as_pty_session_leader(&mut c, &slave);
@@ -2230,7 +2222,7 @@ fn handoff_session_leader_pty_stopped_child_tears_down_without_deadlock() {
         "printf '%s\\n' \"${{NICELY_NO_JOB_CONTROL-unset}}\" > '{}'; kill -STOP $$",
         marker_path.display()
     );
-    let mut c = Command::new(&other);
+    let mut c = scrubbed::command(&other);
     e.reaper.adopt(&mut c);
     c.args([
         "--cpus",
@@ -2249,10 +2241,6 @@ fn handoff_session_leader_pty_stopped_child_tears_down_without_deadlock() {
     .env("NICELY_CGROUP", "0")
     .env("XDG_STATE_HOME", &e.dir)
     .env("NICELY_TEST_STOP_GRACE_MS", "100")
-    .env_remove("NICELY_HANDOFF")
-    .env_remove("NICELY_PARENT")
-    .env_remove("NICELY_CLASS")
-    .env_remove("NICELY_GROUP")
     .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
     .current_dir(&e.dir);
     attach_as_pty_session_leader(&mut c, &slave);

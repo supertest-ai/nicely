@@ -85,6 +85,10 @@ these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
   through `Reaper::adopt` (`tests/support/reap.rs`), which also detaches it from the terminal:
   don't add a `setsid` of your own. A `pre_exec` that must lead a session checks
   `getsid(0) != getpid()` first, since an adopted command already leads one.
+- Build every command a test starts with `scrubbed::command` (`tests/support/scrubbed.rs`), not
+  `Command::new`. It drops the `NICELY*` variables the test runner inherited, so a host's
+  `NICELY_SUPERVISED` or `NICELY_SOCK` never reaches a test's servers. CI's `cargo test` exports
+  such variables to catch a test that passes them on.
 - A test's verdict depends only on the code, never on the machine it runs on. Unit tests fix the
   machine on `Server` (`os_avail_mb`, the budget, the pool). Every e2e server, including one a
   wrapper starts, runs on a fixed machine: `NICELY_TEST_MACHINE="cpus=N,mem_avail=MB"` (test-only,
