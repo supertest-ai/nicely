@@ -26,6 +26,23 @@ pub(super) fn refusal(w: &WorldState, q: QueueId, policy: PolicyBounds) -> Optio
     }
 }
 
+/// `queue` without the entries this host refuses, which go to `refusals` with why.
+pub(super) fn admissible(
+    w: &WorldState,
+    queue: Vec<QueueId>,
+    policy: PolicyBounds,
+    refusals: &mut Vec<(QueueId, String)>,
+) -> Vec<QueueId> {
+    let admissible = |&q: &QueueId| match refusal(w, q, policy) {
+        Some(why) => {
+            refusals.push((q, why));
+            false
+        }
+        None => true,
+    };
+    queue.into_iter().filter(admissible).collect()
+}
+
 /// Removes each refused task or lease from the world and queues its refusal for Layer 4.
 pub(super) fn commit_refusals(
     w: &mut WorldState,

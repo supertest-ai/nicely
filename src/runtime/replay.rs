@@ -429,6 +429,7 @@ pub fn convert_events_jsonl_to_trace(
                         .map(UserId),
                 },
             ));
+            let str_field = |k| ev.v.get(k).and_then(|x| x.as_str()).map(str::to_string);
             timeline.push((
                 arrival_wall,
                 1,
@@ -447,11 +448,7 @@ pub fn convert_events_jsonl_to_trace(
                         group,
                         task: task_name,
                         run: run_name,
-                        thread: ev
-                            .v
-                            .get("thread")
-                            .and_then(|x| x.as_str())
-                            .map(str::to_string),
+                        thread: str_field("thread"),
                         task_id: ev
                             .v
                             .get("task_id")
@@ -466,11 +463,7 @@ pub fn convert_events_jsonl_to_trace(
                             .filter(|r| crate::engine::wire::is_valid_repo(r))
                             .map(String::from),
                         pid: None,
-                        enforce: ev
-                            .v
-                            .get("enforce")
-                            .and_then(|x| x.as_str())
-                            .map(str::to_string),
+                        enforce: str_field("enforce"),
                         hist_mb: ev
                             .v
                             .get("est_mem_mb")
@@ -484,6 +477,7 @@ pub fn convert_events_jsonl_to_trace(
                         container_mem_mb,
                         container_mem_per_worker_mb,
                         unmeasured: false,
+                        share: None,
                         unscoped: false,
                         arrived_ms: None,
                     })),

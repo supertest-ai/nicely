@@ -359,6 +359,8 @@ pub enum BlockReason {
     Reservation,
     Backstop,
     Priority,
+    /// Its `--share` already runs as many members as it allows.
+    Share,
     Unknown,
 }
 
@@ -372,6 +374,7 @@ impl BlockReason {
             Self::Reservation => "reservation",
             Self::Backstop => "backstop",
             Self::Priority => "priority",
+            Self::Share => "share",
             Self::Unknown => "unknown",
         }
     }
@@ -434,6 +437,20 @@ pub struct EngineConfig {
     pub grow_dwell: u32,
     pub band: usize,
     pub ema_alpha: f64,
+    /// Standing bookings from `nicely serve --share`, already taken off `mem_budget_mb`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<ShareConfig>,
+}
+
+/// One standing booking for work nicely can't measure per task, such as the builds Docker's
+/// embedded BuildKit runs in its own cgroup (`--share NAME:MEM:MAX`, ADR 0005). Its memory comes off
+/// the host budget once, whether or not a member runs, and at most `max` tasks that join it with
+/// `--share NAME` run at once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareConfig {
+    pub name: String,
+    pub mem_mb: usize,
+    pub max: usize,
 }
 
 impl EngineConfig {
@@ -468,7 +485,30 @@ impl EngineConfig {
             grow_dwell: 15,
             band: 2,
             ema_alpha: 0.095,
+            shares: Vec::new(),
         }
+    }
+
+    /// Takes `shares` off the memory budget once. Refuses a name given twice, and shares that would
+    /// leave no budget for anything else.
+    pub fn book_shares(&mut self, shares: Vec<ShareConfig>) -> Result<(), String> {
+        for (i, s) in shares.iter().enumerate() {
+            if shares[..i].iter().any(|o| o.name == s.name) {
+                return Err(format!("--share {} given more than once", s.name));
+            }
+        }
+        let booked = shares
+            .iter()
+            .fold(0usize, |n, s| n.saturating_add(s.mem_mb));
+        if booked >= self.mem_budget_mb {
+            return Err(format!(
+                "--share books {booked} MB, leaving nothing of the {} MB memory budget",
+                self.mem_budget_mb
+            ));
+        }
+        self.mem_budget_mb -= booked;
+        self.shares = shares;
+        Ok(())
     }
 }
 

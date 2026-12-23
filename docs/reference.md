@@ -118,7 +118,7 @@ the line number on syntax errors) and is treated as absent, so a broken config n
 ## Task wrapper: `nicely [flags] -- CMD...`
 
 ```sh
-nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] [--share NAME] -- CMD...
 ```
 
 The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are not yet frozen; after a
@@ -137,10 +137,11 @@ and refining these flags, see [Sizing Tasks](sizing.md).
 | `--container-mem-per-worker SIZE` | `0` | Per-worker memory of the containers the task starts (same `SIZE` syntax as `--mem`, requires server ≥ `0.8.21`). Adds a slope to `--container-mem` so container memory scales with the granted width `w`: `C(w) = Cfix + Cpw·w`, acting as a floor at every width `1..=hi` (including clamped grants and `--off-cpus` fallbacks). Either flag may be given alone; on an older server the wrapper waits to replace it or exits `76` when waiting is unsafe (see [Exit codes](#exit-codes)). |
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
 | `--unmeasured` | off | Marks daemon-only work whose real work runs outside `nicely`'s measurement (such as `docker build` / BuildKit, or containers without `--container-mem*` outside a Linux slice; do not pair with ranged `--container-mem*` tasks, which already book `C(w)` elastically). Granted the top of `--cpus` (rigid, waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. While running, its booked CPUs (minus the thin wrapper's own measured CPU) offset `cores_outside` in `--feedback` so daemon work within booked cores is not double-counted, while daemon CPU bursts above booked cores still shrink `cpus_pool` (raw `cores_outside` and `cpus_outside` telemetry stay unchanged). Hard limits still apply to `CMD` when memory is declared (see [Floors, hard caps, and `--unmeasured`](sizing.md#floors-hard-caps-and---unmeasured)). Runs are recorded as `unmeasured` and never size measured runs. On Linux, when a `docker.service` cgroup is readable, the server records telemetry-only daemon deltas (not a sizing signal; see [`task` event fields](analysis.md#task-one-per-task-when-it-ends)). Takes precedence over `--provisional` if both are set. |
+| `--share NAME` | unset | Joins the server's standing booking `NAME` (see `nicely serve --share`; requires server ≥ `0.12.0`). The task books only its own cost, sized as usual. While the share already runs its `MAX` members, the task waits with reason `share`. Waiting members start in arrival order and hold up no other work. A name the server doesn't have leaves the task an ordinary task. See [ADR 0005](adr/0005-standing-share-bookings.md). |
 | `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
 
 **Repeated flags:** Passing `--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
-`--container-mem-per-worker`, `--off-cpus`, `--key`, or `--class` more than once (in the task
+`--container-mem-per-worker`, `--off-cpus`, `--key`, `--class`, or `--share` more than once (in the task
 wrapper, `nicely bench`, or `nicely run`, including `=` forms) is a usage error: `nicely` exits
 `64` and names both values without running `CMD`. The boolean flag `--unmeasured` is idempotent.
 
@@ -205,7 +206,7 @@ or you can run it directly (for example in a terminal):
 ```sh
 nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] \
   [--mem-budget MB] [--alone-grace SECS] [--sched fifo|easy|group] [--charge-rule whole|peak] \
-  [--idle-exit SECS] [--status-http ADDR] [--supervised]
+  [--idle-exit SECS] [--status-http ADDR] [--supervised] [--share NAME:MEM:MAX]...
 ```
 
 | Flag | Default | Meaning |
@@ -221,6 +222,7 @@ nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted upward on live bursts and, for measured tasks, decayed after a warm-up; see [how-it-works](how-it-works.md#fractional-peak-cpu-charging-v1_peak)) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
 | `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
 | `--supervised` | Off | For a supervisor that owns the server (systemd `Restart=always`, pitchfork, launchd). Never idle-exits, whatever `--idle-exit` says, and answers `SHUTDOWN_IF_IDLE` with `SUPERVISED` instead of exiting. At start, it retires an idle unsupervised server holding the socket and serves in its place; a busy or supervised one is left alone and `serve` exits `75` for the supervisor to retry. Shown as `supervised` in `nicely status` (text and `--json`), `/v1/status` and the server's identity. A server whose socket is deleted still exits once idle, for the supervisor to restart it. To move it to a new binary, run [`nicely retire --when-idle`](#nicely-retire---when-idle): it leaves at its first idle moment. |
+| `--share NAME:MEM:MAX` | None | A standing booking for work nicely can't measure per task, such as the builds Docker's embedded BuildKit runs outside the task's slice. Repeatable. `MEM` (the task `SIZE` syntax) comes off the memory budget once, whether or not a member runs. `mem_budget_mb` in status and events is the budget after it. At most `MAX` tasks that pass `--share NAME` run at once. `NAME` is letters, digits, `.`, `_` and `-`. A malformed value, a repeated name, or shares that leave no memory budget exit `64`. Real use inside the share lowers available memory but is not counted against the budget again. See [ADR 0005](adr/0005-standing-share-bookings.md). |
 | `--status-http ADDR` | Off | Opt-in read-only HTTP status listener bound to a loopback address (for example `127.0.0.1:9448` or `[::1]:9448`). Serves `GET /v1/status` (`"schema_version": 2`; `HEAD` also supported; other methods return `405`, other paths return `404`) from pre-serialized in-memory daemon state (`Cache-Control: no-store`). Its `queued` and `queue_oldest_age_s` count both tasks and `nicely run` leases that wait for the pool. Non-loopback addresses are rejected; front with `tailscale serve` for tailnet-only HTTPS access. If the address can't be bound (for example it's in use), a `--supervised` server exits with an error naming it; any other server warns once, records `status_http_error` in its `server_start` event, and keeps governing without HTTP status. |
 
 > [!TIP]

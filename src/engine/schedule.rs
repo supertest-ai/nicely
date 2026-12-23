@@ -8,6 +8,7 @@
 mod grow;
 mod policies;
 mod refuse;
+mod share;
 
 use self::grow::{lease_room, plan_grow};
 #[cfg(test)]
@@ -845,9 +846,12 @@ pub(super) fn a_task_fits_with_another_pool_core(w: &WorldState) -> bool {
         return false;
     }
     let room = SimRoom::from_world(w);
+    let mut held = BTreeMap::new();
+    share::hold(w, unified_queue(w), &mut held);
     w.tasks
         .values()
         .filter(|t| t.grant.is_none() && !t.done && container_vm_ready(w, t))
+        .filter(|t| !held.contains_key(&t.id))
         .any(|t| {
             let mut input = task_decide_input(w, t, policy, room, 0, None);
             if pool::decide_mc(&input).is_some() {
@@ -1097,15 +1101,9 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
     };
 
-    let mut queue = Vec::with_capacity(raw_queue.len());
-    for q in raw_queue {
-        match refuse::refusal(w, q, sched_policy) {
-            Some(why) => plan.refusals.push((q, why)),
-            None => queue.push(q),
-        }
-    }
-
+    let queue = refuse::admissible(w, raw_queue, sched_policy, &mut plan.refusals);
     plan.queue_order = queue.clone();
+    let queue = share::hold(w, queue, &mut plan.blocked);
     let targets = compute_lease_targets(w, &queue);
 
     // Track simulated free capacity as we plan admissions within this step.
@@ -1452,7 +1450,8 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         let mut ordered = queue.clone();
         let entry = ordered.remove(drain_idx);
         ordered.insert(0, entry);
-        plan.queue_order = ordered.clone();
+        plan.queue_order.retain(|&q| q != entry);
+        plan.queue_order.insert(0, entry);
 
         let dt = &w.tasks[&drain_tid];
         if !try_run_alone(
