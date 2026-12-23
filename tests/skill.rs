@@ -86,19 +86,24 @@ const FIND_TASKS: &str = concat!(
 );
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/skill");
 
-/// find-tasks' rows for the fixtures: the directory walked, and the script named.
+/// find-tasks' rows for the fixtures: the directory walked, and the script named. One run, shared
+/// by all tests: two `python3` mise shims started at once can race on mise's cache and warn on stderr.
 fn fixture_rows() -> Vec<serde_json::Value> {
-    let out = scrubbed::command(FIND_TASKS)
-        .args(["--json", ".", "build.sh"])
-        .current_dir(FIXTURES)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success() && out.stderr.is_empty(),
-        "find-tasks: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).unwrap()
+    static ROWS: std::sync::OnceLock<Vec<serde_json::Value>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        let out = scrubbed::command(FIND_TASKS)
+            .args(["--json", ".", "build.sh"])
+            .current_dir(FIXTURES)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "find-tasks: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    })
+    .clone()
 }
 
 #[test]
