@@ -617,6 +617,7 @@ mod tests {
                     container_mem_per_worker_mb: 0,
                     unmeasured: false,
                     share: None,
+                    docker_declared: None,
                     unscoped: false,
                     arrived_ms: None,
                 })),

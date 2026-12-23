@@ -10,7 +10,7 @@
   "src/engine/world/leases.rs::begin_close_lease": [68],
   "src/main.rs::main": [29],
   "src/runtime/mod.rs::serve": [27],
-  "src/wrapper.rs::main": [61]
+  "src/wrapper.rs::main": [60]
  },
  "files": {
   "src/bench.rs": [1424],

@@ -144,6 +144,8 @@ impl Location {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Usage {
+    /// True for a `--docker` task, whose labelled containers this measured.
+    pub docker: bool,
     pub peak_mb: Option<u64>,
     pub extra_cpu_ms: u64,
     pub extra_current_mb: u64,
@@ -151,6 +153,16 @@ pub(super) struct Usage {
 }
 
 impl Usage {
+    /// The `CONTAINER_PEAK_MB` to send: a `--docker` task's labelled containers' peak, which the
+    /// server records as `docker_peak_mb`, else the task's own `container_peak_mb`.
+    pub fn sent_peak_mb(&self, container_peak_mb: Option<u64>) -> Option<u64> {
+        if self.docker {
+            self.peak_mb
+        } else {
+            container_peak_mb
+        }
+    }
+
     /// Return the host event peak and the input to client memory learning.
     /// Colima has its own budget. On Linux the event includes external work,
     /// but a separate container booking must never inflate client history.
@@ -235,6 +247,14 @@ impl Meter {
     }
 }
 
+/// The WANT key `docker=F,P` naming a `--docker` task's declared floors, which the server records
+/// as its `container_mem_*` while booking the learned amounts sent in `cmem=`/`cmem_pw=`.
+pub(super) fn want_key(docker: Option<&Docker>) -> String {
+    docker.map_or_else(String::new, |d| {
+        format!(" docker={},{}", d.declared.0, d.declared.1)
+    })
+}
+
 pub(super) fn finish(usage: Option<Arc<Mutex<Usage>>>) -> Usage {
     let Some(usage) = usage else {
         return Usage::default();
@@ -245,12 +265,17 @@ pub(super) fn finish(usage: Option<Arc<Mutex<Usage>>>) -> Usage {
             "nicely: no Docker samples for this task, check the nicely.task label and socket"
         );
     }
-    sample
+    Usage {
+        docker: true,
+        ..sample
+    }
 }
 
 pub(super) struct Docker {
     engine: Engine,
     vm_budget: Option<usize>,
+    /// The `--container-mem` and `--container-mem-per-worker` floors the task declared.
+    declared: (usize, usize),
 }
 
 impl Docker {
@@ -264,10 +289,11 @@ impl Docker {
         if !enabled {
             return Ok((None, fixed, per));
         }
-        let Some(engine) = Self::connect() else {
+        let Some(mut engine) = Self::connect() else {
             eprintln!("nicely: --docker requires a reachable local Linux Docker Engine socket");
             return Err(super::EXIT_UNAVAILABLE);
         };
+        engine.declared = (fixed, per);
         let (fixed, per) = engine.booking(history, range, fixed, per);
         Ok((Some(engine), fixed, per))
     }
@@ -294,7 +320,11 @@ impl Docker {
         } else {
             None
         };
-        Some(Self { engine, vm_budget })
+        Some(Self {
+            engine,
+            vm_budget,
+            declared: (0, 0),
+        })
     }
 
     fn booking(
@@ -414,6 +444,7 @@ mod tests {
         let docker = Docker {
             engine: Engine(PathBuf::new()),
             vm_budget: Some(3000),
+            declared: (0, 0),
         };
         let mut want = Want {
             cpu_min: 1,
@@ -447,6 +478,7 @@ mod tests {
         let docker = Docker {
             engine: Engine(PathBuf::new()),
             vm_budget: Some(3000),
+            declared: (0, 0),
         };
         let alone = |budget_mb| OversizeKind::ContainerVm {
             asked_mb: 5000,

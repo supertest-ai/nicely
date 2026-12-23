@@ -29,6 +29,9 @@ Keep the client and container histories separate when booking the VM or
 using container floors. Reuse the width fit and headroom. Linux without
 container floors learns the combined task footprint. A Mac without evidence
 or floors starts with the measured VM budget reserved for one learning run.
+Task events keep their existing fields' meaning: the declared container
+floors and the slice-based container peak. A `--docker` run adds a `docker`
+marker, the learned booking and the labelled peak as new fields.
 A minimum that can never fit the VM keeps today's default: it waits and runs
 alone. `nicely serve --refuse-oversize-vm` opts in to rejecting it before
 scheduling, even when the host is idle, so an impossible booking exits 69
