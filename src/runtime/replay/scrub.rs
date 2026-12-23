@@ -2,7 +2,7 @@
 //!
 //! Every exported record is rebuilt field by field from the typed wire and engine values. The
 //! only string the scheduler compares, a run's group, becomes a pseudonym keyed by this host's
-//! export key; every other free string is emptied or checked against its known format. [`guard`]
+//! export key, and so does every uid; every other free string is emptied or checked against its known format. [`guard`]
 //! then probes the rebuilt record through its own type and refuses any string that could still
 //! carry arbitrary text, so a field added later fails closed until it is classified here.
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,7 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::engine::EngineState;
-use crate::engine::types::RunId;
+use crate::engine::types::{RunId, UserId};
 use crate::engine::wire::{
     ClientFrame, LeaveOutcome, MachineSample, RawNested, ReqObservation, WantFrame, WireKind,
     WirePacket,
@@ -97,9 +97,19 @@ impl Scrubber {
     fn run(&mut self, run: RunId) -> RunId {
         let RunId { user, group } = run;
         RunId {
-            user,
+            user: self.user(user),
             group: self.group(&group),
         }
+    }
+
+    /// The pseudonym of a uid. ADR 0002 keeps uids on the host; the engine only compares them.
+    fn user(&self, user: Option<UserId>) -> Option<UserId> {
+        user.map(|UserId(uid)| {
+            // A NUL prefix keeps a uid's input apart from any group's text.
+            let msg = [&[0u8][..], b"uid", &uid.to_be_bytes()].concat();
+            let mac = hmac_sha256(&self.key, &msg);
+            UserId(u32::from_be_bytes([mac[0], mac[1], mac[2], mac[3]]))
+        })
     }
 
     pub fn packet(&mut self, pkt: WirePacket) -> WirePacket {
@@ -122,7 +132,11 @@ impl Scrubber {
     fn kind(&mut self, kind: WireKind) -> WireKind {
         use WireKind as K;
         match kind {
-            K::ConnOpened { conn, peer, user } => K::ConnOpened { conn, peer, user },
+            K::ConnOpened { conn, peer, user } => K::ConnOpened {
+                conn,
+                peer,
+                user: self.user(user),
+            },
             K::Frame { conn, frame } => K::Frame {
                 conn,
                 frame: self.frame(frame),
@@ -327,10 +341,17 @@ impl Scrubber {
 
     /// Rebuilds a checkpoint's engine state the same way its packets are rebuilt.
     pub fn state(&mut self, state: &mut EngineState) {
+        for conn in state.sessions.conns.values_mut() {
+            conn.user = self.user(conn.user);
+        }
         let w = &mut state.world;
         for t in w.tasks.values_mut() {
+            t.user = self.user(t.user);
             t.want = self.want(t.want.clone());
             t.stopped_sig = t.stopped_sig.take().map(known_signal);
+        }
+        for lease in w.leases.values_mut() {
+            lease.user = self.user(lease.user);
         }
         w.runs = std::mem::take(&mut w.runs)
             .into_iter()

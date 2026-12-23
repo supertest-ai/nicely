@@ -10,8 +10,10 @@ nicely replay-export --out ~/nicely-export            # every closed segment in 
 nicely replay-export --out ~/nicely-export inputs-2026-12-04-12345-1796340000000-1.jsonl.gz
 ```
 
-A segment is closed once it is gzipped, or once it is plain and unmodified for over an hour. A
-running server writes its open segment every second.
+A segment is closed once it is gzipped, or once it is plain, unmodified for over an hour, and
+the server named in it has exited. A running server writes its open segment every second, but a
+host that slept leaves it untouched, so its age alone doesn't prove it closed. A plain segment of
+a live server exports once that server gzips it.
 
 ## What leaves the host
 
@@ -25,15 +27,18 @@ An export keeps everything the scheduler decides from:
 - every machine sample: busy, governed and yielding CPU, per-root usage, available memory, load
   and PSI. That is the host's load from all work, governed or not.
 
-Connection, task, lease and op ids are kept, and so are pids, process start times, process
-groups and uids. The engine matches processes by them, and they hold no text. A uid with
-wall-clock times still says which account on the host was working when, so treat an export as
-personal data: store and share it the way the host's other usage records are.
+Connection, task, lease and op ids are kept, and so are pids, process start times and process
+groups. The engine matches processes by them, and they hold no text.
+
+uids don't leave the host ([ADR 0002](adr/0002-host-wide-server.md)). Each uid becomes a 32-bit
+HMAC-SHA256 of it under this host's export key. The engine only compares uids, so equal uids stay
+equal and the decisions don't change. A pseudonym and the wall-clock times still say that one
+account worked when, so treat an export as data about the host's users.
 
 A run's group is the only text the scheduler compares, and only for equality. Each group becomes
 `p` followed by 16 hex digits: an HMAC-SHA256 of the group under this host's export key. Equal
 groups stay equal across segments and across exports from the same host. Without the key, nobody
-can test a guessed name against a pseudonym. Two groups are left as they are: `""` (no group) and
+can test a guessed name, or uid, against a pseudonym. Two groups are left as they are: `""` (no group) and
 `task-N`, which is the name the engine gives a task's own run.
 
 Everything else that is free text is emptied or dropped. That covers:

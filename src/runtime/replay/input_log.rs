@@ -187,7 +187,7 @@ fn prune_old_inputs(dir: &Path, active_path: Option<&Path>, instance: &str) -> V
 
 /// True when the pid that starts the instance id in `inputs-YYYY-MM-DD-<pid>-…` no longer exists.
 /// A reused pid reads as alive, which only leaves the segment plain.
-fn writer_exited(name: &str) -> bool {
+pub(super) fn writer_exited(name: &str) -> bool {
     let pid = name
         .get(18..)
         .and_then(|r| r.split('-').next()?.parse::<i32>().ok());

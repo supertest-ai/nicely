@@ -1,8 +1,7 @@
 //! Offline export of closed input segments through the privacy boundary in [`super::scrub`]
 //! (docs/replay-export.md). Writes only locally; uploading is a separate exporter's job.
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
@@ -10,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::input_log::{SEGMENT_BYTES, SEGMENT_MS, utc_date_str};
+use super::input_log::{SEGMENT_BYTES, SEGMENT_MS, utc_date_str, writer_exited};
 use super::scrub::{Scrubber, blank_text, is_instance_id};
 use super::{Checkpoint, MAX_LINE_BYTES, parse_checkpoint};
 use crate::engine::effect::Effect;
@@ -82,8 +81,9 @@ fn closed_segments(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A segment no server writes to any more. A plain one must be untouched for longer than a
-/// segment lasts, since the server writing it records every second. A gzipped one must have no
-/// plain twin, since `gzip` removes the plain file only once the `.gz` is complete.
+/// segment lasts, since the server writing it records every second, and its writer's pid must be
+/// gone: a host that slept leaves a live server's segment untouched too. A gzipped one must have
+/// no plain twin, since `gzip` removes the plain file only once the `.gz` is complete.
 fn is_closed(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let stale = || {
@@ -94,7 +94,7 @@ fn is_closed(path: &Path) -> bool {
     let no_plain_twin = || !path.with_extension("").exists();
     name.starts_with("inputs-")
         && ((name.ends_with(".jsonl.gz") && no_plain_twin())
-            || (name.ends_with(".jsonl") && stale()))
+            || (name.ends_with(".jsonl") && stale() && writer_exited(&name)))
 }
 
 /// Exports one segment, or refuses it whole.
@@ -118,9 +118,8 @@ pub fn export_segment(path: &Path, out_dir: &Path, scrubber: &mut Scrubber) -> S
         decisions_equivalent: false,
         state_equivalent: false,
     };
+    // Status and output stay refused and empty unless the export is written.
     if let Err(reason) = export_into(path, out_dir, scrubber, &mut report) {
-        report.status = ExportStatus::Refused;
-        report.output = None;
         report.reason = Some(reason);
     }
     report
@@ -419,36 +418,30 @@ fn frame_decision(frame: &ServerFrame) -> Value {
 }
 
 /// Writes `lines` gzipped (`-n`: no source name or time in the header) as `out_dir/name`, `0600`.
+/// The temp file is created exclusively under a random name, and is removed unless renamed.
 fn write_gz(out_dir: &Path, name: &str, lines: &[String]) -> io::Result<()> {
     std::fs::create_dir_all(out_dir)?;
-    let tmp = out_dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    let written = (|| {
-        let mut child = Command::new("gzip")
-            .arg("-nc")
-            .stdin(Stdio::piped())
-            .stdout(file)
-            .spawn()?;
-        let mut stdin = BufWriter::new(child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?);
-        for line in lines {
-            stdin.write_all(line.as_bytes())?;
-            stdin.write_all(b"\n")?;
-        }
-        drop(stdin.into_inner().map_err(|e| e.into_error())?);
-        if !child.wait()?.success() {
-            return Err(io::Error::other("gzip failed"));
-        }
-        std::fs::rename(&tmp, out_dir.join(name))
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let tmp = tempfile::Builder::new()
+        .prefix(".replay-export-")
+        .tempfile_in(out_dir)?;
+    let mut child = Command::new("gzip")
+        .arg("-nc")
+        .stdin(Stdio::piped())
+        .stdout(tmp.as_file().try_clone()?)
+        .spawn()?;
+    let mut stdin = BufWriter::new(child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?);
+    let written = lines.iter().try_for_each(|line| {
+        stdin.write_all(line.as_bytes())?;
+        stdin.write_all(b"\n")
+    });
+    drop(stdin.into_inner().map_err(|e| e.into_error()));
+    let status = child.wait()?;
+    written?;
+    if !status.success() {
+        return Err(io::Error::other("gzip failed"));
     }
-    written
+    tmp.persist(out_dir.join(name)).map_err(|e| e.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -466,6 +459,7 @@ mod tests {
     use crate::runtime::replay::replay_inputs_file;
 
     const START_WALL: u64 = 1_700_000_000_000;
+    const UID: u32 = 1001;
     /// Fragments of the made-up private data below; none may reach an export.
     const PRIVATE: &[&str] = &[
         "globex", "initech", "hunter", "/home", "cgroup/", "ACME-", "deadbeef", "thread-", "cargo",
@@ -535,7 +529,7 @@ mod tests {
                 .iter()
                 .map(|g| {
                     let run = RunId {
-                        user: Some(UserId(1001)),
+                        user: Some(UserId(UID)),
                         group: (*g).into(),
                     };
                     (run, true)
@@ -593,7 +587,7 @@ mod tests {
                     pid: 100 + conn as i32,
                     start_time: 7,
                 }),
-                user: Some(UserId(1001)),
+                user: Some(UserId(UID)),
             }
         }
     }
@@ -630,7 +624,8 @@ mod tests {
         host.step(vec![open]);
         host.frame(5, want("", "initech"));
 
-        host.writer = Some(InputLogWriter::new(dir, "4242-1700000000000".into()));
+        let instance = format!("{}-1700000000000", dead_pid());
+        host.writer = Some(InputLogWriter::new(dir, instance));
         let open = host.open(3);
         host.step(vec![open]);
         host.frame(3, want(GROUP_A, "globex"));
@@ -726,6 +721,13 @@ mod tests {
         segment
     }
 
+    /// The pid of a process that has exited, so a segment it names counts as closed.
+    fn dead_pid() -> u32 {
+        let mut child = Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        child.id()
+    }
+
     fn make_stale(path: &Path) {
         File::options()
             .append(true)
@@ -733,6 +735,22 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - Duration::from_secs(2 * 3600))
             .unwrap();
+    }
+
+    /// Every value of a `user` field in `v`, at any depth.
+    fn collect_users(v: &Value, out: &mut Vec<u64>) {
+        match v {
+            Value::Object(map) => {
+                for (k, x) in map {
+                    match x.as_u64() {
+                        Some(uid) if k == "user" => out.push(uid),
+                        _ => collect_users(x, out),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|x| collect_users(x, out)),
+            _ => {}
+        }
     }
 
     fn gunzip(path: &Path) -> String {
@@ -761,6 +779,12 @@ mod tests {
         for fragment in PRIVATE {
             assert!(!text.contains(fragment), "export leaks {fragment:?}");
         }
+        let mut uids = Vec::new();
+        for line in text.lines() {
+            collect_users(&serde_json::from_str(line).unwrap(), &mut uids);
+        }
+        assert!(!uids.is_empty(), "the fixture's connections carry a uid");
+        assert!(!uids.contains(&u64::from(UID)), "export leaks the uid");
         let original = replay_inputs_file(&segment).unwrap();
         let replayed = replay_inputs_file(&exported).unwrap();
         assert!(replayed.deterministic && !replayed.approximate);
@@ -776,8 +800,11 @@ mod tests {
         let segment = record_segment(src.path());
         let source = std::fs::read_to_string(&segment).unwrap();
         let mut scrubber = Scrubber::with_key([1; 32]);
+        let dead = dead_pid();
         let mut export = |name: &str, body: String| {
-            let path = src.path().join(name);
+            let path = src
+                .path()
+                .join(format!("inputs-2023-11-14-{dead}-1-{name}.jsonl"));
             std::fs::write(&path, body).unwrap();
             make_stale(&path);
             export_segment(&path, out.path(), &mut scrubber)
@@ -788,10 +815,7 @@ mod tests {
         let (first, rest) = rest.split_once('\n').unwrap();
         let mut unknown: Value = serde_json::from_str(first).unwrap();
         unknown["kind"]["newer_field"] = "initech secret".into();
-        let report = export(
-            "inputs-unknown.jsonl",
-            format!("{header}\n{unknown}\n{rest}"),
-        );
+        let report = export("7", format!("{header}\n{unknown}\n{rest}"));
         assert_eq!(report.status, ExportStatus::Approximate, "{report:?}");
         assert_eq!(report.malformed_lines, 1);
         let text = gunzip(&out.path().join(report.output.unwrap()));
@@ -799,7 +823,7 @@ mod tests {
 
         let mut odd_header: Value = serde_json::from_str(header).unwrap();
         odd_header["state"]["world"]["newer_field"] = "initech secret".into();
-        let report = export("inputs-header.jsonl", format!("{odd_header}\n{rest}"));
+        let report = export("8", format!("{odd_header}\n{rest}"));
         assert_eq!(report.reason, Some("unknown_checkpoint_fields"));
         assert!(report.output.is_none());
 
@@ -807,6 +831,16 @@ mod tests {
         std::fs::write(&open, &source).unwrap();
         let report = export_segment(&open, out.path(), &mut Scrubber::with_key([1; 32]));
         assert_eq!(report.reason, Some("segment_open"));
+        // A host that slept leaves a live server's segment untouched for hours.
+        let live = src.path().join(format!(
+            "inputs-2023-11-14-{}-1-9.jsonl",
+            std::process::id()
+        ));
+        std::fs::copy(&segment, &live).unwrap();
+        make_stale(&live);
+        let report = export_segment(&live, out.path(), &mut Scrubber::with_key([1; 32]));
+        assert_eq!(report.reason, Some("segment_open"));
+        std::fs::remove_file(&live).unwrap();
         // gzip writes the .gz before it removes the plain file.
         let compressing = segment.with_extension("jsonl.gz");
         std::fs::copy(&segment, &compressing).unwrap();
