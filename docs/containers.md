@@ -270,7 +270,8 @@ arrives.
   machine and run alone at their lowest width with caps computed from what they asked for. See
   [Oversize jobs](how-it-works.md#oversize-jobs-running-alone-grace-draining-and-ceiling-refusal).
 - **Relevant exit codes:** `69` (lowest-width host booking exceeds Linux hard cgroup ceiling, or
-  the VM budget under [`--refuse-oversize-vm`](reference.md#server-nicely-serve)), `70`
+  the Docker VM budget is exceeded while [`--refuse-oversize-vm`](reference.md#server-nicely-serve)
+  is set), `70`
   (server refusal or unreachable), and `76` (running server predates a requested flag and cannot
   safely be retired — see
   [flag minimum versions](troubleshooting.md#how-a-wrapper-handles-version-differences) and

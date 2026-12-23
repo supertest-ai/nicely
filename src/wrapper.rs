@@ -333,7 +333,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     };
     let container_mem_mb = options.container_mem.unwrap_or(0);
     let container_mem_per_worker_mb = options.container_mem_per_worker.unwrap_or(0);
-    let container_declared = container_mem_mb > 0 || container_mem_per_worker_mb > 0;
+    let container_flags_given = container_mem_mb > 0 || container_mem_per_worker_mb > 0;
     // Only a declaration limits memory: history sizes what an undeclared task is charged, but a
     // measurement can miss its real work (a `docker build`'s, in the daemon), so it never caps it.
     // `--container-mem` also counts as declared memory when the server folds it into the host booking.
@@ -791,7 +791,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         c.env_remove("NICELY_CONTAINER_ARGS");
         c.env_remove("NICELY_TASK_ID");
     } else if !nested {
-        let cmem_for_cap = if container_declared {
+        let cmem_for_cap = if container_flags_given {
             declared_cmem_at_grant.max(cap_cmem_host_mb).max(cmem_vm_mb)
         } else {
             0
