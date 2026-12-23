@@ -222,8 +222,8 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
     let start_ms = t.start_wall_ms();
     let duration_ms = t.start_mono_ms.map(|st| w.now_mono_ms.saturating_sub(st));
     let ctx = t.grant_ctx.as_ref();
-    // A `--docker` task books its learned container memory; the record keeps its declared floors.
-    let docker = t.want.docker_declared;
+    // A `--docker` task books its learned container memory; the record keeps these declared floors.
+    let floors = t.want.docker_declared;
     TaskRecord {
         t: w.now_wall_ms,
         uid: t.user,
@@ -240,13 +240,13 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         mem_per_worker_mb: t.want.want.mem_per_worker,
         mem_fixed_mb: t.want.want.mem_fixed,
         mem_cap_mb: t.want.want.mem_cap,
-        container_mem_mb: docker.map_or(t.want.container_mem_mb, |d| d.0),
-        container_mem_per_worker_mb: docker.map_or(t.want.container_mem_per_worker_mb, |d| d.1),
+        container_mem_mb: floors.map_or(t.want.container_mem_mb, |d| d.0),
+        container_mem_per_worker_mb: floors.map_or(t.want.container_mem_per_worker_mb, |d| d.1),
         container_mem_host_mb: t.cmem_host_mb,
         container_mem_vm_mb: t.cmem_vm_mb,
-        docker: docker.is_some(),
-        container_mem_learned_mb: docker.map(|_| t.want.container_mem_mb),
-        container_mem_learned_per_worker_mb: docker.map(|_| t.want.container_mem_per_worker_mb),
+        docker: floors.is_some(),
+        container_mem_learned_mb: floors.map(|_| t.want.container_mem_mb),
+        container_mem_learned_per_worker_mb: floors.map(|_| t.want.container_mem_per_worker_mb),
         est_ms: t.want.est_ms,
         est_mem_mb: t.want.hist_mb,
         enforce: t.want.enforce.clone(),
@@ -279,8 +279,8 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         peak_mc: t.reported_peak_mc.or(t.peak_mc_observed),
         throttled_usec: t.reported_throttled_usec,
         // A `--docker` wrapper reports its labelled containers' peak on the same line.
-        container_peak_mb: t.reported_container_peak_mb.filter(|_| docker.is_none()),
-        docker_peak_mb: t.reported_container_peak_mb.filter(|_| docker.is_some()),
+        container_peak_mb: t.reported_container_peak_mb.filter(|_| floors.is_none()),
+        docker_peak_mb: t.reported_container_peak_mb.filter(|_| floors.is_some()),
         container_cgroup: t.rootful_twin.then(|| "rootful-twin".to_string()),
         container_left_running: t.container_left_running,
         daemon_peak_mb: t.want.unmeasured.then_some(t.daemon_peak_mb).flatten(),
