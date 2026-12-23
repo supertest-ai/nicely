@@ -609,16 +609,13 @@ fn main() {
             } else {
                 0
             };
-            cfg.alone_grace_s = match options.alone_grace {
-                Some(s) => s,
-                None => match config::alone_grace_s() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("nicely serve: {e}");
-                        exit(64);
-                    }
-                },
-            };
+            cfg.alone_grace_s = options
+                .alone_grace
+                .map_or_else(config::alone_grace_s, Ok)
+                .unwrap_or_else(|e| {
+                    eprintln!("nicely serve: {e}");
+                    exit(64)
+                });
             cfg.supervised = options.supervised;
 
             if let Some(addr) = options.status_http
