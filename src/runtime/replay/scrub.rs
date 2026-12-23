@@ -517,9 +517,7 @@ fn known_format(field: Option<&Step>, s: &str) -> bool {
     match field.as_str() {
         "version" | "scheduler_version" => is_version(s),
         "source_revision" => hex(40),
-        "instance_id" => s
-            .split('-')
-            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+        "instance_id" => is_instance_id(s),
         "pressure_label" => !known_pressure(s.to_owned()).is_empty(),
         "enforce" => matches!(s, "watchdog" | "cgroup"),
         "sig" | "stopped_sig" => !known_signal(s.to_owned()).is_empty(),

@@ -51,7 +51,9 @@ A few strings keep a fixed format and are checked against it:
 - `source_revision` must be a 40-hex commit;
 - the instance id must be `<pid>-<ms>`.
 
-A string that fails its format is emptied.
+An `enforce` value, stop signal or pressure label that fails its format is emptied, and so is
+the engine's own version. A bad `source_revision` is dropped. A checkpoint whose scheduler version
+or instance id fails its format is refused whole.
 
 The export key is `$XDG_STATE_HOME/nicely/export-key`. It holds 32 random bytes, has mode `0600`,
 and is made on the first export. Never upload it. If you delete it, later pseudonyms stop matching
@@ -99,7 +101,7 @@ directory a segment is in.
 | `status` | Meaning |
 |---|---|
 | `exact` | Every record exported, and replaying the export reproduces the original's decisions. |
-| `approximate` | Written, and the decisions match, but the export has gaps. They are either gaps the source already had (`input_log_gaps`, `seq_gaps`) or records the boundary refused (`dropped_records`, `malformed_lines`). Each refused record is an explicit gap marker, so `nicely replay` reports the export as approximate. |
+| `approximate` | Written, and the decisions match, but the export has gaps, each an explicit gap marker, so `nicely replay` reports the export as approximate. A gap is one of three things. It may be a gap the source already had (`input_log_gaps`, `seq_gaps`). It may be a record this build can't read (`malformed_lines`), which neither replay sees. Or it may be a record the guard refused (`dropped_records`). The original's replay still sees a refused record, so the export is written only if leaving it out changes no decision. Otherwise the segment is refused as `not_equivalent`. |
 | `refused` | Nothing written. `reason` says why. |
 
 `reason` is one of:
@@ -108,7 +110,7 @@ directory a segment is in.
 |---|---|
 | `segment_open` | The segment may still be written to. |
 | `output_beside_source` | `--out` is the directory the segment is in. |
-| `unreadable` | The segment couldn't be read or decompressed. |
+| `unreadable` | The segment couldn't be read or decompressed. A plain segment the server gzips during the export reads this way; its `.gz` exports on the next run. |
 | `segment_too_large` | The segment is over four times the 64 MiB rotation size. |
 | `bad_checkpoint` | The first line isn't a checkpoint. |
 | `legacy_header` | The segment starts with a `server_start` header from before checkpoints. |
