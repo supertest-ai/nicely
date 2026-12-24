@@ -16,6 +16,8 @@ fn proto(sock: &Path) -> u64 {
 
 #[path = "support/reap.rs"]
 mod reap;
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
@@ -48,7 +50,7 @@ impl Env {
         fs::create_dir_all(&dir).unwrap();
         let reaper = reap::Reaper::new();
         let server = reaper
-            .adopt(&mut Command::new(exe))
+            .adopt(&mut scrubbed::command(exe))
             .args(["serve", "--no-feedback"])
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
@@ -72,7 +74,7 @@ impl Env {
             "#!/bin/sh\nd=$(dirname \"$0\")\nwhile [ ! -e \"$d/${1:-go}\" ]; do [ -e \"$d/hold\" ] || exit 1; sleep 0.02; done\n",
         )
         .unwrap();
-        Command::new("chmod")
+        scrubbed::command("chmod")
             .args(["755", "hold"])
             .current_dir(&e.dir)
             .status()
@@ -95,7 +97,7 @@ impl Env {
     }
 
     fn nicely(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(NICELY);
+        let mut c = scrubbed::command(NICELY);
         c.args(args)
             .env("NICELY", "1")
             .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
@@ -103,11 +105,6 @@ impl Env {
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("NICELY_CGROUP", "0")
             .env("XDG_STATE_HOME", &self.dir)
-            .env_remove("NICELY_PARENT")
-            .env_remove("NICELY_CLASS")
-            .env_remove("NICELY_GROUP")
-            .env_remove("NICELY_TASK_ID")
-            .env_remove("NICELY_TAGS")
             .env("NICELY_TEST_MACHINE", self.machine) // a server it starts, if any
             .current_dir(&self.dir);
         self.reaper.adopt(&mut c);
@@ -847,7 +844,7 @@ fn a_class_orders_admission_but_never_changes_process_priority() {
     };
     let pid = |name: &str| e.pid(&format!("{name}.pid"));
     let pri = |pid: i32| -> String {
-        let out = Command::new("ps")
+        let out = scrubbed::command("ps")
             .args(["-o", "pri=,ni=", "-p", &pid.to_string()])
             .output()
             .unwrap();
@@ -858,7 +855,7 @@ fn a_class_orders_admission_but_never_changes_process_priority() {
     };
     let mut plain = e
         .reaper
-        .adopt(&mut Command::new("sh"))
+        .adopt(&mut scrubbed::command("sh"))
         .args(["-c", &hold("plain")])
         .current_dir(&e.dir)
         .spawn()
@@ -951,7 +948,7 @@ fn history_never_counts_what_ran_before_the_wrapper() {
     );
     // The same environment the suite's wrappers get, on a shell that then execs one.
     let env = e.nicely(&[]);
-    let c = Command::new("sh")
+    let c = scrubbed::command("sh")
         .args(["-c", &script])
         .envs(env.get_envs().filter_map(|(k, v)| Some((k, v?))))
         .current_dir(&e.dir)
@@ -1316,7 +1313,7 @@ fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
     // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other tests' children
     // forked meanwhile, and exec of the copy fails with ETXTBSY (Linux) until they exec.
     assert!(
-        Command::new("cp")
+        scrubbed::command("cp")
             .arg(NICELY)
             .arg(&moon)
             .status()
@@ -1324,7 +1321,7 @@ fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
             .success()
     );
     let inner = format!("{NICELY} --cpus 1 -- sh -c 'echo $NICELY_GROUP > got'");
-    let c = Command::new(&moon)
+    let c = scrubbed::command(&moon)
         .args([
             "run",
             "-n",
@@ -1344,8 +1341,6 @@ fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
         // A real moon is no nicely: this one must stay itself, not hand `run` off to the server's
         // binary (on Linux the hand-off replaces this process, and its name, in place).
         .env("NICELY_HANDOFF", "1")
-        .env_remove("NICELY_PARENT")
-        .env_remove("NICELY_GROUP")
         .current_dir(&e.dir)
         .spawn()
         .unwrap();
@@ -1357,7 +1352,7 @@ fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
 
 /// `nicely status --json`, parsed.
 fn status_json(e: &Env) -> serde_json::Value {
-    let out = Command::new(NICELY)
+    let out = scrubbed::command(NICELY)
         .args(["status", "--json"])
         .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("NICELY_SOCK", e.dir.join("s"))
@@ -1648,7 +1643,7 @@ fn status_brief_is_one_line_per_run_and_task() {
         "{q}"
     );
 
-    let out = Command::new(NICELY)
+    let out = scrubbed::command(NICELY)
         .args(["status", "--brief"])
         .env("NICELY_SOCK", e.dir.join("s"))
         .env("XDG_RUNTIME_DIR", &e.dir)
@@ -1932,7 +1927,6 @@ fn issue_34_younger_lease_never_overtakes_queued_head_e2e_in_easy_and_group() {
                 "-c",
                 "touch lease_started",
             ])
-            .env_remove("NICELY_PARENT_START")
             .spawn()
             .unwrap();
 
@@ -2560,7 +2554,7 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
         "#!/bin/sh\ncd \"$(dirname \"$0\")\"\nb() { while [ ! -e stop ]; do :; done; }\nt0=$(date +%s%N)\nb & b & wait\nt1=$(date +%s%N)\necho $(( (t1 - t0) / 1000000 )) > wall\ntimes > svc\n",
     )
     .unwrap();
-    Command::new("chmod")
+    scrubbed::command("chmod")
         .arg("755")
         .arg(&burn)
         .status()
@@ -2641,7 +2635,7 @@ fn work_left_in_the_tasks_cgroup_parent_stops_with_the_task() {
         "#!/bin/sh\necho $$ > \"$(dirname \"$0\")/left.pid\"\nexec sleep 300\n",
     )
     .unwrap();
-    Command::new("chmod")
+    scrubbed::command("chmod")
         .arg("755")
         .arg(&left)
         .status()
@@ -2794,7 +2788,7 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_before_its_charge_goes_w
     a.kill().unwrap();
 
     let slice_active = |name: &str| {
-        Command::new("systemctl")
+        scrubbed::command("systemctl")
             .args(["--user", "is-active", "--quiet", name])
             .env(
                 "DBUS_SESSION_BUS_ADDRESS",
@@ -3047,7 +3041,7 @@ fn sliced_run_with_folded_container_mem_records_scope_peak_in_history_and_slice_
         "#!/bin/sh\ncd \"$(dirname \"$0\")\"\nexec python3 -c \"import os, time; b = bytearray(160 << 20); b[::4096] = b'x' * len(b[::4096]); open('sib-ready', 'w').close()\nwhile not os.path.exists('go-slice') and os.path.exists('hold'): time.sleep(0.02)\"\n",
     )
     .unwrap();
-    Command::new("chmod")
+    scrubbed::command("chmod")
         .arg("755")
         .arg(&sibling)
         .status()
@@ -3823,7 +3817,7 @@ fn container_mem_per_worker_floor_holds_on_nominal_below_lo_nested_clamp_and_off
     );
 
     // 3. No-server --off-cpus fallback: books C(off_cpus) = 200 + 400*3 = 1400M at off_cpus=3.
-    let fb_out = Command::new(NICELY)
+    let fb_out = scrubbed::command(NICELY)
         .args([
             "--cpus",
             "6..12",
@@ -3852,9 +3846,6 @@ fn container_mem_per_worker_floor_holds_on_nominal_below_lo_nested_clamp_and_off
         .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("NICELY_CGROUP", "0")
         .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=24000")
-        .env_remove("NICELY_PARENT")
-        .env_remove("NICELY_CLASS")
-        .env_remove("NICELY_GROUP")
         .output()
         .unwrap();
     assert!(
@@ -4089,7 +4080,7 @@ fn an_ungoverned_nested_task_drops_inherited_task_id_and_container_args() {
     let dir = std::env::temp_dir().join(format!("nw-nested-off-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let out = Command::new(NICELY)
+    let out = scrubbed::command(NICELY)
         .args([
             "--cpus",
             "1",
@@ -4360,7 +4351,7 @@ fn wait_for_event_line(
 #[cfg(target_os = "linux")]
 fn pid_namespaces_available(test: &str) -> bool {
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-    let ok = Command::new("sudo")
+    let ok = scrubbed::command("sudo")
         .args([
             "-n",
             "unshare",
@@ -4419,7 +4410,7 @@ fn wrapper_in_pid_namespace(e: &Env, tag: &str) -> Child {
         ("NICELY_CGROUP", "1".into()),
         ("NICELY_TEST_MACHINE", e.machine.into()),
     ];
-    Command::new("sudo")
+    scrubbed::command("sudo")
         .args([
             "-n",
             "unshare",
@@ -4655,7 +4646,7 @@ fn gated(dir: &Path, script: impl Fn(i32) -> String) -> (Child, std::os::unix::n
     use std::os::fd::AsRawFd;
     let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     let fd = theirs.as_raw_fd();
-    let mut c = Command::new(NICELY);
+    let mut c = scrubbed::command(NICELY);
     c.args(["__gate", &fd.to_string(), "sh", "-c", &script(fd)])
         .current_dir(dir);
     unsafe {
@@ -4733,7 +4724,7 @@ fn a_wrapper_that_cannot_make_its_launch_gate_never_starts_the_command() {
 #[cfg(target_os = "linux")]
 fn copy_exe(to: &Path) {
     assert!(
-        Command::new("cp")
+        scrubbed::command("cp")
             .arg(NICELY)
             .arg(to)
             .status()
@@ -4761,7 +4752,7 @@ fn a_queued_wrapper_whose_binary_is_replaced_still_starts_its_command() {
         .unwrap();
     until_listed(&e, "running", "kh-a");
     let like = e.nicely(&["--cpus", "1", "--key", "kh-b", "--", "touch", "ran"]);
-    let mut b = Command::new(&exe);
+    let mut b = scrubbed::command(&exe);
     b.args(like.get_args()).current_dir(&e.dir);
     for (k, v) in like.get_envs() {
         match v {

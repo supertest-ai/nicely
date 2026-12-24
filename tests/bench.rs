@@ -1,4 +1,6 @@
 //! End-to-end tests of `nicely bench` against a real `nicely serve`.
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -24,7 +26,7 @@ impl Env {
         let dir = PathBuf::from("/tmp").join(format!("nb-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = Command::new(NICELY)
+        let server = scrubbed::command(NICELY)
             .args(["serve", "--no-feedback"])
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
@@ -50,7 +52,7 @@ impl Env {
     }
 
     fn bench(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(NICELY);
+        let mut c = scrubbed::command(NICELY);
         c.arg("bench")
             .args(args)
             .env("NICELY", "1")
@@ -60,9 +62,6 @@ impl Env {
             .env("XDG_STATE_HOME", &self.dir)
             .env("NICELY_CGROUP", "0")
             .env("NICELY_TEST_MACHINE", self.machine)
-            .env_remove("NICELY_PARENT")
-            .env_remove("NICELY_CLASS")
-            .env_remove("NICELY_GROUP")
             .env_remove("MOON_TARGET")
             .current_dir(&self.dir);
         c

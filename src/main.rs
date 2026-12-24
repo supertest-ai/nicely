@@ -466,7 +466,7 @@ pub(crate) fn is_served_by_parent(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely retire --when-idle\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely retire --when-idle\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely replay-export --out DIR [PATH...]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
     );
     exit(64)
 }
@@ -665,37 +665,8 @@ fn main() {
                 }
             }
         }
-        Some("replay") => {
-            let Some(path) = args.get(1) else {
-                usage();
-            };
-            if args[2..].iter().any(|arg| arg == "--") {
-                usage();
-            }
-            let options =
-                cli::ReplayOptions::try_parse_from(&args[2..]).unwrap_or_else(|_| usage());
-            let path = Path::new(path);
-            let res = if options.events {
-                runtime::replay::replay_events_file(path, options.charge_rule)
-            } else {
-                runtime::replay::replay_inputs_file(path)
-            };
-            match res {
-                Ok(report) => {
-                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
-                    if !report.deterministic
-                        || !report.invariant_violations.is_empty()
-                        || (!options.events && report.approximate)
-                    {
-                        exit(1);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("nicely replay: {e}");
-                    exit(1)
-                }
-            }
-        }
+        Some("replay") => replay(&args[1..]),
+        Some("replay-export") => replay_export(&args[1..]),
         Some("run") => {
             let machine_cpus = machine::from_env().ok().flatten().map_or(nproc, |m| m.cpus);
             if let Err((flag, first, second)) =
@@ -789,6 +760,57 @@ fn main() {
         Some("bench") => exit(bench::main(&args[1..], nproc)),
         Some("report") => exit(report::main(&args[1..])),
         _ => usage(),
+    }
+}
+
+/// `nicely replay PATH [--events] [--charge-rule whole|peak]`.
+fn replay(args: &[String]) -> ! {
+    let Some(path) = args.first() else {
+        usage();
+    };
+    if args[1..].iter().any(|arg| arg == "--") {
+        usage();
+    }
+    let options = cli::ReplayOptions::try_parse_from(&args[1..]).unwrap_or_else(|_| usage());
+    let path = Path::new(path);
+    let res = if options.events {
+        runtime::replay::replay_events_file(path, options.charge_rule)
+    } else {
+        runtime::replay::replay_inputs_file(path)
+    };
+    match res {
+        Ok(report) => {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if !report.deterministic
+                || !report.invariant_violations.is_empty()
+                || (!options.events && report.approximate)
+            {
+                exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("nicely replay: {e}");
+            exit(1)
+        }
+    }
+    exit(0)
+}
+
+/// `nicely replay-export --out DIR [PATH...]`.
+fn replay_export(args: &[String]) -> ! {
+    let options = cli::ReplayExportOptions::try_parse_from(args).unwrap_or_else(|_| usage());
+    match runtime::replay::export::export_segments(&state_dir(), &options.out, &options.paths) {
+        Ok(segments) => {
+            for segment in &segments {
+                println!("{}", serde_json::to_string(segment).unwrap());
+            }
+            let refused = runtime::replay::export::ExportStatus::Refused;
+            exit(i32::from(segments.iter().any(|s| s.status == refused)));
+        }
+        Err(e) => {
+            eprintln!("nicely replay-export: {e}");
+            exit(1)
+        }
     }
 }
 

@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/reap.rs"]
 mod reap;
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 const MACHINE: &str = "cpus=8,mem_avail=16000";
@@ -93,7 +95,7 @@ impl Env {
         args.extend_from_slice(extra_args);
         let reaper = reap::Reaper::new();
         let server = reaper
-            .adopt(&mut Command::new(NICELY))
+            .adopt(&mut scrubbed::command(NICELY))
             .args(&args)
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
@@ -116,7 +118,7 @@ impl Env {
             "#!/bin/sh\nd=$(dirname \"$0\")\nwhile [ -e \"$d/hold\" ]; do sleep 0.02; done\n",
         )
         .unwrap();
-        Command::new("chmod")
+        scrubbed::command("chmod")
             .args(["755", "hold"])
             .current_dir(&env.dir)
             .status()
@@ -134,7 +136,7 @@ impl Env {
     fn spawn(&mut self, args: &[&str], group: &str, thread_id: &str) {
         let child = self
             .reaper
-            .adopt(&mut Command::new(NICELY))
+            .adopt(&mut scrubbed::command(NICELY))
             .args(args)
             .env("NICELY", "1")
             .env("XDG_CONFIG_HOME", "/nonexistent")
@@ -145,8 +147,6 @@ impl Env {
             .env("NICELY_GROUP", group)
             .env("T3CODE_THREAD_ID", thread_id)
             .env("NICELY_TEST_MACHINE", MACHINE)
-            .env_remove("NICELY_PARENT")
-            .env_remove("NICELY_CLASS")
             .current_dir(&self.dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -277,7 +277,7 @@ fn a_tasks_uid_is_in_local_status_and_its_events_but_never_in_v1_status() {
     env.spawn_held("g1", "t1", "2", "thread:uid");
     until("a running task", || get_status(env.addr)["running"] == 1);
 
-    let out = Command::new(NICELY)
+    let out = scrubbed::command(NICELY)
         .args(["status", "--json"])
         .env("NICELY_SOCK", env.dir.join("s"))
         .env("XDG_RUNTIME_DIR", &env.dir)
@@ -366,7 +366,7 @@ fn server_start_records(state_home: &std::path::Path) -> Vec<serde_json::Value> 
 
 /// `nicely serve --status-http <addr>` on an isolated socket, with stderr kept in `dir`.
 fn serve_on_taken_port(dir: &std::path::Path, addr: &str, extra: &[&str]) -> Command {
-    let mut c = Command::new(NICELY);
+    let mut c = scrubbed::command(NICELY);
     c.args(["serve", "--pool", "8", "--status-http", addr])
         .args(extra)
         .env("NICELY_SOCK", dir.join("s"))
@@ -374,8 +374,7 @@ fn serve_on_taken_port(dir: &std::path::Path, addr: &str, extra: &[&str]) -> Com
         .env("XDG_STATE_HOME", dir)
         .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("NICELY_LOG", dir.join("server.jsonl"))
-        .env("NICELY_TEST_MACHINE", MACHINE)
-        .env_remove("NICELY_SERVE_ARGS");
+        .env("NICELY_TEST_MACHINE", MACHINE);
     c
 }
 
@@ -405,7 +404,7 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
     // Installed by another process: an exec of a file this process wrote could find a write
     // descriptor that another test's forked child inherited still open (ETXTBSY, Linux).
     assert!(
-        Command::new("install")
+        scrubbed::command("install")
             .args(["-m", "755"])
             .arg(&source)
             .arg(&fake_docker)
@@ -416,7 +415,7 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
     // macOS assesses a new executable on its first exec, one at a time across the host, which
     // under load takes tens of seconds. Pay it now, untimed; the warm run touches nothing.
     assert!(
-        Command::new(&fake_docker)
+        scrubbed::command(&fake_docker)
             .env("FAKE_DOCKER_WARM", "1")
             .status()
             .unwrap()
@@ -428,7 +427,7 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
     fs::create_dir_all(&dir).unwrap();
     let reaper = reap::Reaper::new();
     let mut server = reaper
-        .adopt(&mut Command::new(NICELY))
+        .adopt(&mut scrubbed::command(NICELY))
         .args(["serve", "--pool", "8", "--status-http", "127.0.0.1:0"])
         .env("NICELY_SOCK", dir.join("s"))
         .env("XDG_RUNTIME_DIR", &dir)
@@ -455,7 +454,7 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
     // First --container-mem task triggers the probe; while running, default host budget switches
     // to floor(0.75 * (16000 - 8192)) = 5856 MB, then returns to 12000 MB after completion.
     let mut task = reaper
-        .adopt(&mut Command::new(NICELY))
+        .adopt(&mut scrubbed::command(NICELY))
         .args([
             "--cpus",
             "1",
@@ -476,8 +475,6 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
         .env("NICELY_CGROUP", "0")
         .env("XDG_STATE_HOME", &dir)
         .env("NICELY_TEST_MACHINE", MACHINE)
-        .env_remove("NICELY_PARENT")
-        .env_remove("NICELY_CLASS")
         .spawn()
         .unwrap();
     until("first cmem task running on server", || {
@@ -527,7 +524,7 @@ fn an_unsupervised_server_on_a_taken_status_port_warns_and_still_governs() {
         .unwrap();
     until("server unix socket", || dir.join("s").exists());
 
-    let ran = Command::new(NICELY)
+    let ran = scrubbed::command(NICELY)
         .args(["--cpus", "1", "--key", "taken-port-task", "--", "true"])
         .env("NICELY", "1")
         .env("XDG_CONFIG_HOME", "/nonexistent")
@@ -536,10 +533,6 @@ fn an_unsupervised_server_on_a_taken_status_port_warns_and_still_governs() {
         .env("XDG_STATE_HOME", &dir)
         .env("NICELY_CGROUP", "0")
         .env("NICELY_TEST_MACHINE", MACHINE)
-        .env_remove("NICELY_SERVE_ARGS")
-        .env_remove("NICELY_PARENT")
-        .env_remove("NICELY_CLASS")
-        .env_remove("NICELY_GROUP")
         .output()
         .unwrap();
     let alive = server.try_wait().unwrap().is_none();

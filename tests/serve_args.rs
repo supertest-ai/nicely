@@ -2,6 +2,8 @@
 //! defaults, `--no-feedback`, `server_start` / `status` / `top` `args_source`, and once-per-start
 //! ignored-env warning across all four start paths (`first_start`, `idle_exit`, `crash_restart`,
 //! `handoff_older_idle_server`) and `nicely ensure`.
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -86,19 +88,8 @@ impl Harness {
     }
 
     fn cmd_exe(&self, exe: &Path, args: &[&str]) -> Command {
-        let mut c = Command::new(exe);
+        let mut c = scrubbed::command(exe);
         c.args(args)
-            .env_remove("NICELY")
-            .env_remove("NICELY_SERVE_ARGS")
-            .env_remove("NICELY_SERVE_ARGS_SOURCE")
-            .env_remove("NICELY_SUPERVISED")
-            .env_remove("NICELY_ALONE_GRACE_S")
-            .env_remove("NICELY_PARENT")
-            .env_remove("NICELY_GROUP")
-            .env_remove("NICELY_CLASS")
-            .env_remove("NICELY_HANDOFF")
-            .env_remove("NICELY_TEST_VERSION")
-            .env_remove("NICELY_TEST_TOP")
             .env("XDG_CONFIG_HOME", self.dir.join("cfg"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("XDG_STATE_HOME", self.dir.join("state"))
@@ -176,7 +167,7 @@ impl Harness {
     fn copy_binary(&self, name: &str) -> PathBuf {
         let dst = self.dir.join(name);
         assert!(
-            Command::new("cp")
+            scrubbed::command("cp")
                 .arg(NICELY)
                 .arg(&dst)
                 .status()
@@ -338,7 +329,7 @@ fn server_env(pid: i32) -> String {
         return String::from_utf8_lossy(&fs::read(format!("/proc/{pid}/environ")).unwrap()).into();
     }
     let ps = ["-E", "-ww", "-o", "command=", "-p", &pid.to_string()];
-    String::from_utf8_lossy(&Command::new("ps").args(ps).output().unwrap().stdout).into()
+    String::from_utf8_lossy(&scrubbed::command("ps").args(ps).output().unwrap().stdout).into()
 }
 
 fn run_matrix_cell(path: StartPath, case: SourceCase) {

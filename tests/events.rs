@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/reap.rs"]
 mod reap;
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
@@ -29,7 +31,7 @@ impl Env {
         let dir = PathBuf::from("/tmp").join(format!("ne-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let mut cmd = Command::new(NICELY);
+        let mut cmd = scrubbed::command(NICELY);
         cmd.args(["serve", "--no-feedback"])
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
@@ -74,7 +76,7 @@ impl Env {
     }
 
     fn nicely(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(NICELY);
+        let mut c = scrubbed::command(NICELY);
         c.args(args)
             .env("NICELY", "1")
             .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
@@ -84,8 +86,6 @@ impl Env {
             .env("NICELY_CGROUP", "0")
             .env("NICELY_LABEL", "adhoc")
             .env("T3CODE_THREAD_ID", "thread-9")
-            .env_remove("NICELY_PARENT")
-            .env_remove("NICELY_GROUP")
             .env_remove("MOON_TARGET")
             .env("NICELY_TEST_MACHINE", MACHINE) // a server it starts, if any
             .current_dir(&self.dir);
@@ -154,7 +154,7 @@ impl Env {
     }
 
     fn status(&self) -> serde_json::Value {
-        let out = Command::new(NICELY)
+        let out = scrubbed::command(NICELY)
             .args(["status", "--json"])
             .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_SOCK", self.dir.join("s"))
@@ -433,7 +433,7 @@ fn a_run_stopped_by_a_signal_is_recorded_as_failed_even_if_it_exits_zero() {
         .spawn()
         .unwrap();
     until(30, "the task starts", || e.dir.join("started").exists());
-    let kill = Command::new("kill")
+    let kill = scrubbed::command("kill")
         .args(["-TERM", &c.id().to_string()])
         .status()
         .unwrap();
@@ -830,7 +830,7 @@ fn container_mem_probe_is_lazy_and_vm_host_books_vm_only_and_deducts_vm_from_hos
     assert_eq!(st_active["container_reserved_mb"], 2048, "{st_active}");
     assert_eq!(st_active["mem_reserved_mb"], 500, "{st_active}");
 
-    let status_text = Command::new(NICELY)
+    let status_text = scrubbed::command(NICELY)
         .arg("status")
         .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("NICELY_SOCK", e.dir.join("s"))
@@ -1138,7 +1138,7 @@ fn container_mem_per_worker_recorded_in_events_replayed_and_bounds_vm_width() {
                 .is_some_and(|n| n.starts_with("events-") && n.ends_with(".jsonl"))
         })
         .expect("events file");
-    let replay_ev = Command::new(NICELY)
+    let replay_ev = scrubbed::command(NICELY)
         .args(["replay"])
         .arg(&events_file)
         .arg("--events")
@@ -1168,7 +1168,7 @@ fn container_mem_per_worker_recorded_in_events_replayed_and_bounds_vm_width() {
                 .is_some_and(|n| n.starts_with("inputs-") && n.ends_with(".jsonl"))
         })
         .expect("inputs trace file");
-    let replay_in = Command::new(NICELY)
+    let replay_in = scrubbed::command(NICELY)
         .args(["replay"])
         .arg(&inputs_file)
         .output()
@@ -1199,7 +1199,7 @@ fn linux_has_user_slice_memory_stat() -> bool {
         return false;
     }
     let has_tool = |name: &str| {
-        Command::new(name)
+        scrubbed::command(name)
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success())
@@ -1552,7 +1552,7 @@ fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excludin
         "expected 1 s inputs trace to record slice_nonreclaimable_kb >= 60 MiB"
     );
 
-    let replay_in = Command::new(NICELY)
+    let replay_in = scrubbed::command(NICELY)
         .args(["replay"])
         .arg(&inputs_file)
         .output()
@@ -1589,7 +1589,7 @@ fn nicely_without_user_bus(e: &Env, args: &[&str]) -> Option<std::process::Outpu
     ];
     let ns_up = e.dir.join("ns-up");
     let _ = fs::remove_file(&ns_up);
-    let out = Command::new("sudo")
+    let out = scrubbed::command("sudo")
         .args(["-n", "unshare", "--mount", "sh", "-c"])
         .arg(r#"mount -t tmpfs tmpfs "$0" && touch ns-up && exec "$@""#)
         .arg(format!("/run/user/{uid}"))

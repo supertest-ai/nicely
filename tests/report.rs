@@ -2,9 +2,11 @@
 //!
 //! Includes a trimmed production fixture (`tests/fixtures/report/events-b01-slice.jsonl`,
 //! 2026-12-10T04:30:00Z..06:30:00Z from a 32-CPU Linux build host with task/run names anonymized).
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
@@ -14,7 +16,7 @@ fn fixture_path() -> PathBuf {
 }
 
 fn run_report(args: &[&str], xdg_state_home: &std::path::Path) -> Output {
-    Command::new(NICELY)
+    scrubbed::command(NICELY)
         .arg("report")
         .args(args)
         .env("XDG_STATE_HOME", xdg_state_home)
@@ -238,7 +240,7 @@ fn with_no_paths_it_reads_the_running_servers_events_where_the_server_keeps_them
     // As on a shared host (ADR 0003): the server's state directory is not the user's.
     let tmp = tempfile::tempdir().unwrap();
     let (server_state, sock) = (tmp.path().join("server"), tmp.path().join("s"));
-    let mut server = Command::new(NICELY)
+    let mut server = scrubbed::command(NICELY)
         .args(["serve", "--no-feedback"])
         .env("NICELY_SOCK", &sock)
         .env("XDG_RUNTIME_DIR", tmp.path())
@@ -260,7 +262,7 @@ fn with_no_paths_it_reads_the_running_servers_events_where_the_server_keeps_them
     }
 
     let user_state = tmp.path().join("user");
-    let out = Command::new(NICELY)
+    let out = scrubbed::command(NICELY)
         .args(["report", "--json"])
         .env("XDG_STATE_HOME", &user_state)
         .env("HOME", &user_state)

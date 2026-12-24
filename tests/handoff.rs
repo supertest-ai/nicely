@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/reap.rs"]
 mod reap;
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
@@ -36,7 +38,7 @@ impl Env {
 
     /// Starts the server from `exe`, and waits for its identity.
     fn serve(&mut self, exe: &Path) {
-        let mut c = Command::new(exe);
+        let mut c = scrubbed::command(exe);
         c.args(["serve", "--no-feedback", "--pool", "2"])
             .stderr(Stdio::null());
         self.env(&mut c);
@@ -53,17 +55,13 @@ impl Env {
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("XDG_STATE_HOME", &self.dir)
             .env("NICELY_CGROUP", "0")
-            .env_remove("NICELY_PARENT")
-            .env_remove("NICELY_GROUP")
-            .env_remove("NICELY_HANDOFF")
-            .env_remove("NICELY_SERVE_ARGS")
             .env("NICELY_TEST_MACHINE", MACHINE)
             .current_dir(&self.dir);
         self.reaper.adopt(c);
     }
 
     fn nicely(&self, exe: &Path, args: &[&str]) -> Command {
-        let mut c = Command::new(exe);
+        let mut c = scrubbed::command(exe);
         c.args(args);
         self.env(&mut c);
         c
@@ -136,14 +134,14 @@ fn other_copy() -> &'static Path {
             // tests' children forked meanwhile, and exec of the copy fails with ETXTBSY (Linux)
             // until they exec.
             assert!(
-                Command::new("cp")
+                scrubbed::command("cp")
                     .arg(NICELY)
                     .arg(&other)
                     .status()
                     .unwrap()
                     .success()
             );
-            warm(Command::new(&other).arg("--version"));
+            warm(scrubbed::command(&other).arg("--version"));
             (other, reaper)
         })
         .0
@@ -564,7 +562,7 @@ fn a_busy_older_server_is_handed_off_to_not_restarted() {
 fn script(path: &Path, body: &str) {
     let (shebang, rest) = body.split_once('\n').unwrap();
     let body = format!("{shebang}\n[ -n \"$HANDOFF_TEST_WARM\" ] && exit 0\n{rest}");
-    let mut c = Command::new("sh")
+    let mut c = scrubbed::command("sh")
         .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
         .arg(path)
         .stdin(Stdio::piped())
@@ -572,13 +570,13 @@ fn script(path: &Path, body: &str) {
         .unwrap();
     std::io::Write::write_all(&mut c.stdin.take().unwrap(), body.as_bytes()).unwrap();
     assert!(c.wait().unwrap().success());
-    warm(Command::new(path).env("HANDOFF_TEST_WARM", "1"));
+    warm(scrubbed::command(path).env("HANDOFF_TEST_WARM", "1"));
 }
 
 #[test]
 fn a_stale_identity_is_ignored() {
     let e = Env::new("stale");
-    let mut gone = Command::new("true").spawn().unwrap();
+    let mut gone = scrubbed::command("true").spawn().unwrap();
     gone.wait().unwrap();
     let stale = serde_json::json!({
         "pid": gone.id(), "version": "0.0.1", "protocol": 1,
@@ -684,13 +682,13 @@ fn status_and_top_handoff_respect_version_and_protocol() {
 
 #[test]
 fn version_prints_this_binary_and_takes_no_arguments() {
-    let out = Command::new(NICELY).arg("--version").output().unwrap();
+    let out = scrubbed::command(NICELY).arg("--version").output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         format!("nicely {}", env!("CARGO_PKG_VERSION"))
     );
-    let extra = Command::new(NICELY)
+    let extra = scrubbed::command(NICELY)
         .args(["--version", "extra"])
         .output()
         .unwrap();
@@ -789,7 +787,7 @@ fn a_default_nicely_newer_than_the_client_serves_for_a_wrapper_and_ensure() {
 /// Starts `exe` serving with `NICELY_TEST_VERSION=ver` and extra `serve` args, waiting until its
 /// identity and socket are ready.
 fn serve_version(e: &mut Env, exe: &Path, ver: &str, extra: &[&str]) -> i32 {
-    let mut c = Command::new(exe);
+    let mut c = scrubbed::command(exe);
     c.args(["serve", "--pool", "2"])
         .args(extra)
         .stderr(Stdio::null());
@@ -1290,7 +1288,7 @@ fn retiring_an_older_replacement_server_on_reconnect_autostarts_without_stalling
     let _ = initial.wait();
 
     let t_replaced = Instant::now();
-    let mut older_cmd = Command::new(&other);
+    let mut older_cmd = scrubbed::command(&other);
     older_cmd
         .args(["serve", "--pool", "2"])
         .stderr(Stdio::null());
@@ -1337,7 +1335,7 @@ fn a_server_predating_shutdown_if_idle_is_never_probed() {
     listener.set_nonblocking(true).unwrap();
 
     // Dummy live process whose PID appears in the identity; Env::drop kills and reaps it.
-    let dummy = Command::new("sleep")
+    let dummy = scrubbed::command("sleep")
         .arg("60")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1425,7 +1423,7 @@ fn a_slow_shutdown_if_idle_reply_keeps_waiting_instead_of_refusing() {
     let id_path = e.dir.join("s.identity.json");
     let listener = UnixListener::bind(&sock).unwrap();
 
-    let dummy = Command::new("sleep")
+    let dummy = scrubbed::command("sleep")
         .arg("60")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
