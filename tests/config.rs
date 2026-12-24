@@ -1,6 +1,8 @@
 //! The per-user config file, `$XDG_CONFIG_HOME/nicely/config.toml`: with NICELY unset, `govern =
 //! true` turns governing on, and `serve` gives the arguments of the server a wrapper starts. So a
 //! shell that never loaded NICELY (an agent's) still governs.
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -29,11 +31,8 @@ impl Dir {
 
     /// nicely as a shell without NICELY or NICELY_SERVE_ARGS runs it.
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(NICELY);
+        let mut c = scrubbed::command(NICELY);
         c.args(args)
-            .env_remove("NICELY")
-            .env_remove("NICELY_SERVE_ARGS")
-            .env_remove("NICELY_SUPERVISED")
             .env("XDG_CONFIG_HOME", self.0.join("cfg"))
             .env("HOME", &self.0)
             .env("NICELY_SOCK", self.0.join("s"))
@@ -41,9 +40,6 @@ impl Dir {
             .env("XDG_STATE_HOME", &self.0)
             .env("NICELY_CGROUP", "0")
             .env("NICELY_TEST_MACHINE", MACHINE)
-            .env_remove("NICELY_PARENT")
-            .env_remove("NICELY_GROUP")
-            .env_remove("NICELY_CLASS")
             .current_dir(&self.0);
         c
     }

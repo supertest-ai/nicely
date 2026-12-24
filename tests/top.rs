@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/reap.rs"]
 mod reap;
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine the server runs on (test-only), so no verdict depends on the host.
@@ -31,7 +33,7 @@ impl Env {
         fs::create_dir_all(&dir).unwrap();
         let reaper = reap::Reaper::new();
         let server = reaper
-            .adopt(&mut Command::new(NICELY))
+            .adopt(&mut scrubbed::command(NICELY))
             .args(["serve", "--no-feedback"])
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
@@ -55,7 +57,7 @@ impl Env {
             "#!/bin/sh\nd=$(dirname \"$0\")\nwhile [ -e \"$d/hold\" ]; do sleep 0.02; done\n",
         )
         .unwrap();
-        Command::new("chmod")
+        scrubbed::command("chmod")
             .args(["755", "hold"])
             .current_dir(&e.dir)
             .status()
@@ -64,7 +66,7 @@ impl Env {
     }
 
     fn nicely(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(NICELY);
+        let mut c = scrubbed::command(NICELY);
         c.args(args)
             .env("NICELY", "1")
             .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
@@ -72,9 +74,6 @@ impl Env {
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("NICELY_CGROUP", "0")
             .env("XDG_STATE_HOME", &self.dir)
-            .env_remove("NICELY_PARENT")
-            .env_remove("NICELY_CLASS")
-            .env_remove("NICELY_GROUP")
             .env("NICELY_TEST_MACHINE", MACHINE)
             .current_dir(&self.dir);
         self.reaper.adopt(&mut c);
@@ -212,7 +211,7 @@ fn top_shows_the_live_server() {
 #[test]
 fn top_without_a_server_says_so() {
     let dir = PathBuf::from("/tmp").join(format!("lt-none-{}", std::process::id()));
-    let out = Command::new(NICELY)
+    let out = scrubbed::command(NICELY)
         .arg("top")
         .env("NICELY_SOCK", dir.join("s"))
         .env("XDG_RUNTIME_DIR", &dir)
@@ -233,13 +232,12 @@ fn top_without_a_server_says_so() {
 #[test]
 fn top_without_tty_exits_2_without_panicking() {
     let dir = PathBuf::from("/tmp").join(format!("lt-notty-{}", std::process::id()));
-    let out = Command::new(NICELY)
+    let out = scrubbed::command(NICELY)
         .arg("top")
         .env("NICELY_SOCK", dir.join("s"))
         .env("XDG_RUNTIME_DIR", &dir)
         .env("XDG_STATE_HOME", &dir)
         .env("XDG_CONFIG_HOME", "/nonexistent")
-        .env_remove("NICELY_TEST_TOP")
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -283,7 +281,6 @@ fn top_once_renders_live_server_and_respects_size() {
     // Default size (no tty -> 160x40).
     let out = e
         .nicely(&["top", "--once"])
-        .env_remove("NICELY_TEST_TOP")
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -306,12 +303,7 @@ fn top_once_renders_live_server_and_respects_size() {
         &["top", "--once", "80x24"][..],
         &["top", "--once=80x24"][..],
     ] {
-        let out = e
-            .nicely(args)
-            .env_remove("NICELY_TEST_TOP")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+        let out = e.nicely(args).stdin(Stdio::null()).output().unwrap();
         let stdout = String::from_utf8(out.stdout).unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
@@ -338,13 +330,12 @@ fn top_once_renders_live_server_and_respects_size() {
 #[test]
 fn top_once_without_server_exits_1() {
     let dir = PathBuf::from("/tmp").join(format!("lt-once-none-{}", std::process::id()));
-    let out = Command::new(NICELY)
+    let out = scrubbed::command(NICELY)
         .args(["top", "--once"])
         .env("NICELY_SOCK", dir.join("s"))
         .env("XDG_RUNTIME_DIR", &dir)
         .env("XDG_STATE_HOME", &dir)
         .env("XDG_CONFIG_HOME", "/nonexistent")
-        .env_remove("NICELY_TEST_TOP")
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -370,13 +361,12 @@ fn top_bad_size_and_unknown_args_exit_2() {
         &["top", "extra"][..],
         &["top", "--"][..],
     ] {
-        let out = Command::new(NICELY)
+        let out = scrubbed::command(NICELY)
             .args(args)
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
             .env("XDG_STATE_HOME", &dir)
             .env("XDG_CONFIG_HOME", "/nonexistent")
-            .env_remove("NICELY_TEST_TOP")
             .stdin(Stdio::null())
             .output()
             .unwrap();

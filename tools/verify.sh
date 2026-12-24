@@ -18,7 +18,6 @@ cargo clippy --all-targets -- -D warnings
 python3 tests/lint_ratchet_test.py
 python3 tests/find_tasks_test.py
 tools/lint-ratchet
-# As in CI: no NICELY* variables and no config.toml, so a test that needs governing must turn it on
-# itself. A host's NICELY_SUPERVISED=1 or NICELY_SOCK would otherwise reach the tests' servers.
-unset $(compgen -e NICELY) # every exported variable whose name starts with NICELY
+# As in CI: no config.toml, so a test that needs governing must turn it on itself. The tests drop
+# inherited NICELY* variables themselves (tests/support/scrubbed.rs).
 XDG_CONFIG_HOME="$(mktemp -d)" cargo test

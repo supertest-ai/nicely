@@ -2,11 +2,13 @@
 //! become the command with placeholders expanded. Add lines for new syntax; never edit or delete a
 //! line's flags or command (before stabilisation, an intentional breaking change updates only the
 //! line's expected outcome).
+#[path = "support/scrubbed.rs"]
+mod scrubbed;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -201,13 +203,11 @@ const CORPUS: &[(&[&str], &[&str], Expected)] = &[
 #[test]
 fn every_profile_in_the_corpus_parses_to_the_same_command() {
     for (flags, cmd, want) in CORPUS {
-        let out = Command::new(NICELY)
+        let out = scrubbed::command(NICELY)
             .args(*flags)
             .arg("--")
             .args(*cmd)
-            .env_remove("NICELY")
             .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
-            .env_remove("NICELY_CLASS")
             .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
             .output()
             .unwrap();
@@ -247,7 +247,7 @@ fn off_caps_cpus_and_scales_per_worker_memory() {
         ("31", "cpus=14,mem_avail=1024", "14 14 4700 14 14 4700"),
         ("16..31", "cpus=7,mem_avail=1024", "7 7 2600 7 7 2600"),
     ] {
-        let out = Command::new(NICELY)
+        let out = scrubbed::command(NICELY)
             .args([
                 "--cpus",
                 width,
@@ -264,7 +264,6 @@ fn off_caps_cpus_and_scales_per_worker_memory() {
                 "{workers}",
                 "{mem}",
             ])
-            .env_remove("NICELY")
             .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
             .env("NICELY_TEST_MACHINE", machine)
             .output()
@@ -315,7 +314,7 @@ fn off_resolves_open_ended_cpu_ranges_and_scales_memory() {
             "2 2 1100 2 2 1100",
         ),
     ] {
-        let mut c = Command::new(NICELY);
+        let mut c = scrubbed::command(NICELY);
         c.args([
             "--cpus",
             width,
@@ -351,7 +350,7 @@ fn off_resolves_open_ended_cpu_ranges_and_scales_memory() {
 
 #[test]
 fn off_ignores_an_invalid_test_fixture() {
-    let out = Command::new(NICELY)
+    let out = scrubbed::command(NICELY)
         .args(["--cpus", "1", "--", "echo", "{cpus}"])
         .env("NICELY", "0")
         .env("NICELY_TEST_MACHINE", "invalid")
@@ -369,7 +368,7 @@ fn off_nicely_run_runs_the_command_with_no_jobserver_and_reaches_no_server() {
     // command either. `nicely run` becomes the command. The PIDs therefore match. A stale
     // NICELY_PARENT is dropped silently while governing is off.
     for (nicely, stale_parent) in [(Some("0"), false), (None, false), (Some("0"), true)] {
-        let mut c = Command::new(NICELY);
+        let mut c = scrubbed::command(NICELY);
         c.args([
             "run",
             "-n",
@@ -384,8 +383,7 @@ fn off_nicely_run_runs_the_command_with_no_jobserver_and_reaches_no_server() {
         .env("MAKEFLAGS", "-j2 --jobserver-auth=3,4")
         .env("CARGO_MAKEFLAGS", "-j2 --jobserver-auth=3,4")
         .env("MFLAGS", "-j2")
-        .env("NICELY_GRANTED", "2")
-        .env_remove("NICELY_PARENT");
+        .env("NICELY_GRANTED", "2");
         if stale_parent {
             c.env("NICELY_PARENT", "/nonexistent/parent")
                 .env("NICELY_PARENT_START", "1");
@@ -414,9 +412,8 @@ fn off_nicely_run_runs_the_command_with_no_jobserver_and_reaches_no_server() {
 
 #[test]
 fn off_the_wrapper_becomes_the_command_same_pid() {
-    let child = Command::new(NICELY)
+    let child = scrubbed::command(NICELY)
         .args(["--cpus", "2", "--", "sh", "-c", "echo $$"])
-        .env_remove("NICELY")
         .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
         .stdout(Stdio::piped())
         .spawn()
@@ -428,7 +425,7 @@ fn off_the_wrapper_becomes_the_command_same_pid() {
 
 #[test]
 fn off_signals_reach_the_command_and_its_exit_code_comes_back() {
-    let mut child = Command::new(NICELY)
+    let mut child = scrubbed::command(NICELY)
         .args([
             "--cpus",
             "1",
@@ -437,7 +434,6 @@ fn off_signals_reach_the_command_and_its_exit_code_comes_back() {
             "-c",
             "trap 'exit 42' TERM; echo ready; while :; do sleep 0.05; done",
         ])
-        .env_remove("NICELY")
         .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
         .stdout(Stdio::piped())
         .spawn()
@@ -459,7 +455,7 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
     let dead = {
-        let mut c = Command::new("true").spawn().unwrap();
+        let mut c = scrubbed::command("true").spawn().unwrap();
         c.wait().unwrap();
         c.id().to_string()
     };
@@ -499,11 +495,8 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
         (&["serve", "--baseline", "0.5"], usage),
     ];
     for &(args, says) in rows {
-        let out = Command::new(NICELY)
+        let out = scrubbed::command(NICELY)
             .args(args)
-            .env_remove("NICELY")
-            .env_remove("NICELY_SERVE_ARGS")
-            .env_remove("NICELY_TEST_MACHINE")
             .env("HOME", home)
             .env("CODEX_HOME", home.join("codex"))
             .env("CLAUDE_CONFIG_DIR", home.join("claude"))
@@ -536,11 +529,10 @@ fn invalid_open_ended_cpu_ranges_exit_with_usage() {
     for bad in [
         "0..", "0..all", "..", "..8", "..all", "all", "1..foo", "1..all2", "1..ALL", "1...",
     ] {
-        let out = Command::new(NICELY)
+        let out = scrubbed::command(NICELY)
             .args(["--cpus", bad, "--", "echo", "{cpus}"])
             .env("NICELY", "0")
             .env("XDG_CONFIG_HOME", "/nonexistent")
-            .env_remove("NICELY_TEST_MACHINE")
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(64), "{bad:?}: {out:?}");
@@ -575,7 +567,7 @@ fn repeated_sizing_flags_exit_64_and_name_both_values() {
         let flag_row = format!("{pre:?} {flag}");
         let flag_row = flag_row.as_str();
         // Space-separated form: `--flag first --flag second`
-        let out = Command::new(NICELY)
+        let out = scrubbed::command(NICELY)
             .args(pre)
             .args([flag, first, flag, second, "--", "echo", "should-not-run"])
             .env("XDG_STATE_HOME", "/nonexistent")
@@ -599,7 +591,7 @@ fn repeated_sizing_flags_exit_64_and_name_both_values() {
 
         // `=` form mixed with space-separated: `--flag=first --flag second`
         let eq = format!("{flag}={first}");
-        let out_eq = Command::new(NICELY)
+        let out_eq = scrubbed::command(NICELY)
             .args(pre)
             .args([&eq, flag, second, "--", "echo", "should-not-run"])
             .env("XDG_STATE_HOME", "/nonexistent")
@@ -626,7 +618,7 @@ fn repeated_sizing_flags_exit_64_and_name_both_values() {
     }
 
     // `nicely run` also rejects repeated `--class` naming both values.
-    let run_out = Command::new(NICELY)
+    let run_out = scrubbed::command(NICELY)
         .args([
             "run",
             "--class",
@@ -652,7 +644,7 @@ fn repeated_sizing_flags_exit_64_and_name_both_values() {
     );
 
     // Boolean flags stay idempotent, and repeated flags after `--` belong to CMD.
-    let ok = Command::new(NICELY)
+    let ok = scrubbed::command(NICELY)
         .args([
             "--cpus",
             "2",
@@ -818,7 +810,7 @@ fn compat_new_client_against_old_server_without_daemon_anon_fields() {
     });
 
     // 1. New `nicely status --json` against old server omits daemon_anon_* (never 0) and preserves legacy fields.
-    let status = Command::new(NICELY)
+    let status = scrubbed::command(NICELY)
         .args(["status", "--json"])
         .env("NICELY", "1")
         .env("XDG_CONFIG_HOME", "/nonexistent")
@@ -839,7 +831,7 @@ fn compat_new_client_against_old_server_without_daemon_anon_fields() {
     assert!(snap["running"][0].get("daemon_anon_peak_mb").is_none());
 
     // 2. New `nicely top --once` against old server renders legacy +d... figures cleanly.
-    let top = Command::new(NICELY)
+    let top = scrubbed::command(NICELY)
         .args(["top", "--once", "140x30"])
         .env("NICELY", "1")
         .env("XDG_CONFIG_HOME", "/nonexistent")
@@ -864,7 +856,7 @@ fn compat_new_client_against_old_server_without_daemon_anon_fields() {
     );
 
     // 3. New wrapper with --unmeasured against old server parses `DAEMON dmb=350 dsh=1` (no `danon=`).
-    let run = Command::new(NICELY)
+    let run = scrubbed::command(NICELY)
         .args([
             "--cpus",
             "1",
@@ -884,8 +876,6 @@ fn compat_new_client_against_old_server_without_daemon_anon_fields() {
         .env("XDG_STATE_HOME", &dir)
         .env("NICELY_CGROUP", "0")
         .env("NICELY_HANDOFF", "1")
-        .env_remove("NICELY_PARENT")
-        .env_remove("NICELY_GROUP")
         .output()
         .unwrap();
     assert!(
@@ -932,7 +922,7 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
     // using an isolated socket, state dir, and config dir. It binds the HTTP port itself: a port
     // picked here and released could be taken before the server binds it, and the server would
     // then serve without HTTP while the test talked to whatever took the port.
-    let mut server = Command::new(NICELY)
+    let mut server = scrubbed::command(NICELY)
         .args([
             "serve",
             "--pool",
@@ -1076,7 +1066,7 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("s");
-    let mut server = Command::new(server_bin)
+    let mut server = scrubbed::command(server_bin)
         .args(["serve", "--pool", "4"])
         .env("NICELY_SOCK", &sock)
         .env("XDG_RUNTIME_DIR", &dir)
@@ -1230,7 +1220,7 @@ fn old_servers_0_9_3_and_0_8_21_ignore_stopped_wire_line() {
         ("0.8.21", "NICELY_COMPAT_0_8_21"),
     ] {
         let bin = find_old_binary(ver, env_var);
-        let ver_out = Command::new(&bin).arg("--version").output().unwrap();
+        let ver_out = scrubbed::command(&bin).arg("--version").output().unwrap();
         let ver_str = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
         assert_eq!(
             ver_str,
@@ -1252,7 +1242,7 @@ fn first_granted_after_a_requeue(server_bin: &Path, tag: &str) -> &'static str {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    let mut server = Command::new(server_bin)
+    let mut server = scrubbed::command(server_bin)
         .args(["serve", "--pool", "1"])
         .env("NICELY_SOCK", &sock)
         .env("XDG_RUNTIME_DIR", &dir)
@@ -1344,7 +1334,7 @@ fn old_servers_0_9_9_and_0_8_21_ignore_arrived_ms() {
         ("0.8.21", "NICELY_COMPAT_0_8_21"),
     ] {
         let bin = find_old_binary(ver, env_var);
-        let out = Command::new(&bin).arg("--version").output().unwrap();
+        let out = scrubbed::command(&bin).arg("--version").output().unwrap();
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
             format!("nicely {ver}")
