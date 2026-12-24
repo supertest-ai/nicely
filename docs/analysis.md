@@ -161,6 +161,8 @@ What native replay checks:
   `approximate == false`. (Note: `--charge-rule` applies only with `--events`; native replay always
   uses the recorded charge rule.)
 
+To take segments off the host for analysis, see [Exporting input segments](replay-export.md).
+
 ### Historical replay (`events-*.jsonl --events`)
 
 To inspect historical monthly event logs (including logs from v0.4.x / v0.5.0) or compare how

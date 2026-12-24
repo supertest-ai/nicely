@@ -11,8 +11,8 @@ use crate::engine::types::TRACE_SCHEMA_VERSION;
 use crate::engine::wire::WirePacket;
 
 const INPUT_RETENTION_DAYS: u64 = 14;
-const SEGMENT_MS: u64 = 3_600_000;
-const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const SEGMENT_MS: u64 = 3_600_000;
+pub(super) const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 const ROTATION_RETRY_MS: u64 = 60_000;
 
 /// Format UTC `YYYY-MM-DD` from epoch milliseconds.
@@ -187,7 +187,7 @@ fn prune_old_inputs(dir: &Path, active_path: Option<&Path>, instance: &str) -> V
 
 /// True when the pid that starts the instance id in `inputs-YYYY-MM-DD-<pid>-…` no longer exists.
 /// A reused pid reads as alive, which only leaves the segment plain.
-fn writer_exited(name: &str) -> bool {
+pub(super) fn writer_exited(name: &str) -> bool {
     let pid = name
         .get(18..)
         .and_then(|r| r.split('-').next()?.parse::<i32>().ok());

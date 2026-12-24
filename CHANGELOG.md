@@ -3,6 +3,15 @@
 Release notes for each version are on the [GitHub releases page](https://github.com/supertest-ai/nicely/releases).
 This file collects what the next release changes, so its notes are complete when it is tagged.
 
+## Unreleased
+
+### Features
+
+- **`nicely replay-export --out DIR` copies finished input segments without private text,** for
+  scheduler analysis off the host. It keeps what the scheduler decides from, pseudonymises run
+  groups and uids with a host key, drops commands, paths and labels, and writes a segment only if replaying
+  it makes the original's decisions. See [Exporting input segments](docs/replay-export.md).
+
 ## 0.11.2
 
 ### Features
