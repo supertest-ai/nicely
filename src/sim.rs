@@ -421,7 +421,7 @@ fn scenario_fed(
                 wall_ms,
                 kind: WireKind::Sampled {
                     op,
-                    sample: MachineSample {
+                    sample: Box::new(MachineSample {
                         dt_ms: 1_000,
                         busy_mc: ((ours + comp + y) * 1000.0).round() as u64,
                         ours_mc: (ours * 1000.0).round() as u64,
@@ -436,13 +436,16 @@ fn scenario_fed(
                         container_vm_mem_mb: None,
                         daemon_mem_mb: None,
                         daemon_anon_mb: None,
+                        swap_used_bytes: None,
+                        swap_in_bytes_per_sec: None,
+                        swap_out_bytes_per_sec: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: ours + comp + y,
                         psi_cpu_pct: None,
                         run_liveness: vec![],
                         slice_mem_supported: false,
-                    },
+                    }),
                 },
             });
             // Fold just the observation through WorldState to track per-second pool_s/resizes
@@ -1292,7 +1295,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
             wall_ms: 1_700_000_001_000,
             kind: WireKind::Sampled {
                 op: sample_op,
-                sample: MachineSample {
+                sample: Box::new(MachineSample {
                     dt_ms: 1000,
                     busy_mc: 6000,
                     ours_mc: 6000,
@@ -1318,13 +1321,16 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                     container_vm_mem_mb: None,
                     daemon_mem_mb: None,
                     daemon_anon_mb: None,
+                    swap_used_bytes: None,
+                    swap_in_bytes_per_sec: None,
+                    swap_out_bytes_per_sec: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 6.0,
                     psi_cpu_pct: None,
                     run_liveness: Vec::new(),
                     slice_mem_supported: false,
-                },
+                }),
             },
         }],
     );

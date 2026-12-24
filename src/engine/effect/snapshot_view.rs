@@ -165,60 +165,13 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         }
     };
 
-    let mut runs_list: Vec<_> = w
-        .runs
-        .values()
-        .filter(|r| {
-            now.saturating_sub(r.last_seen_mono_ms) < 120_000
-                || w.tasks.values().any(|t| t.run_id() == r.id)
-        })
-        .collect();
-    runs_list.sort_by_key(|r| r.first_seq);
-
-    let runs = runs_list
-        .into_iter()
-        .map(|r| {
-            let mine: Vec<&TaskState> = w.tasks.values().filter(|t| t.run_id() == r.id).collect();
-            let running = mine.iter().filter(|t| t.grant.is_some()).count();
-            let queued = mine.len().saturating_sub(running);
-            let eta_s = mine
-                .iter()
-                .filter_map(|t| {
-                    let est = expected_ms(t, t.grant.map_or(t.want.want.cpu_min, |g| g.cpus))?
-                        as f64
-                        / 1000.0;
-                    Some(match t.start_mono_ms {
-                        Some(st) => (est - now.saturating_sub(st) as f64 / 1000.0).max(0.0),
-                        None => {
-                            head.as_ref()
-                                .filter(|h| h.id == t.id.0)
-                                .and_then(|h| h.reservation_in_s)
-                                .unwrap_or(0.0)
-                                + est
-                        }
-                    })
-                })
-                .reduce(f64::max);
-            RunView {
-                group: r.id.group.clone(),
-                uid: r.id.user.map(|u| u.0),
-                label: r.label.clone(),
-                class: r.class.as_str().to_string(),
-                thread: r.thread.clone(),
-                done: r.done_count,
-                running,
-                queued,
-                eta_s,
-            }
-        })
-        .collect();
-
+    let runs = build_run_views(w, now, head.as_ref());
     let running = running_in_start_order(w).into_iter().map(&view).collect();
     let queue = queue_tasks.iter().copied().map(&view).collect();
     let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
         container_status_fields(w);
     Snapshot {
-        schema: 4,
+        schema: 5,
         t: w.now_wall_ms,
         sched: w.config.sched.as_str().to_string(),
         nominal: w.config.cpus_nominal,
@@ -239,6 +192,9 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         container_reserved_mb,
         container_vm_mem_mb,
         daemon_anon_mb: w.machine.daemon_anon_mb,
+        swap_used_bytes: w.machine.swap_used_bytes,
+        swap_in_bytes_per_sec: w.machine.swap_in_bytes_per_sec,
+        swap_out_bytes_per_sec: w.machine.swap_out_bytes_per_sec,
         load1: w.machine.load1,
         cores_busy_peak: w.machine.peak_busy_cores,
         psi_cpu: w.machine.psi_cpu_pct,
@@ -252,6 +208,132 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         running,
         queue,
         leases: lease_views(w),
+    }
+}
+
+fn build_run_views(w: &WorldState, now: u64, head: Option<&Head>) -> Vec<RunView> {
+    let mut runs_list: Vec<_> = w
+        .runs
+        .values()
+        .filter(|r| {
+            now.saturating_sub(r.last_seen_mono_ms) < 120_000
+                || w.tasks.values().any(|t| t.run_id() == r.id)
+        })
+        .collect();
+    runs_list.sort_by_key(|r| r.first_seq);
+
+    runs_list
+        .into_iter()
+        .map(|r| {
+            let mine: Vec<&TaskState> = w.tasks.values().filter(|t| t.run_id() == r.id).collect();
+            let running = mine.iter().filter(|t| t.grant.is_some()).count();
+            let queued = mine.len().saturating_sub(running);
+            let eta_s = mine
+                .iter()
+                .filter_map(|t| {
+                    let est = expected_ms(t, t.grant.map_or(t.want.want.cpu_min, |g| g.cpus))?
+                        as f64
+                        / 1000.0;
+                    Some(match t.start_mono_ms {
+                        Some(st) => (est - now.saturating_sub(st) as f64 / 1000.0).max(0.0),
+                        None => {
+                            head.filter(|h| h.id == t.id.0)
+                                .and_then(|h| h.reservation_in_s)
+                                .unwrap_or(0.0)
+                                + est
+                        }
+                    })
+                })
+                .reduce(f64::max);
+            RunView {
+                group: r.id.group.clone(),
+                uid: r.id.user.map(|u| u.0),
+                label: r.label.clone(),
+                class: r.class.as_str().to_string(),
+                thread: r.thread.clone(),
+                done: r.done_count,
+                running,
+                queued,
+                eta_s,
+            }
+        })
+        .collect()
+}
+
+/// Projects the current `WorldState` into the compact read-only HTTP `/v1/status` payload.
+pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let mut running = 0usize;
+    let (queued, oldest_wait_ms) = w.queued_demand();
+    let mut threads = BTreeSet::new();
+
+    for t in w.tasks.values() {
+        running += usize::from(t.grant.is_some());
+
+        let thread = t
+            .want
+            .thread
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                w.runs
+                    .get(&t.run_id())
+                    .and_then(|r| r.thread.as_deref())
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(th) = thread {
+            threads.insert(th.to_string());
+        }
+    }
+
+    let used_cpus = ((w.total_root_charge_mc() + 500) / 1000) as usize;
+    let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
+        container_status_fields(w);
+    HttpStatus {
+        schema_version: 2,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        host: host.to_string(),
+        pid: w.config.pid,
+        sched: w.config.sched.as_str().to_string(),
+        ts_ms: w.now_wall_ms,
+        cpus_nominal: w.config.cpus_nominal,
+        cpus_pool: w.pool_cpus,
+        cpus_used: used_cpus,
+        cpus_outside: finite(w.machine.outside_ema),
+        cpus_competing: finite(w.machine.competing_ema),
+        cores_busy: finite(w.machine.busy_cores),
+        mem_budget_mb: w.host_mem_budget_mb(),
+        mem_reserved_mb: w.reserved_mem_mb(),
+        mem_avail_mb: w.machine.mem_avail_mb,
+        mem_ours_nonreclaimable_mb: w.machine.mem_ours_nonreclaimable_mb,
+        mem_ceiling_cgroup: w
+            .machine
+            .mem_ceiling_mb
+            .and_then(|_| w.config.mem_ceiling_cgroup.clone()),
+        mem_ceiling_mb: w.machine.mem_ceiling_mb,
+        container_budget_mb,
+        container_reserved_mb,
+        container_vm_mem_mb,
+        daemon_anon_mb: w.machine.daemon_anon_mb,
+        swap_used_bytes: w.machine.swap_used_bytes,
+        swap_in_bytes_per_sec: w.machine.swap_in_bytes_per_sec,
+        swap_out_bytes_per_sec: w.machine.swap_out_bytes_per_sec,
+        mem_pressure: w.machine.pressure_label.clone(),
+        mem_backstop: w.machine.mem_pressure,
+        running,
+        running_unscoped: w
+            .tasks
+            .values()
+            .filter(|t| t.grant.is_some() && t.want.unscoped)
+            .count(),
+        queued,
+        queue_oldest_age_s: oldest_wait_ms as f64 / 1000.0,
+        load1: finite(w.machine.load1),
+        psi_cpu_pct: w.machine.psi_cpu_pct.filter(|v| v.is_finite()),
+        active_threads: threads.into_iter().collect(),
+        supervised: w.config.supervised,
+        retire_requested_ms: w.retire_requested_ms,
+        args_source: w.config.args_source.map(|s| s.as_str().to_string()),
     }
 }
 

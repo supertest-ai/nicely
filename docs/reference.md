@@ -313,7 +313,7 @@ one-line error (exiting `76`) if the server speaks another protocol.
     queued #1 api:test 4 cpu / 1.2G waited 12s, blocked by cpu: needs 4 CPUs, 2 free; starts ~1m15s
   ```
 
-- **`nicely status --json`** prints a versioned JSON snapshot (`"schema": 4`). Key fields:
+- **`nicely status --json`** prints a versioned JSON snapshot (`"schema": 5`). Key fields:
   - `governing`: `{"on": true|false, "from": "env"|"config"|"default"}` — computed by the caller
     (not the server) for the current shell.
   - `args_source`: where `nicely serve` got its arguments (`"config"`, `"env_fallback"`,
@@ -336,6 +336,7 @@ one-line error (exiting `76`) if the server speaks another protocol.
   - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ours_nonreclaimable_mb`,
     `mem_ceiling_cgroup`, `mem_ceiling_mb`,
     `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`, `daemon_anon_mb`,
+    `swap_used_bytes`, `swap_in_bytes_per_sec`, `swap_out_bytes_per_sec`,
     `mem_pressure`, `mem_backstop`: host memory budget (on macOS, stays at the full default while no
     container-memory task is booked and switches to `⌊75% × (physical RAM − container_vm_mem_mb)⌋`
     while one is booked unless `--mem-budget` was explicit), host reservations (client plus
@@ -349,8 +350,12 @@ one-line error (exiting `76`) if the server speaks another protocol.
     `nicely status` text and `/v1/status`), optional Linux non-reclaimable daemon anonymous memory
     in MB (`memory.stat` `anon` summed across `daemon_cgroups` or default `docker.service`, sampled
     every second whenever readable and also included in `/v1/status` and `sample` events; omitted on
-    macOS or when no daemon cgroup is readable), pressure label (`normal`/`warn`/`critical` on
-    macOS; `psi N%` on Linux), and whether the memory-pressure backstop is pausing new memory grants
+    macOS or when no daemon cgroup is readable), optional Linux and macOS host swap usage in bytes
+    and swap-in/swap-out rates in bytes/s (new in schema 5; also in `/v1/status` and `sample`
+    events; telemetry-only and omitted on startup, counter reset, or unavailability; see
+    [analysis.md](analysis.md#sample-machine-telemetry-every-10-seconds)), pressure label
+    (`normal`/`warn`/`critical` on macOS; `psi N%` on Linux), and whether the memory-pressure
+    backstop is pausing new memory grants
     (see [how-it-works.md](how-it-works.md#4-machine-backstops)).
   - `head`, `runs`, `running`, `queue`: current queue head reservation, per-run summaries, running
     tasks (carrying `task_id` when sent by the wrapper), and queued tasks with `task_id`, `blocked`

@@ -209,7 +209,7 @@ impl Harness {
         });
         self.step(WireKind::Sampled {
             op,
-            sample: MachineSample {
+            sample: Box::new(MachineSample {
                 dt_ms: 1000,
                 busy_mc: (busy * 1000.0).round() as u64,
                 ours_mc: (ours * 1000.0).round() as u64,
@@ -220,13 +220,16 @@ impl Harness {
                 container_vm_mem_mb: None,
                 daemon_mem_mb: None,
                 daemon_anon_mb: None,
+                swap_used_bytes: None,
+                swap_in_bytes_per_sec: None,
+                swap_out_bytes_per_sec: None,
                 mem_pressure: self.state.world.machine.mem_pressure,
                 pressure_label: "normal".into(),
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
                 slice_mem_supported: false,
-            },
+            }),
         });
     }
 
@@ -943,7 +946,7 @@ fn the_machine_is_sampled_into_the_record_every_ten_seconds() {
         h.state.world.last_sample_op = Some(op);
         let effs = h.step(WireKind::Sampled {
             op,
-            sample: MachineSample {
+            sample: Box::new(MachineSample {
                 dt_ms: 1000,
                 busy_mc: 0,
                 ours_mc: 0,
@@ -954,13 +957,16 @@ fn the_machine_is_sampled_into_the_record_every_ten_seconds() {
                 container_vm_mem_mb: None,
                 daemon_mem_mb: None,
                 daemon_anon_mb: None,
+                swap_used_bytes: None,
+                swap_in_bytes_per_sec: None,
+                swap_out_bytes_per_sec: None,
                 mem_pressure: false,
                 pressure_label: "normal".into(),
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
                 slice_mem_supported: false,
-            },
+            }),
         });
         for e in effs {
             if let Effect::Record { record } = e
@@ -992,7 +998,7 @@ fn runs_are_recorded_when_they_start_and_when_they_finish() {
     h.state.world.last_sample_op = Some(op);
     let effs2 = h.step(WireKind::Sampled {
         op,
-        sample: MachineSample {
+        sample: Box::new(MachineSample {
             dt_ms: 1000,
             busy_mc: 0,
             ours_mc: 0,
@@ -1003,13 +1009,16 @@ fn runs_are_recorded_when_they_start_and_when_they_finish() {
             container_vm_mem_mb: None,
             daemon_mem_mb: None,
             daemon_anon_mb: None,
+            swap_used_bytes: None,
+            swap_in_bytes_per_sec: None,
+            swap_out_bytes_per_sec: None,
             mem_pressure: false,
             pressure_label: "normal".into(),
             load1: 0.0,
             psi_cpu_pct: None,
             run_liveness: vec![(RunId::for_task(None, "4242", TaskId(0)), false)],
             slice_mem_supported: false,
-        },
+        }),
     });
     assert!(effs2.iter().any(|e| matches!(
         e,

@@ -18,8 +18,8 @@ use crate::snapshot::{self, Head, HttpStatus, RunView, Snapshot, TaskView};
 
 mod leave;
 mod snapshot_view;
-pub use snapshot_view::build_snapshot;
 use snapshot_view::container_status_fields;
+pub use snapshot_view::{build_http_status, build_snapshot};
 
 /// Exhaustive set of IO intents executed by the thin runtime handlers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -380,6 +380,17 @@ pub struct SampleRecord {
     /// configured or default Linux daemon cgroups (absent on macOS or when unreadable). Local only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_anon_mb: Option<u64>,
+    /// Current host swap space used (bytes), omitted when unavailable. Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_used_bytes: Option<u64>,
+    /// Host swap-in rate over the last sample interval (bytes/s); omitted on startup, counter
+    /// reset, non-positive elapsed time, or unavailable counters. Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_in_bytes_per_sec: Option<f64>,
+    /// Host swap-out rate over the last sample interval (bytes/s); omitted under the same rules
+    /// as `swap_in_bytes_per_sec`. Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_out_bytes_per_sec: Option<f64>,
     #[serde(default)]
     pub load1: f64,
     #[serde(default)]
@@ -819,6 +830,9 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         container_reserved_mb,
         container_vm_mem_mb,
         daemon_anon_mb: w.machine.daemon_anon_mb,
+        swap_used_bytes: w.machine.swap_used_bytes,
+        swap_in_bytes_per_sec: w.machine.swap_in_bytes_per_sec,
+        swap_out_bytes_per_sec: w.machine.swap_out_bytes_per_sec,
         load1: w.machine.load1,
         psi_cpu_pct: w.machine.psi_cpu_pct,
         pressure: w.machine.pressure_label.clone(),
@@ -839,80 +853,6 @@ fn enc_wait(s: &str) -> String {
         }
     }
     out
-}
-
-/// Projects the current `WorldState` into the compact read-only HTTP `/v1/status` payload.
-pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
-    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
-    let mut running = 0usize;
-    let (queued, oldest_wait_ms) = w.queued_demand();
-    let mut threads = BTreeSet::new();
-
-    for t in w.tasks.values() {
-        running += usize::from(t.grant.is_some());
-
-        let thread = t
-            .want
-            .thread
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                w.runs
-                    .get(&t.run_id())
-                    .and_then(|r| r.thread.as_deref())
-                    .filter(|s| !s.is_empty())
-            });
-        if let Some(th) = thread {
-            threads.insert(th.to_string());
-        }
-    }
-
-    let used_cpus = ((w.total_root_charge_mc() + 500) / 1000) as usize;
-    let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
-        container_status_fields(w);
-    HttpStatus {
-        schema_version: 2,
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        host: host.to_string(),
-        pid: w.config.pid,
-        sched: w.config.sched.as_str().to_string(),
-        ts_ms: w.now_wall_ms,
-        cpus_nominal: w.config.cpus_nominal,
-        cpus_pool: w.pool_cpus,
-        cpus_used: used_cpus,
-        cpus_outside: finite(w.machine.outside_ema),
-        cpus_competing: finite(w.machine.competing_ema),
-        cores_busy: finite(w.machine.busy_cores),
-        mem_budget_mb: w.host_mem_budget_mb(),
-        mem_reserved_mb: w.reserved_mem_mb(),
-        mem_avail_mb: w.machine.mem_avail_mb,
-        mem_ours_nonreclaimable_mb: w.machine.mem_ours_nonreclaimable_mb,
-        mem_ceiling_cgroup: w
-            .machine
-            .mem_ceiling_mb
-            .and_then(|_| w.config.mem_ceiling_cgroup.clone()),
-        mem_ceiling_mb: w.machine.mem_ceiling_mb,
-        container_budget_mb,
-        container_reserved_mb,
-        container_vm_mem_mb,
-        daemon_anon_mb: w.machine.daemon_anon_mb,
-        mem_pressure: w.machine.pressure_label.clone(),
-        mem_backstop: w.machine.mem_pressure,
-        running,
-        running_unscoped: w
-            .tasks
-            .values()
-            .filter(|t| t.grant.is_some() && t.want.unscoped)
-            .count(),
-        queued,
-        queue_oldest_age_s: oldest_wait_ms as f64 / 1000.0,
-        load1: finite(w.machine.load1),
-        psi_cpu_pct: w.machine.psi_cpu_pct.filter(|v| v.is_finite()),
-        active_threads: threads.into_iter().collect(),
-        supervised: w.config.supervised,
-        retire_requested_ms: w.retire_requested_ms,
-        args_source: w.config.args_source.map(|s| s.as_str().to_string()),
-    }
 }
 
 /// Formats the plain-text `STATUS` response matching v0.5.0.
@@ -1777,7 +1717,7 @@ mod tests {
                 wall_ms: 1_700_000_001_000,
                 kind: WireKind::Sampled {
                     op: sample_op,
-                    sample: MachineSample {
+                    sample: Box::new(MachineSample {
                         dt_ms: 1_000,
                         busy_mc: 0,
                         ours_mc: 0,
@@ -1788,13 +1728,16 @@ mod tests {
                         container_vm_mem_mb: None,
                         daemon_mem_mb: None,
                         daemon_anon_mb: None,
+                        swap_used_bytes: None,
+                        swap_in_bytes_per_sec: None,
+                        swap_out_bytes_per_sec: None,
                         mem_pressure: false,
                         pressure_label: "psi 0.00%".into(),
                         load1: 0.0,
                         psi_cpu_pct: None,
                         run_liveness: Vec::new(),
                         slice_mem_supported: false,
-                    },
+                    }),
                 },
             },
         );
@@ -1839,7 +1782,7 @@ mod tests {
                 wall_ms: 1_700_000_002_000,
                 kind: WireKind::Sampled {
                     op: sample_op,
-                    sample: MachineSample {
+                    sample: Box::new(MachineSample {
                         dt_ms: 1_000,
                         busy_mc: 0,
                         ours_mc: 0,
@@ -1850,13 +1793,16 @@ mod tests {
                         container_vm_mem_mb: None,
                         daemon_mem_mb: None,
                         daemon_anon_mb: None,
+                        swap_used_bytes: None,
+                        swap_in_bytes_per_sec: None,
+                        swap_out_bytes_per_sec: None,
                         mem_pressure: false,
                         pressure_label: "psi 0.00%".into(),
                         load1: 0.0,
                         psi_cpu_pct: None,
                         run_liveness: Vec::new(),
                         slice_mem_supported: false,
-                    },
+                    }),
                 },
             },
         );
@@ -1987,7 +1933,7 @@ mod tests {
                 wall_ms: 1_700_000_001_000,
                 kind: WireKind::Sampled {
                     op,
-                    sample: MachineSample {
+                    sample: Box::new(MachineSample {
                         dt_ms: 1_000,
                         busy_mc: 0,
                         ours_mc: 0,
@@ -1998,13 +1944,16 @@ mod tests {
                         container_vm_mem_mb: None,
                         daemon_mem_mb: None,
                         daemon_anon_mb: None,
+                        swap_used_bytes: None,
+                        swap_in_bytes_per_sec: None,
+                        swap_out_bytes_per_sec: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: 0.0,
                         psi_cpu_pct: None,
                         run_liveness: Vec::new(),
                         slice_mem_supported: false,
-                    },
+                    }),
                 },
             },
         );
@@ -2173,7 +2122,7 @@ mod tests {
             1_000,
             WireKind::Sampled {
                 op: op1,
-                sample: MachineSample {
+                sample: Box::new(MachineSample {
                     dt_ms: 1_000,
                     busy_mc: 9_200,
                     ours_mc: 8_400,
@@ -2190,13 +2139,16 @@ mod tests {
                     container_vm_mem_mb: None,
                     daemon_mem_mb: None,
                     daemon_anon_mb: None,
+                    swap_used_bytes: None,
+                    swap_in_bytes_per_sec: None,
+                    swap_out_bytes_per_sec: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 4.5,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
                     slice_mem_supported: false,
-                },
+                }),
             },
         );
         let s1 = build_snapshot(&state.world, &SchedulePlan::default());
@@ -2220,7 +2172,7 @@ mod tests {
             2_000,
             WireKind::Sampled {
                 op: op2,
-                sample: MachineSample {
+                sample: Box::new(MachineSample {
                     dt_ms: 1_000,
                     busy_mc: 1_100,
                     ours_mc: 300,
@@ -2237,13 +2189,16 @@ mod tests {
                     container_vm_mem_mb: None,
                     daemon_mem_mb: None,
                     daemon_anon_mb: None,
+                    swap_used_bytes: None,
+                    swap_in_bytes_per_sec: None,
+                    swap_out_bytes_per_sec: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 2.0,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
                     slice_mem_supported: false,
-                },
+                }),
             },
         );
         let s2 = build_snapshot(&state.world, &SchedulePlan::default());
@@ -2377,7 +2332,7 @@ mod tests {
                 mono_ms,
                 WireKind::Sampled {
                     op,
-                    sample: MachineSample {
+                    sample: Box::new(MachineSample {
                         dt_ms: 1_000,
                         busy_mc: 1_000,
                         ours_mc: 500,
@@ -2403,13 +2358,16 @@ mod tests {
                         container_vm_mem_mb: None,
                         daemon_mem_mb: daemon_mb,
                         daemon_anon_mb: None,
+                        swap_used_bytes: None,
+                        swap_in_bytes_per_sec: None,
+                        swap_out_bytes_per_sec: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: 1.0,
                         psi_cpu_pct: None,
                         run_liveness: vec![],
                         slice_mem_supported: false,
-                    },
+                    }),
                 },
             );
         };

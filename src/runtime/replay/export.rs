@@ -520,6 +520,9 @@ mod tests {
             container_vm_mem_mb: None,
             daemon_mem_mb: None,
             daemon_anon_mb: None,
+            swap_used_bytes: Some(1_048_576),
+            swap_in_bytes_per_sec: Some(4096.0),
+            swap_out_bytes_per_sec: Some(0.0),
             slice_mem_supported: true,
             mem_pressure: false,
             pressure_label: "psi 3.25%".into(),
@@ -639,7 +642,7 @@ mod tests {
             .expect("a tick asks for a sample");
         host.step(vec![WireKind::Sampled {
             op,
-            sample: sample(&[GROUP_A, GROUP_B]),
+            sample: Box::new(sample(&[GROUP_A, GROUP_B])),
         }]);
         let open = host.open(4);
         host.step(vec![open]);

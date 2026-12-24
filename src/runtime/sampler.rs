@@ -2,6 +2,8 @@
 //! Computes self-contained `[t_start, t_end]` machine intervals using `ProcKey { pid, start_time }`
 //! counters, multi-generation `(own + reaped)` subtree reconciliation, disjoint `ours_mc` and
 //! `yielding_mc`, and `run_liveness`. Also resolves `ProcKey` peer/ancestry observations for `REQ`.
+pub mod swap;
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::net::UnixStream;
@@ -588,6 +590,7 @@ pub struct Sampler {
     ceiling: Option<MemCeiling>,
     container_vm: ContainerVmProbe,
     daemon_sampler: DaemonCgroupSampler,
+    swap_sampler: swap::SwapSampler,
     #[cfg(target_os = "linux")]
     twin_trackers: HashMap<ProcKey, RootfulTwinTracker>,
 }
@@ -611,6 +614,7 @@ impl Sampler {
             ceiling,
             container_vm,
             daemon_sampler: DaemonCgroupSampler::new(daemon_cgroups),
+            swap_sampler: swap::SwapSampler::new(),
             #[cfg(target_os = "linux")]
             twin_trackers: HashMap::new(),
         }
@@ -632,7 +636,7 @@ impl Sampler {
         run_pids: &[RunId],
         sample_daemon_mem: bool,
         task_cgroups: &[(crate::engine::types::OwnerId, String)],
-    ) -> MachineSample {
+    ) -> Box<MachineSample> {
         let now = Instant::now();
         let run_liveness: Vec<(RunId, bool)> = run_pids
             .iter()
@@ -665,8 +669,7 @@ impl Sampler {
 
         // Convert `union_cur` pids to skip-set for macOS yielding QoS counters (strictly outside U).
         let skip_pids: HashSet<i32> = union_cur.iter().map(|k| k.pid).collect();
-        let legacy_table = process_usage(&cur_table);
-        let cur_yielding = crate::yield_counters(&legacy_table, &skip_pids);
+        let cur_yielding = crate::yield_counters(&process_usage(&cur_table), &skip_pids);
 
         let slice_nonreclaimable_kb_for = |r: &SampleRoot| -> Option<u64> {
             matches!(r.id, crate::engine::types::OwnerId::Task(_))
@@ -758,17 +761,12 @@ impl Sampler {
 
         let (host_total_mb, host_avail_mb) = crate::mem_mb();
         let (mem_avail_mb, mem_ceiling_mb, ceiling_sample) = self.sample_mem(host_avail_mb);
-        let container_vm_mem_mb = self.container_vm.refresh_if_due(now);
         let daemon = self.daemon_sampler.discover(sample_daemon_mem, now);
-        let daemon_mem_mb = daemon.mem_mb;
-        let daemon_anon_mb = daemon.anon_mb;
+        let swap = self.swap_sampler.sample();
         let (mem_pressure, pressure_label) =
             os_mem_pressure_and_label(roots, host_total_mb, host_avail_mb, ceiling_sample);
-        let load1 = os_load1();
-        let psi_cpu_pct = crate::psi_some10();
-        let slice_mem_supported = slice_memory_delegated(task_cgroups);
 
-        MachineSample {
+        Box::new(MachineSample {
             dt_ms,
             busy_mc,
             ours_mc,
@@ -776,16 +774,19 @@ impl Sampler {
             per_root,
             mem_avail_mb,
             mem_ceiling_mb,
-            container_vm_mem_mb,
-            daemon_mem_mb,
-            daemon_anon_mb,
+            container_vm_mem_mb: self.container_vm.refresh_if_due(now),
+            daemon_mem_mb: daemon.mem_mb,
+            daemon_anon_mb: daemon.anon_mb,
+            swap_used_bytes: swap.used_bytes,
+            swap_in_bytes_per_sec: swap.in_bytes_per_sec,
+            swap_out_bytes_per_sec: swap.out_bytes_per_sec,
             mem_pressure,
             pressure_label,
-            load1,
-            psi_cpu_pct,
+            load1: os_load1(),
+            psi_cpu_pct: crate::psi_some10(),
             run_liveness,
-            slice_mem_supported,
-        }
+            slice_mem_supported: slice_memory_delegated(task_cgroups),
+        })
     }
 
     fn sample_mem(&self, host_avail_mb: usize) -> (usize, Option<usize>, Option<CeilingSample>) {

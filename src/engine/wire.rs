@@ -48,7 +48,7 @@ pub enum WireKind {
     },
     Sampled {
         op: OpId,
-        sample: MachineSample,
+        sample: Box<MachineSample>,
     },
     ContainerVmProbed {
         op: OpId,
@@ -369,6 +369,15 @@ pub struct MachineSample {
     /// configured or default Linux daemon cgroups (`None` on macOS or when absent). Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_anon_mb: Option<u64>,
+    /// As [`crate::engine::effect::SampleRecord::swap_used_bytes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_used_bytes: Option<u64>,
+    /// As [`crate::engine::effect::SampleRecord::swap_in_bytes_per_sec`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_in_bytes_per_sec: Option<f64>,
+    /// As [`crate::engine::effect::SampleRecord::swap_out_bytes_per_sec`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_out_bytes_per_sec: Option<f64>,
     /// True when per-task slice memory can be read on this host (Linux with the memory controller
     /// delegated to the user's systemd manager), so no running slice means 0 governed slice memory.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
