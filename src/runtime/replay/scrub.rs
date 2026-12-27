@@ -263,6 +263,7 @@ impl Scrubber {
             container_mem_per_worker_mb,
             unmeasured,
             share,
+            docker_declared,
             unscoped,
             arrived_ms,
         } = want;
@@ -297,6 +298,7 @@ impl Scrubber {
             unmeasured,
             // Pseudonymised as the server's share names are, so a member still matches its share.
             share: share.map(|s| self.pseudonym(&s)),
+            docker_declared,
             unscoped,
             arrived_ms,
         }
