@@ -18,6 +18,16 @@ This file collects what the next release changes, so its notes are complete when
   embedded BuildKit runs outside the task's slice, this replaces booking each build's peak
   ([ADR 0005](docs/adr/0005-standing-share-bookings.md)). A server without `--share` is unchanged.
   A wrapper using `--share` needs a server of this release or newer.
+- **Machine samples and status report optional host swap telemetry on Linux and macOS.**
+  Each `sample` event record, `nicely status --json` snapshot (`schema` bumped from `4` to `5`),
+  and `GET /v1/status` response now carries optional numeric `swap_used_bytes`,
+  `swap_in_bytes_per_sec`, and `swap_out_bytes_per_sec`.
+  - The first sample reports `swap_used_bytes` when available while omitting
+    `swap_in_bytes_per_sec` and `swap_out_bytes_per_sec` until a second sample exists.
+    Unavailable counters or counter resets also omit the affected fields rather than emitting
+    zero.
+  - Swap telemetry does not alter memory pressure backstops, pool sizing, scheduling, or replay
+    of legacy logs.
 
 ## 0.11.2
 

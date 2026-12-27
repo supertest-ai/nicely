@@ -5,7 +5,9 @@
 mod fifo;
 mod leases;
 mod leave;
+mod machine;
 pub use leases::{ImplicitSlot, LeasePhase, LeaseState, TakePurpose, TokenSource};
+pub use machine::MachineFacts;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -457,66 +459,6 @@ pub struct RunState {
     pub last_wall_ms: u64,
     pub last_seen_mono_ms: u64,
     pub done_count: usize,
-}
-
-/// Latest smoothed/observed machine telemetry.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MachineFacts {
-    pub busy_cores: f64,
-    /// Highest `busy_cores` observed by the sampler since the server started.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peak_busy_cores: Option<f64>,
-    pub ours_cores: f64,
-    pub yielding_cores: f64,
-    pub outside_ema: f64,
-    pub competing_ema: f64,
-    /// Cores that active `--unmeasured` bookings subtracted from outside load on the last
-    /// accepted sample (#164). Telemetry only: feedback uses its own local value.
-    #[serde(default)]
-    pub unmeasured_credit_cores: f64,
-    pub mem_avail_mb: usize,
-    /// Sum of running tasks' non-reclaimable Linux cgroup slice memory (MB, from `memory.stat`),
-    /// when at least one running task reported a readable slice. Telemetry only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mem_ours_nonreclaimable_mb: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mem_ceiling_mb: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub container_vm_mem_mb: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub daemon_mem_mb: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub daemon_anon_mb: Option<u64>,
-    pub mem_pressure: bool,
-    pub pressure_label: String,
-    pub load1: f64,
-    pub psi_cpu_pct: Option<f64>,
-    pub has_sample: bool,
-}
-
-impl MachineFacts {
-    pub fn initial(mem_budget_mb: usize) -> Self {
-        Self {
-            busy_cores: 0.0,
-            peak_busy_cores: None,
-            ours_cores: 0.0,
-            yielding_cores: 0.0,
-            outside_ema: 0.0,
-            competing_ema: 0.0,
-            unmeasured_credit_cores: 0.0,
-            mem_avail_mb: mem_budget_mb,
-            mem_ours_nonreclaimable_mb: None,
-            mem_ceiling_mb: None,
-            container_vm_mem_mb: None,
-            daemon_mem_mb: None,
-            daemon_anon_mb: None,
-            mem_pressure: false,
-            pressure_label: "normal".into(),
-            load1: 0.0,
-            psi_cpu_pct: None,
-            has_sample: false,
-        }
-    }
 }
 
 /// Server lifecycle state.
@@ -1754,10 +1696,8 @@ impl WorldState {
                 }
             }
         }
+        self.machine.apply_passive_telemetry(&sample);
         self.machine.pressure_label = sample.pressure_label;
-        self.machine.load1 = sample.load1;
-        self.machine.psi_cpu_pct = sample.psi_cpu_pct;
-        self.machine.has_sample = true;
 
         // Always update controller telemetry even when feedback resizing is disabled (#45-14).
         let mut maybe_resize = self.ctl.step(effective_competing, self.pool_cpus);
