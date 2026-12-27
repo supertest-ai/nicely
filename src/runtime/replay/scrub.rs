@@ -77,13 +77,14 @@ impl Scrubber {
         Ok(Self::with_key(key))
     }
 
-    /// The pseudonym of a run group: equal groups stay equal, `""` (no group) stays empty, and a
-    /// `task-N` group stays as is, because the engine names a task's own run that way.
-    fn group(&mut self, group: &str) -> String {
-        if group.is_empty() || is_own_run(group) {
-            return group.to_owned();
+    /// The pseudonym of a name the scheduler compares, a run group or a share name: equal names
+    /// stay equal, `""` (no group) stays empty, and a `task-N` group stays as is, because the
+    /// engine names a task's own run that way.
+    fn pseudonym(&mut self, name: &str) -> String {
+        if name.is_empty() || is_own_run(name) {
+            return name.to_owned();
         }
-        let mac = hmac_sha256(&self.key, group.as_bytes());
+        let mac = hmac_sha256(&self.key, name.as_bytes());
         let name: String = std::iter::once('p')
             .chain(mac[..8].iter().flat_map(|b| {
                 let hex = |n: u8| char::from_digit(n.into(), 16).unwrap_or('0');
@@ -98,7 +99,7 @@ impl Scrubber {
         let RunId { user, group } = run;
         RunId {
             user: self.user(user),
-            group: self.group(&group),
+            group: self.pseudonym(&group),
         }
     }
 
@@ -269,7 +270,7 @@ impl Scrubber {
             want,
             class,
             est_ms,
-            group: self.group(&group),
+            group: self.pseudonym(&group),
             task: String::new(),
             run: String::new(),
             thread: None,
@@ -294,8 +295,8 @@ impl Scrubber {
             container_mem_mb,
             container_mem_per_worker_mb,
             unmeasured,
-            // Pseudonymised like the server's share names, so a member still matches its share.
-            share: share.map(|s| self.group(&s)),
+            // Pseudonymised as the server's share names are, so a member still matches its share.
+            share: share.map(|s| self.pseudonym(&s)),
             unscoped,
             arrived_ms,
         }
@@ -350,7 +351,7 @@ impl Scrubber {
         }
         let w = &mut state.world;
         for share in &mut w.config.shares {
-            share.name = self.group(&share.name);
+            share.name = self.pseudonym(&share.name);
         }
         for t in w.tasks.values_mut() {
             t.user = self.user(t.user);
