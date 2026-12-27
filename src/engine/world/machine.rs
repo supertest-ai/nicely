@@ -48,7 +48,7 @@ pub struct MachineFacts {
 }
 
 impl MachineFacts {
-    pub fn initial(mem_budget_mb: usize) -> Self {
+    pub fn initial(mem_avail_mb: usize) -> Self {
         Self {
             busy_cores: 0.0,
             peak_busy_cores: None,
@@ -57,7 +57,7 @@ impl MachineFacts {
             outside_ema: 0.0,
             competing_ema: 0.0,
             unmeasured_credit_cores: 0.0,
-            mem_avail_mb: mem_budget_mb,
+            mem_avail_mb,
             mem_ours_nonreclaimable_mb: None,
             mem_ceiling_mb: None,
             container_vm_mem_mb: None,

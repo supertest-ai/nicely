@@ -1299,7 +1299,8 @@ mod tests {
                 (Some(2_097_152), Some(4096.0), Some(-10.0)),
             ]
         );
-        // Engine boundary sanitizes negative swap rates when replaying synthetic sample packets.
+        // `convert_events_jsonl_to_trace` keeps the raw `-10.0` rate in the converted packet;
+        // stepping through the engine drops negative swap rates to `None` in emitted samples.
         let (effs, _) = run_checked_replay(
             EngineState::from_header(&header),
             &packets,

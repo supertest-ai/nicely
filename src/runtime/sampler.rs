@@ -634,7 +634,7 @@ impl Sampler {
         &mut self,
         roots: &[SampleRoot],
         run_pids: &[RunId],
-        sample_daemon_mem: bool,
+        include_daemon_current: bool,
         task_cgroups: &[(crate::engine::types::OwnerId, String)],
     ) -> Box<MachineSample> {
         let now = Instant::now();
@@ -761,7 +761,7 @@ impl Sampler {
 
         let (host_total_mb, host_avail_mb) = crate::mem_mb();
         let (mem_avail_mb, mem_ceiling_mb, ceiling_sample) = self.sample_mem(host_avail_mb);
-        let daemon = self.daemon_sampler.discover(sample_daemon_mem, now);
+        let daemon = self.daemon_sampler.discover(include_daemon_current, now);
         let swap = self.swap_sampler.sample();
         let (mem_pressure, pressure_label) =
             os_mem_pressure_and_label(roots, host_total_mb, host_avail_mb, ceiling_sample);
