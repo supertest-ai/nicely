@@ -127,6 +127,8 @@ fn cpu_range(v: &str) -> Option<CpuRange> {
 /// Minimum server version required for `--container-mem-per-worker` (`cmem_pw=` WANT token).
 /// Must match the release version this flag ships in.
 pub(crate) const CONTAINER_MEM_PER_WORKER_MIN_VERSION: &str = "0.8.21";
+/// The first server version that knows `--share`.
+pub(crate) const SHARE_MIN_VERSION: &str = "0.12.0";
 
 /// Declared container memory (MB) at `width`: `C(w) = fixed + per_worker * w`.
 pub(crate) fn container_mem_at(fixed: usize, per_worker: usize, width: usize) -> usize {
@@ -135,7 +137,7 @@ pub(crate) fn container_mem_at(fixed: usize, per_worker: usize, width: usize) ->
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] [--share NAME] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
@@ -225,6 +227,10 @@ struct TaskOptions {
     /// granted its declaration at its whole width, and its history sizes nothing.
     #[arg(long)]
     unmeasured: bool,
+    /// Join the share NAME the server was started with (`nicely serve --share NAME:MEM:MAX`): book
+    /// only this task's own cost, and wait while MAX of the share's members already run.
+    #[arg(long, allow_hyphen_values = true)]
+    share: Option<String>,
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -247,6 +253,7 @@ impl TaskOptions {
             class: _,
             key: _,
             unmeasured,
+            share,
             command: _,
         } = self;
         let flags = [
@@ -258,6 +265,7 @@ impl TaskOptions {
                 "--container-mem-per-worker",
                 CONTAINER_MEM_PER_WORKER_MIN_VERSION,
             ),
+            (share.is_some(), "--share", SHARE_MIN_VERSION),
         ];
         flags
             .into_iter()
@@ -286,6 +294,7 @@ const REPEATED_SIZING_FLAGS: &[&str] = &[
     "--off-cpus",
     "--key",
     "--class",
+    "--share",
 ];
 
 pub fn main(args: &[String], nproc: usize) -> i32 {
@@ -450,22 +459,14 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         }
     };
     let task_id = resolve_task_id(nested, std::env::var("NICELY_TASK_ID").ok().as_deref());
-    // Tags only label the record: bad ones are dropped with one warning, never failing the task.
-    let tags = std::env::var("NICELY_TAGS").map_or_else(
-        |_| String::new(),
-        |raw| match crate::engine::wire::parse_tags(&raw) {
-            Ok(_) => raw,
-            Err(why) => {
-                eprintln!("nicely: ignoring NICELY_TAGS: {why}");
-                String::new()
-            }
-        },
-    );
+    let tags = labels::tags();
+    let share_key =
+        (options.share.as_deref()).map_or_else(String::new, |n| format!(" share={}", enc(n)));
     let (stream, grant_reply) = match conn {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}{} task_id={task_id}{}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}{} task_id={task_id}{}{}{}{share_key}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,

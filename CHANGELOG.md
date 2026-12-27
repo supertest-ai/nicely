@@ -11,6 +11,13 @@ This file collects what the next release changes, so its notes are complete when
   scheduler analysis off the host. It keeps what the scheduler decides from, pseudonymises run
   groups and uids with a host key, drops commands, paths and labels, and writes a segment only if replaying
   it makes the original's decisions. See [Exporting input segments](docs/replay-export.md).
+- **`nicely serve --share NAME:MEM:MAX` gives work nicely can't measure per task one standing
+  booking and a concurrency cap.** Tasks join with `--share NAME`. `MEM` comes off the memory
+  budget once, each member books only its own cost, and at most `MAX` members run at once. Further
+  members wait with reason `share` without holding up other work. For Docker image builds, whose
+  embedded BuildKit runs outside the task's slice, this replaces booking each build's peak
+  ([ADR 0005](docs/adr/0005-standing-share-bookings.md)). A server without `--share` is unchanged.
+  A wrapper using `--share` needs a server of this release or newer.
 - **Machine samples and status report optional host swap telemetry on Linux and macOS.**
   Each `sample` event record, `nicely status --json` snapshot (`schema` bumped from `4` to `5`),
   and `GET /v1/status` response now carries optional numeric `swap_used_bytes`,

@@ -1,8 +1,8 @@
 //! The privacy boundary for exporting input logs (docs/replay-export.md).
 //!
 //! Every exported record is rebuilt field by field from the typed wire and engine values. The
-//! only string the scheduler compares, a run's group, becomes a pseudonym keyed by this host's
-//! export key, and so does every uid; every other free string is emptied or checked against its known format. [`guard`]
+//! strings the scheduler compares, a run's group and a share's name, become pseudonyms keyed by
+//! this host's export key, and so does every uid; every other free string is emptied or checked against its known format. [`guard`]
 //! then probes the rebuilt record through its own type and refuses any string that could still
 //! carry arbitrary text, so a field added later fails closed until it is classified here.
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -77,13 +77,14 @@ impl Scrubber {
         Ok(Self::with_key(key))
     }
 
-    /// The pseudonym of a run group: equal groups stay equal, `""` (no group) stays empty, and a
-    /// `task-N` group stays as is, because the engine names a task's own run that way.
-    fn group(&mut self, group: &str) -> String {
-        if group.is_empty() || is_own_run(group) {
-            return group.to_owned();
+    /// The pseudonym of a name the scheduler compares, a run group or a share name: equal names
+    /// stay equal, `""` (no group) stays empty, and a `task-N` group stays as is, because the
+    /// engine names a task's own run that way.
+    fn pseudonym(&mut self, name: &str) -> String {
+        if name.is_empty() || is_own_run(name) {
+            return name.to_owned();
         }
-        let mac = hmac_sha256(&self.key, group.as_bytes());
+        let mac = hmac_sha256(&self.key, name.as_bytes());
         let name: String = std::iter::once('p')
             .chain(mac[..8].iter().flat_map(|b| {
                 let hex = |n: u8| char::from_digit(n.into(), 16).unwrap_or('0');
@@ -98,7 +99,7 @@ impl Scrubber {
         let RunId { user, group } = run;
         RunId {
             user: self.user(user),
-            group: self.group(&group),
+            group: self.pseudonym(&group),
         }
     }
 
@@ -236,7 +237,8 @@ impl Scrubber {
         }
     }
 
-    /// Keeps what the scheduler reads from a `WANT`; drops its labels, thread, task id, repo and tags.
+    /// Keeps what the scheduler reads from a `WANT`; drops its labels, thread, task id, repo and tags,
+    /// and pseudonymises its group and share.
     fn want(&mut self, want: WantFrame) -> WantFrame {
         let WantFrame {
             want,
@@ -260,6 +262,7 @@ impl Scrubber {
             container_mem_mb,
             container_mem_per_worker_mb,
             unmeasured,
+            share,
             unscoped,
             arrived_ms,
         } = want;
@@ -267,7 +270,7 @@ impl Scrubber {
             want,
             class,
             est_ms,
-            group: self.group(&group),
+            group: self.pseudonym(&group),
             task: String::new(),
             run: String::new(),
             thread: None,
@@ -292,6 +295,8 @@ impl Scrubber {
             container_mem_mb,
             container_mem_per_worker_mb,
             unmeasured,
+            // Pseudonymised as the server's share names are, so a member still matches its share.
+            share: share.map(|s| self.pseudonym(&s)),
             unscoped,
             arrived_ms,
         }
@@ -351,6 +356,9 @@ impl Scrubber {
             conn.user = self.user(conn.user);
         }
         let w = &mut state.world;
+        for share in &mut w.config.shares {
+            share.name = self.pseudonym(&share.name);
+        }
         for t in w.tasks.values_mut() {
             t.user = self.user(t.user);
             t.want = self.want(t.want.clone());

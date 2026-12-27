@@ -121,6 +121,19 @@ slice). Such a task is granted the top of `--cpus` and its declared memory with 
 and its runs never size measured runs (hard limits still apply to `CMD`; see
 [Sizing Tasks](docs/sizing.md#floors-hard-caps-and---unmeasured)).
 
+On a build host where image builds share Docker's embedded builder, give the builder one standing
+booking instead of booking each build's peak. Start the server with `--share docker-build:16G:2`
+(`NAME:MEM:MAX`, in `config.toml`'s `serve` or the unit's `ExecStart`). Then join each build with
+`--share docker-build`. The 16 GB comes off the memory budget once. Each build books only its
+measured `docker` client, and at most 2 builds run at once. A third build waits with reason `share`
+without holding up other work. Hosts without `--share` are unchanged
+([ADR 0005](docs/adr/0005-standing-share-bookings.md)):
+
+```yaml
+  image:
+    command: nicely --cpus 4 --share docker-build -- docker build -t app .
+```
+
 To adopt an existing repository's tasks (mise, Make, moon, `package.json`, or shell scripts) and
 pick flags consistently, see the bundled agent skill
 [skills/configuring-tasks](skills/configuring-tasks/SKILL.md).
@@ -381,13 +394,14 @@ flowchart LR
 | [Telemetry & Replay](docs/analysis.md) | Monthly `events-YYYY-MM.jsonl` field reference, DuckDB queries, and deterministic offline replay (`nicely replay` and `--events`). |
 | [ADR 0001: Pure-step server engine](docs/adr/0001-pure-step-engine.md) | Historical architecture design record for the 0.6.0 engine rewrite and token-ownership model. |
 | [ADR 0003: Shared server through host configuration](docs/adr/0003-shared-server-host-config.md) | How one supervised server governs several users on a shared Linux host, its trust model and its limits. |
+| [ADR 0005: Standing share bookings](docs/adr/0005-standing-share-bookings.md) | One standing memory booking and a concurrency cap for work nicely can't measure per task, such as Docker image builds, and how it meets real free memory. |
 | [Contributing](CONTRIBUTING.md) | Task syntax compatibility rule, cross-version invariants, and test workflow. |
 
 ## Compatibility and threat model
 
 - **Task syntax compatibility.** The task-side syntax (`--cpus`, `--off-cpus`,
   `--mem-per-worker`, `--mem`, `--container-mem`, `--container-mem-per-worker`, `--class`, `--key`,
-  `--unmeasured`, `--`, and `{cpus}`, `{workers}`, `{mem}`) is
+  `--unmeasured`, `--share`, `--`, and `{cpus}`, `{workers}`, `{mem}`) is
   not yet frozen: until a declared stabilisation point, a release may break a line when needed to
   get the API right (listed under **Breaking** in the release notes with the first enforcing
   version). After stabilisation, the syntax is additive-only. See

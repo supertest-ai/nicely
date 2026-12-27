@@ -41,6 +41,10 @@ groups stay equal across segments and across exports from the same host. Without
 can test a guessed name, or uid, against a pseudonym. Two groups are left as they are: `""` (no group) and
 `task-N`, which is the name the engine gives a task's own run.
 
+A share's name (`nicely serve --share NAME:MEM:MAX`) is the other text the scheduler compares, also
+only for equality: the server's share and each task's `--share` must still match. Share names get
+the same pseudonym as a group of the same name would.
+
 Everything else that is free text is emptied or dropped. That covers:
 
 - task and run labels, `thread`, `task_id`, `repo` and `tags`;
