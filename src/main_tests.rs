@@ -149,6 +149,7 @@ impl Harness {
                 container_mem_mb: 0,
                 container_mem_per_worker_mb: 0,
                 unmeasured: false,
+                share: None,
                 unscoped: false,
                 arrived_ms: None,
             })),
@@ -641,6 +642,7 @@ fn easy_respects_priority_classes() {
                     container_mem_mb: 0,
                     container_mem_per_worker_mb: 0,
                     unmeasured: false,
+                    share: None,
                     unscoped: false,
                     arrived_ms: None,
                 })),
@@ -675,6 +677,7 @@ fn easy_respects_priority_classes() {
                     container_mem_mb: 0,
                     container_mem_per_worker_mb: 0,
                     unmeasured: false,
+                    share: None,
                     unscoped: false,
                     arrived_ms: None,
                 })),
@@ -1695,4 +1698,25 @@ fn top_options_parse_once_and_reject_unknown_args() {
     assert!(parse(&["extra"]).is_err());
     assert!(parse(&["--once", "80x24", "extra"]).is_err());
     assert!(parse(&["--help"]).is_err());
+}
+
+#[test]
+fn serve_takes_each_share_as_name_memory_and_members_and_refuses_a_malformed_one() {
+    let parse = |args: &[&str]| cli::ServeOptions::try_parse_from(args).map(|o| o.share);
+    let shares = parse(&["--share", "docker-build:16G:2", "--share", "lint.x_1:512:1"]).unwrap();
+    let got: Vec<_> = (shares.iter())
+        .map(|s| (s.name.as_str(), s.mem_mb, s.max_running))
+        .collect();
+    assert_eq!(got, [("docker-build", 16_384, 2), ("lint.x_1", 512, 1)]);
+    for bad in [
+        "docker-build:16G",
+        "docker-build:16G:2:3",
+        ":16G:2",
+        "a b:16G:2",
+        "docker-build:0:2",
+        "docker-build:lots:2",
+        "docker-build:16G:0",
+    ] {
+        assert!(parse(&["--share", bad]).is_err(), "{bad}");
+    }
 }

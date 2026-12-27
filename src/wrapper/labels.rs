@@ -9,6 +9,21 @@ pub fn task_label(moon_target: Option<&str>, key: Option<&str>, cmd: &[String]) 
     }
 }
 
+/// NICELY_TAGS as sent. Tags only label the record: bad ones are dropped with one warning, never
+/// failing the task.
+pub fn tags() -> String {
+    std::env::var("NICELY_TAGS").map_or_else(
+        |_| String::new(),
+        |raw| match crate::engine::wire::parse_tags(&raw) {
+            Ok(_) => raw,
+            Err(why) => {
+                eprintln!("nicely: ignoring NICELY_TAGS: {why}");
+                String::new()
+            }
+        },
+    )
+}
+
 /// The run: NICELY_LABEL, else the git branch at `cwd`, else the worktree's (or cwd's) name.
 /// Reads .git directly: no git process per task.
 pub fn run_label(over: Option<&str>, cwd: &Path) -> String {

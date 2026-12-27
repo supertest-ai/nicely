@@ -1,8 +1,8 @@
 use super::*;
 use crate::engine::effect::EventRecord;
 use crate::engine::types::{
-    ConnId, LeaseId, OwnerId, PriorityClass, ProcKey, RunId, SchedMode, TRACE_SCHEMA_VERSION,
-    TaskId, UserId,
+    BlockReason, ConnId, LeaseId, OwnerId, PriorityClass, ProcKey, RunId, SchedMode,
+    TRACE_SCHEMA_VERSION, TaskId, UserId,
 };
 use crate::engine::wire::{
     ClientFrame, RawNested, ReqObservation, ServerFrame, WantFrame, WireKind,
@@ -49,6 +49,7 @@ fn want_frame(min: usize, max: usize, class: PriorityClass, peak_mc: Option<u64>
         container_mem_mb: 0,
         container_mem_per_worker_mb: 0,
         unmeasured: false,
+        share: None,
         unscoped: false,
         arrived_ms: None,
     }))
@@ -10493,4 +10494,129 @@ fn a_req_without_its_protocol_is_refused_naming_the_minimum_nicely_run() {
                 && w.contains(&format!("use nicely {min} or later"))),
         "expected a refusal naming nicely {min}, got {effects:?}"
     );
+}
+
+fn docker_build(mem_mb: usize, max_running: usize) -> crate::engine::types::ShareConfig {
+    crate::engine::types::ShareConfig {
+        name: "docker-build".into(),
+        mem_mb,
+        max_running,
+    }
+}
+
+/// A 1-CPU task booking `mem_fixed` MB that joins `share`.
+fn member(share: &str, mem_fixed: usize) -> ClientFrame {
+    let mut f = want_frame_mem(1, 1, PriorityClass::Gate, mem_fixed);
+    if let ClientFrame::Want(w) = &mut f {
+        w.share = Some(share.into());
+    }
+    f
+}
+
+/// Ends `conn`'s task cleanly: DONE, then close.
+fn finish(s: &mut EngineState, seq: &mut u64, conn: ConnId) -> Vec<Effect> {
+    let frame = ClientFrame::Done;
+    send(s, seq, WireKind::Frame { conn, frame });
+    send(s, seq, WireKind::ConnClosed { conn })
+}
+
+#[test]
+fn shares_that_repeat_a_name_or_leave_no_budget_are_refused() {
+    let mut cfg = EngineConfig::new(8, 24_000);
+    assert!(cfg.book_shares(vec![docker_build(1_000, 1); 2]).is_err());
+    assert!(cfg.book_shares(vec![docker_build(24_000, 1)]).is_err());
+    assert_eq!(cfg.mem_budget_mb, 24_000, "a refused share books nothing");
+}
+
+#[test]
+fn a_share_books_its_memory_once_and_real_use_inside_it_is_not_counted_again() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 24_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.book_shares(vec![docker_build(16_000, 2)]).unwrap();
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Members book only their own client beside the share.
+        for conn in [ConnId(1), ConnId(2)] {
+            let e = request(&mut s, &mut seq, conn, None, member("docker-build", 200));
+            assert_eq!(granted_conns(&e), vec![conn], "{sched:?}");
+        }
+        let e = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 5_000),
+        );
+        assert_eq!(granted_conns(&e), vec![ConnId(3)], "{sched:?}");
+        // The share holds its memory whether or not the builds use it: 16000 + 400 + 5000 + 5000
+        // is past the 24000 MB budget, though the machine reports all of it available.
+        let e = request(
+            &mut s,
+            &mut seq,
+            ConnId(4),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 5_000),
+        );
+        assert!(granted_conns(&e).is_empty(), "{sched:?}: {e:?}");
+
+        // The builds now really use the share's memory, so the machine reports 8000 MB available.
+        // The budget already counted that memory and doesn't count it again: once the 5000 MB
+        // task ends, the waiting 5000 MB task fits under both the budget and available memory.
+        sample_mem(&mut s, &mut seq, 8_000, false, vec![]);
+        let e = finish(&mut s, &mut seq, ConnId(3));
+        assert_eq!(granted_conns(&e), vec![ConnId(4)], "{sched:?}: {e:?}");
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn a_full_share_holds_its_next_member_until_one_ends_without_holding_other_work() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 24_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.book_shares(vec![docker_build(4_000, 2)]).unwrap();
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        for conn in [ConnId(1), ConnId(2)] {
+            let e = request(&mut s, &mut seq, conn, None, member("docker-build", 200));
+            assert_eq!(granted_conns(&e), vec![conn], "{sched:?}");
+        }
+        for conn in [ConnId(3), ConnId(4)] {
+            let e = request(&mut s, &mut seq, conn, None, member("docker-build", 200));
+            assert!(granted_conns(&e).is_empty(), "{sched:?}: {e:?}");
+        }
+        let held = s
+            .world
+            .tasks
+            .values()
+            .find(|t| t.conn == ConnId(3))
+            .unwrap();
+        assert_eq!(
+            held.last_blocked.as_ref().map(|b| b.0),
+            Some(BlockReason::Share)
+        );
+
+        // Work behind the held members runs: a task outside any share, and one naming a share
+        // this server doesn't have, which is an ordinary task.
+        let e = request(
+            &mut s,
+            &mut seq,
+            ConnId(5),
+            None,
+            want_frame(1, 1, PriorityClass::Gate, None),
+        );
+        assert_eq!(granted_conns(&e), vec![ConnId(5)], "{sched:?}");
+        let e = request(&mut s, &mut seq, ConnId(6), None, member("unknown", 200));
+        assert_eq!(granted_conns(&e), vec![ConnId(6)], "{sched:?}");
+
+        // A freed slot goes to the member that waited longest.
+        let e = finish(&mut s, &mut seq, ConnId(1));
+        assert_eq!(granted_conns(&e), vec![ConnId(3)], "{sched:?}: {e:?}");
+        s.world.check_invariants().unwrap();
+    }
 }
