@@ -497,6 +497,7 @@ mod tests {
             container_mem_mb: 0,
             container_mem_per_worker_mb: 0,
             unmeasured: false,
+            share: Some(format!("{project}-builds")),
             unscoped: false,
             arrived_ms: None,
         }))
@@ -593,11 +594,18 @@ mod tests {
     }
 
     /// Two projects' private data in every free field, some of it already in the checkpoint's
-    /// state: task A1 of group A runs while B1 waits, then A2 joins group A. Groups schedule by
+    /// state, including a share named after a project that group A's tasks join: task A1 of group A runs while B1 waits, then A2 joins group A. Groups schedule by
     /// their first arrival, so A2 must still go before B1 after the export renames the groups.
     fn record_segment(dir: &Path) -> PathBuf {
+        let mut config = EngineConfig::new(2, 8000);
+        let builds = crate::engine::types::ShareConfig {
+            name: "globex-builds".into(),
+            mem_mb: 1000,
+            max_running: 1,
+        };
+        config.book_shares(vec![builds]).unwrap();
         let mut host = Host {
-            state: EngineState::new(EngineConfig::new(2, 8000), START_WALL),
+            state: EngineState::new(config, START_WALL),
             writer: None,
             seq: 0,
             batch: 0,

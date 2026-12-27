@@ -1,8 +1,8 @@
 //! The privacy boundary for exporting input logs (docs/replay-export.md).
 //!
 //! Every exported record is rebuilt field by field from the typed wire and engine values. The
-//! only string the scheduler compares, a run's group, becomes a pseudonym keyed by this host's
-//! export key, and so does every uid; every other free string is emptied or checked against its known format. [`guard`]
+//! strings the scheduler compares, a run's group and a share's name, become pseudonyms keyed by
+//! this host's export key, and so does every uid; every other free string is emptied or checked against its known format. [`guard`]
 //! then probes the rebuilt record through its own type and refuses any string that could still
 //! carry arbitrary text, so a field added later fails closed until it is classified here.
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -236,7 +236,8 @@ impl Scrubber {
         }
     }
 
-    /// Keeps what the scheduler reads from a `WANT`; drops its labels, thread, task id, repo and tags.
+    /// Keeps what the scheduler reads from a `WANT`; drops its labels, thread, task id, repo and tags,
+    /// and pseudonymises its group and share.
     fn want(&mut self, want: WantFrame) -> WantFrame {
         let WantFrame {
             want,
@@ -260,6 +261,7 @@ impl Scrubber {
             container_mem_mb,
             container_mem_per_worker_mb,
             unmeasured,
+            share,
             unscoped,
             arrived_ms,
         } = want;
@@ -292,6 +294,8 @@ impl Scrubber {
             container_mem_mb,
             container_mem_per_worker_mb,
             unmeasured,
+            // Pseudonymised like the server's share names, so a member still matches its share.
+            share: share.map(|s| self.group(&s)),
             unscoped,
             arrived_ms,
         }
@@ -345,6 +349,9 @@ impl Scrubber {
             conn.user = self.user(conn.user);
         }
         let w = &mut state.world;
+        for share in &mut w.config.shares {
+            share.name = self.group(&share.name);
+        }
         for t in w.tasks.values_mut() {
             t.user = self.user(t.user);
             t.want = self.want(t.want.clone());
