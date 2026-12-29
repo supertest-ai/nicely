@@ -1165,10 +1165,10 @@ fn recorded_line_sets_client_only_iff_recorded_peak_excludes_containers() {
         std::fs::read_to_string(&file).unwrap()
     };
 
-    for (container_mem_mb, cmem_host_mb) in [(8704, 8704), (8704, 0), (0, 0)] {
+    for (declared_container_mb, host_container_mb) in [(8704, 8704), (8704, 0), (0, 0)] {
         let mb = history_peak_mb(
             true,
-            cmem_host_mb,
+            host_container_mb,
             slice_peak,
             command_scope_peak,
             false,
@@ -1177,26 +1177,34 @@ fn recorded_line_sets_client_only_iff_recorded_peak_excludes_containers() {
         );
         let line = record_line(
             mb,
-            history_client_only(true, container_mem_mb > 0, cmem_host_mb),
+            history_client_only(true, declared_container_mb > 0, host_container_mb),
         );
         assert_eq!(
             line.split_whitespace().last() == Some("client_only"),
             mb == command_scope_peak,
-            "sliced container_mem_mb={container_mem_mb} cmem_host_mb={cmem_host_mb} line={line:?}"
+            "sliced declared_container_mb={declared_container_mb} host_container_mb={host_container_mb} line={line:?}"
         );
     }
 
-    for (container_mem_mb, cmem_host_mb) in [(200, 200), (200, 0), (0, 0)] {
-        let mb = history_peak_mb(false, cmem_host_mb, process_tree_peak, 0, false, 1000, 300);
+    for (declared_container_mb, host_container_mb) in [(200, 200), (200, 0), (0, 0)] {
+        let mb = history_peak_mb(
+            false,
+            host_container_mb,
+            process_tree_peak,
+            0,
+            false,
+            1000,
+            300,
+        );
         assert_eq!(mb, process_tree_peak);
         let line = record_line(
             mb,
-            history_client_only(false, container_mem_mb > 0, cmem_host_mb),
+            history_client_only(false, declared_container_mb > 0, host_container_mb),
         );
         assert_eq!(
             line.split_whitespace().last() == Some("client_only"),
-            container_mem_mb > 0,
-            "unsliced container_mem_mb={container_mem_mb} cmem_host_mb={cmem_host_mb} line={line:?}"
+            declared_container_mb > 0,
+            "unsliced declared_container_mb={declared_container_mb} host_container_mb={host_container_mb} line={line:?}"
         );
     }
 }

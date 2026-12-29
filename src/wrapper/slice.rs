@@ -83,8 +83,8 @@ impl Drop for SliceLock {
 pub(crate) const GATE_ARG: &str = "__gate";
 
 pub(super) struct Gate {
-    ours: UnixStream,
-    theirs: UnixStream,
+    wrapper_end: UnixStream,
+    launcher_end: UnixStream,
 }
 
 impl Gate {
@@ -93,8 +93,11 @@ impl Gate {
         if std::env::var_os("NICELY_TEST_GATE_FAIL").is_some() {
             return Err(io::Error::other("NICELY_TEST_GATE_FAIL"));
         }
-        let (ours, theirs) = UnixStream::pair()?;
-        Ok(Gate { ours, theirs })
+        let (wrapper_end, launcher_end) = UnixStream::pair()?;
+        Ok(Gate {
+            wrapper_end,
+            launcher_end,
+        })
     }
 
     // Constraint: /proc/<pid>/exe opens this process's loaded image even after an upgrade
@@ -103,14 +106,14 @@ impl Gate {
         vec![
             format!("/proc/{}/exe", std::process::id()),
             GATE_ARG.to_string(),
-            self.theirs.as_raw_fd().to_string(),
+            self.launcher_end.as_raw_fd().to_string(),
         ]
     }
 
     // Constraint: only the launcher inherits this end because Rust opens every descriptor
     // close-on-exec.
     pub(super) fn pass_to(&self, c: &mut Command) {
-        let fd = self.theirs.as_raw_fd();
+        let fd = self.launcher_end.as_raw_fd();
         unsafe {
             c.pre_exec(move || {
                 if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
@@ -123,8 +126,8 @@ impl Gate {
 
     // Constraint: one byte into an empty socket buffer never blocks.
     pub(super) fn open(self) {
-        drop(self.theirs);
-        let _ = (&self.ours).write_all(b"g");
+        drop(self.launcher_end);
+        let _ = (&self.wrapper_end).write_all(b"g");
     }
 }
 
@@ -422,7 +425,7 @@ mod tests {
     #[test]
     fn opening_the_gate_never_waits_on_the_launcher() {
         let gate = Gate::new().unwrap();
-        let mut launcher = gate.theirs.try_clone().unwrap();
+        let mut launcher = gate.launcher_end.try_clone().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             gate.open();

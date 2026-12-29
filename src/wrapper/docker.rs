@@ -142,6 +142,11 @@ impl Location {
     }
 }
 
+pub(super) struct MemoryPeaks {
+    pub reported: u64,
+    pub history: u64,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Usage {
     pub docker: bool,
@@ -164,15 +169,18 @@ impl Usage {
         &self,
         host: u64,
         simultaneous: u64,
-        vm: bool,
-        separate: bool,
-    ) -> (u64, u64) {
-        let total = if vm {
+        in_vm: bool,
+        history_host_only: bool,
+    ) -> MemoryPeaks {
+        let total = if in_vm {
             host
         } else {
             host.max(simultaneous).max(self.extra_peak_mb)
         };
-        (total, if separate { host } else { total })
+        MemoryPeaks {
+            reported: total,
+            history: if history_host_only { host } else { total },
+        }
     }
 }
 
@@ -243,7 +251,10 @@ impl Meter {
 
 pub(super) fn want_key(docker: Option<&Docker>) -> String {
     docker.map_or_else(String::new, |d| {
-        format!(" docker={},{}", d.declared.0, d.declared.1)
+        format!(
+            " docker={},{}",
+            d.declared.fixed_mb, d.declared.per_worker_mb
+        )
     })
 }
 
@@ -263,10 +274,16 @@ pub(super) fn finish(usage: Option<Arc<Mutex<Usage>>>) -> Usage {
     }
 }
 
+#[derive(Default)]
+struct DeclaredContainerMem {
+    fixed_mb: usize,
+    per_worker_mb: usize,
+}
+
 pub(super) struct Docker {
     engine: Engine,
     vm_budget: Option<usize>,
-    declared: (usize, usize),
+    declared: DeclaredContainerMem,
 }
 
 impl Docker {
@@ -284,7 +301,10 @@ impl Docker {
             eprintln!("nicely: --docker requires a reachable local Linux Docker Engine socket");
             return Err(super::EXIT_UNAVAILABLE);
         };
-        engine.declared = (fixed, per);
+        engine.declared = DeclaredContainerMem {
+            fixed_mb: fixed,
+            per_worker_mb: per,
+        };
         let (fixed, per) = engine.booking(history, range, fixed, per);
         Ok((Some(engine), fixed, per))
     }
@@ -314,7 +334,7 @@ impl Docker {
         Some(Self {
             engine,
             vm_budget,
-            declared: (0, 0),
+            declared: DeclaredContainerMem::default(),
         })
     }
 
@@ -429,7 +449,7 @@ mod tests {
         let docker = Docker {
             engine: Engine(PathBuf::new()),
             vm_budget: Some(3000),
-            declared: (0, 0),
+            declared: DeclaredContainerMem::default(),
         };
         let mut want = Want {
             cpu_min: 1,
@@ -463,7 +483,7 @@ mod tests {
         let docker = Docker {
             engine: Engine(PathBuf::new()),
             vm_budget: Some(3000),
-            declared: (0, 0),
+            declared: DeclaredContainerMem::default(),
         };
         let alone = |budget_mb| OversizeKind::ContainerVm {
             asked_mb: 5000,

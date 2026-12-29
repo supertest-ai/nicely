@@ -308,14 +308,14 @@ impl PendingSignals {
                         let sig = buf[0] as i32;
                         let from = i32::from_ne_bytes([buf[1], buf[2], buf[3], buf[4]]);
                         #[cfg(target_os = "linux")]
-                        let kernel_gen = from != 0;
+                        let from_terminal = from != 0;
                         #[cfg(target_os = "macos")]
-                        let kernel_gen = raised_by_terminal(from, in_terminal_foreground());
+                        let from_terminal = raised_by_terminal(from, in_terminal_foreground());
                         told.store(true, Ordering::Relaxed);
                         fwd.store(sig, Ordering::Relaxed);
                         // Constraint: the terminal sends Ctrl-C and Ctrl-\ to its whole foreground
                         // group, so a CMD sharing that group already has them.
-                        if kernel_gen && matches!(sig, libc::SIGINT | libc::SIGQUIT) {
+                        if from_terminal && matches!(sig, libc::SIGINT | libc::SIGQUIT) {
                             continue;
                         }
                         let send_cont = matches!(sig, libc::SIGTERM | libc::SIGHUP);

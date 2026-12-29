@@ -246,14 +246,14 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         return usage();
     };
     let required_ver = options.required_server_version();
+    // Constraint: the class never changes OS priority: on a saturated Mac a background-QoS
+    // task starves outright.
     let cls = options
         .class
         .unwrap_or_else(|| std::env::var("NICELY_CLASS").unwrap_or_else(|_| "background".into()));
     if class(&cls).is_none() {
         return usage();
     }
-    // Constraint: the class never changes OS priority: on a saturated Mac a background-QoS
-    // task starves outright.
     let machine_cpus = crate::machine::from_env()
         .ok()
         .flatten()
@@ -344,7 +344,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             return 70;
         }
     }
-    // Constraint: set_var and remove_var are sound only while no other thread runs.
     let mut handed = std::env::var_os("NICELY_HANDOFF").map(|v| v.to_string_lossy().into_owned());
     unsafe { std::env::remove_var("NICELY_HANDOFF") };
     let handed_arrival_ms = std::env::var("NICELY_REQUEUE")
@@ -824,16 +823,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             peak.max(cap as u64)
         ));
     }
-    let (reported_peak, history_peak) = docker_summary.memory_peaks(
+    let peaks = docker_summary.memory_peaks(
         peak,
         stats.combined_peak.load(Relaxed),
         cmem_vm_mb > 0,
         separate_container_booking,
     );
     let reported_peak = if killed {
-        reported_peak.max(cap as u64)
+        peaks.reported.max(cap as u64)
     } else {
-        reported_peak
+        peaks.reported
     };
     let scope_peak_mb = stats.scope_peak.load(Relaxed);
     let container_peak_mb =
@@ -851,7 +850,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         sliced,
         &grant_reply,
         declared_cmem_at_grant,
-        history_peak,
+        peaks.history,
         scope_peak_mb,
         killed,
         cap,
@@ -1821,7 +1820,7 @@ fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
             .is_ok_and(|s| s.success())
     };
     // Constraint: until the start job ends, the slice may have no cgroup.
-    let started = || {
+    let wait_for_start_job = || {
         systemctl()
             .args(["start", name])
             .stdout(std::process::Stdio::null())
@@ -1829,7 +1828,7 @@ fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
             .status()
             .is_ok_and(|s| s.success())
     };
-    on_path("busctl") && start() && started()
+    on_path("busctl") && start() && wait_for_start_job()
 }
 
 pub(super) fn stop_slice(name: &str) -> bool {
