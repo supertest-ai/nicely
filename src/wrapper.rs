@@ -1381,6 +1381,9 @@ fn spawn_and_wait(
             match server.try_wait() {
                 Ok(Some(st)) => {
                     let code = st.code();
+                    // Constraint: the binary started may be another nicely version. It exits 75 when
+                    // another server holds the lock and 0 when it daemonizes; either way a server
+                    // comes up on the socket.
                     if code == Some(75) || code == Some(0) {
                         exited_code = code;
                     } else {
@@ -1828,6 +1831,8 @@ fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
             .status()
             .is_ok_and(|s| s.success())
     };
+    // Constraint: systemd refuses StartTransientUnit for a name already loaded, so a failed start
+    // may mean a dead wrapper's slice, which the server reaps: never stop it here.
     on_path("busctl") && start() && wait_for_start_job()
 }
 

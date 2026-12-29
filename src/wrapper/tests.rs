@@ -3251,3 +3251,45 @@ fn a_wider_kept_fit_wins_over_a_narrower_ring_fit() {
         assert!(pool::mem_for(&want, r.workers) >= need, "{r:?}: {want:?}");
     }
 }
+
+#[test]
+fn a_nested_request_over_the_parents_client_memory_runs_unmetered_whatever_its_container_memory() {
+    let (mut child, conn) = UnixStream::pair().unwrap();
+    let st = Arc::new((
+        Mutex::new(Nested {
+            free_cpu: 2,
+            free_mem: 100,
+            free_cmem: 1000,
+            queue: VecDeque::new(),
+            next: 0,
+            open: 0,
+        }),
+        Condvar::new(),
+    ));
+    let up = Up {
+        stream: Arc::new(Mutex::new(None)),
+        parent: String::new(),
+    };
+    thread::spawn(move || nested(conn, &st, Grant { cpus: 2, mem: 100 }, 1000, &up));
+    writeln!(child, "WANT 1 2 0 500 background 0 g").unwrap();
+    child
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(&child).read_line(&mut line).unwrap();
+    assert!(line.starts_with("GRANT "), "{line:?}");
+}
+
+#[test]
+fn editing_the_users_mise_config_changes_the_lookup_fingerprint() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".tool-versions");
+    std::fs::write(&config, "nicely 0.1.0\n").unwrap();
+    let file = std::fs::File::options().write(true).open(&config).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000))
+        .unwrap();
+    let before = mise_env_fingerprint(home.path());
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(2_000_000))
+        .unwrap();
+    assert_ne!(mise_env_fingerprint(home.path()), before);
+}
