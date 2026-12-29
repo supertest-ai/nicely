@@ -1,6 +1,3 @@
-//! Kill handles (ADR 0002 §4): a wrapper passes its slice's `cgroup.kill` descriptor over
-//! `SCM_RIGHTS`; the server checks it using only the descriptor, keeps it, and writes `1` through
-//! it when the task's connection closes while the slice is populated.
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -8,14 +5,11 @@ use std::time::Duration;
 
 use crate::engine::types::UserId;
 
-/// A validated kill handle: the slice's `cgroup.kill`, opened by its owner, and the slice's
-/// directory as the descriptor resolved.
 pub(crate) struct KillHandle {
     kill: OwnedFd,
     pub(crate) dir: PathBuf,
 }
 
-/// True for a task slice's name as a wrapper makes it: `nicely_<host pid>.slice`.
 fn is_task_slice_name(slice: &str) -> bool {
     slice
         .strip_prefix("nicely_")
@@ -23,8 +17,6 @@ fn is_task_slice_name(slice: &str) -> bool {
         .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The one path a kill handle for `slice` may resolve to, under the cgroup v2 mount `root`: the
-/// slice of that name under the user's own systemd manager.
 fn expected_kill_path(root: &Path, user: UserId, slice: &str) -> PathBuf {
     let uid = user.0;
     root.join("user.slice")
@@ -34,7 +26,6 @@ fn expected_kill_path(root: &Path, user: UserId, slice: &str) -> PathBuf {
         .join("cgroup.kill")
 }
 
-/// What the descriptor says of itself, read from the kernel.
 #[derive(Debug)]
 struct FdFacts {
     cgroup2: bool,
@@ -43,7 +34,6 @@ struct FdFacts {
     resolved: PathBuf,
 }
 
-/// Checks a descriptor's own facts against the peer that sent it and the slice it named.
 fn check(
     facts: &FdFacts,
     root: &Path,
@@ -103,9 +93,6 @@ fn fd_facts(_fd: &OwnedFd) -> io::Result<FdFacts> {
     Err(io::Error::other("kill handles need Linux cgroup v2"))
 }
 
-/// Validates `fd` as `slice`'s kill handle for the peer `user`/`peer_pid`, from the descriptor
-/// alone: never `/proc/<pid>/cgroup`, since neither the wrapper nor yet its command is in the
-/// slice. A refused descriptor is closed.
 pub(crate) fn validate(
     fd: OwnedFd,
     user: Option<UserId>,
@@ -120,18 +107,16 @@ pub(crate) fn validate(
     Ok(KillHandle { kill: fd, dir })
 }
 
-/// How long to wait before trying a slice again after an error that isn't its removal.
 const RETRY: Duration = Duration::from_secs(1);
 
-/// The cgroup is gone: its directory was removed (`ENOENT` on open, `ENODEV` through an open
-/// descriptor).
+// Constraint: a removed cgroup fails with ENOENT on open and ENODEV through a descriptor opened
+// before.
 fn gone(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENODEV)
 }
 
-/// Whether the cgroup still has processes, read through `events`, its open `cgroup.events`.
-/// Reading through the polled descriptor also acknowledges its notification. A removed cgroup
-/// reads as empty; any other error is returned, because it says nothing about the slice.
+// Constraint: reading cgroup.events through the polled descriptor also acknowledges its
+// notification.
 fn populated(events: &std::fs::File) -> io::Result<bool> {
     use std::os::unix::fs::FileExt;
     let mut buf = [0u8; 512];
@@ -144,10 +129,6 @@ fn populated(events: &std::fs::File) -> io::Result<bool> {
     }
 }
 
-/// Kills everything in the handle's slice (`cgroup.kill`, SIGKILL to every process in it) when it
-/// is populated, then returns once it is empty or gone: only then may its charge go. An error
-/// that doesn't show the slice gone is reported to `warn` (the first one only) and the whole
-/// step tried again, so the charge stays held rather than going to a slice nobody checked.
 pub(crate) fn kill_and_wait(handle: KillHandle, mut warn: impl FnMut(&io::Error)) {
     let mut warned = false;
     while let Err(e) = kill_until_empty(&handle) {
@@ -179,7 +160,8 @@ fn kill_until_empty(handle: &KillHandle) -> io::Result<()> {
         }
         return Err(e);
     }
-    // Woken by the kernel's notification on `cgroup.events`; the timeout bounds a missed one.
+    // Constraint: the kernel raises POLLPRI on cgroup.events when it changes; the timeout bounds a
+    // missed notification.
     while populated(&events)? {
         let mut pfd = libc::pollfd {
             fd: events.as_raw_fd(),
@@ -219,15 +201,12 @@ mod tests {
 
         let refused =
             |f: FdFacts, pid: i32, slice: &str| check(&f, root, alice, pid, slice).is_err();
-        // Another user's slice, even one alice could name.
         assert!(refused(
             facts(&path(1002, "nicely_42.slice"), 1001),
             42,
             "nicely_42.slice"
         ));
-        // A file another user owns.
         assert!(refused(facts(&good, 1002), 42, "nicely_42.slice"));
-        // Another slice than the one named, or a cgroup nested in it.
         assert!(refused(
             facts(&path(1001, "nicely_43.slice"), 1001),
             42,
@@ -237,7 +216,6 @@ mod tests {
             "user.slice/user-1001.slice/user@1001.service/nicely_42.slice/x.scope/cgroup.kill",
         );
         assert!(refused(facts(&nested, 1001), 42, "nicely_42.slice"));
-        // Not the wrapper's own slice, or not a task slice's name at all.
         assert!(refused(
             facts(&path(1001, "nicely_43.slice"), 1001),
             42,
@@ -252,7 +230,6 @@ mod tests {
             42,
             "../../user-1002.slice/user@1002.service/nicely_42.slice"
         ));
-        // Not a cgroup v2 file, or read-only.
         let mut f = facts(&good, 1001);
         f.cgroup2 = false;
         assert!(refused(f, 42, "nicely_42.slice"));
@@ -269,7 +246,6 @@ mod tests {
         assert!(validate(file, Some(me), Some(pid), &format!("nicely_{pid}.slice")).is_err());
     }
 
-    /// A handle on `dir` whose kill file is `dir/cgroup.kill`, so a test can see what was written.
     fn handle_on(dir: &Path) -> KillHandle {
         std::fs::create_dir_all(dir).unwrap();
         let kill = std::fs::File::create(dir.join("cgroup.kill")).unwrap();
@@ -291,7 +267,6 @@ mod tests {
         let empty_handle = handle_on(&empty);
         std::fs::write(empty.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
         let gone_handle = handle_on(&gone);
-        // Returns at once: neither waits on, or kills, a slice that has nothing in it.
         kill_and_wait(empty_handle, |e| panic!("{e}"));
         kill_and_wait(gone_handle, |e| panic!("{e}"));
         assert!(!killed(&empty) && !killed(&gone));
@@ -320,7 +295,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let slice = dir.path().to_path_buf();
         let handle = handle_on(&slice);
-        // A directory in place of the events file: open works, reading fails (EISDIR).
         std::fs::create_dir(slice.join("cgroup.events")).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let t = std::thread::spawn(move || {

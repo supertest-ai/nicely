@@ -1,8 +1,3 @@
-//! Thin imperative shell around the pure-step engine (ADR 0001 §2, §5, §6).
-//!
-//! Owns OS sockets, `Door`/`Live`, serialized FIFO workers, dedicated OS sampler thread,
-//! per-instance `inputs-*.jsonl` logging, monthly
-//! `events-YYYY-MM.jsonl` persistence, and signal handling. Contains zero scheduling logic.
 pub mod fifo;
 pub mod http_status;
 mod kill_handle;
@@ -42,10 +37,8 @@ const MAX_BATCH: usize = 64;
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const RECENT_EVENTS_CAP: usize = 20;
 
-/// Error returned by `runtime::serve`.
 #[derive(Debug)]
 pub enum ServeError {
-    /// Another server already holds `<sock>.lock` (exit 75).
     AlreadyRunning(String),
     Io(io::Error),
 }
@@ -90,7 +83,6 @@ struct SampleJob {
     task_cgroups: Vec<(crate::engine::types::OwnerId, String)>,
 }
 
-/// Validated kill handles, by the task connection that passed them (ADR 0002 §4).
 type KillHandles = Arc<Mutex<HashMap<ConnId, kill_handle::KillHandle>>>;
 
 fn now_wall_ms() -> u64 {
@@ -99,7 +91,6 @@ fn now_wall_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Runs the nicely server event loop on `sock`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn serve(
     config: EngineConfig,
@@ -120,7 +111,6 @@ pub(crate) fn serve(
         std::fs::create_dir_all(parent)?;
     }
 
-    // One server per socket: exclusive non-blocking flock held for life.
     let mut lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -151,7 +141,6 @@ pub(crate) fn serve(
 
     let (tx, rx) = mpsc::channel::<RuntimeMsg>();
 
-    // Wire-only bridge for handlers (FIFO, sampler, kill) that only emit `WireKind`.
     let (wire_tx, wire_rx) = mpsc::channel::<WireKind>();
     let kill_handles: KillHandles = Arc::default();
     {
@@ -165,7 +154,6 @@ pub(crate) fn serve(
         });
     }
 
-    // 1 s ticker thread.
     {
         let wire_tx = wire_tx.clone();
         let sock = sock.clone();
@@ -184,7 +172,6 @@ pub(crate) fn serve(
         });
     }
 
-    // Dedicated sampler worker thread.
     let (sample_tx, sample_rx) = mpsc::channel::<SamplerMsg>();
     {
         let wire_tx = wire_tx.clone();
@@ -220,7 +207,6 @@ pub(crate) fn serve(
         });
     }
 
-    // Signal thread for SIGTERM / SIGINT / SIGHUP.
     {
         let wire_tx = wire_tx.clone();
         let mut signals =
@@ -247,8 +233,6 @@ pub(crate) fn serve(
     }) {
         None => None,
         Some(Ok(server)) => Some(server),
-        // A supervisor asked for the endpoint, so it must notice its loss; anywhere else,
-        // governing without it beats leaving every caller ungoverned.
         Some(Err(e)) if state.world.config.supervised => return Err(e.into()),
         Some(Err(e)) => {
             eprintln!("nicely: warning: {e}; serving without HTTP status");
@@ -257,7 +241,8 @@ pub(crate) fn serve(
         }
     };
 
-    // A successful connect must already have an identity for cross-version handoff.
+    // Constraint: clients of any nicely version read the identity file as soon as connect succeeds,
+    // so it is written before the socket binds.
     let identity = identity::mine(&sock, state.world.config.supervised)?;
     let door = match identity::write(&identity).and_then(|()| Door::bind(&sock)) {
         Ok(door) => door,
@@ -272,7 +257,6 @@ pub(crate) fn serve(
         .as_ref()
         .map(|s| format!(", status http http://{}/v1/status", s.bound_addr()))
         .unwrap_or_default();
-    // The process's own `serve` argv: what the operator or autostart actually passed.
     let argv = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
     let args_source = state
         .world
@@ -291,8 +275,6 @@ pub(crate) fn serve(
     );
 
     let received_fifos = fifo::ReceivedFifos::default();
-    // Acceptor thread: sends `Opened` BEFORE spawning `client_thread` so connection registration
-    // strictly precedes any client frame on the same `ConnId`.
     {
         let received_fifos = received_fifos.clone();
         let tx = tx.clone();
@@ -353,12 +335,9 @@ pub(crate) fn serve(
     let mut recent_events: VecDeque<String> = VecDeque::with_capacity(RECENT_EVENTS_CAP);
     let mut seq = 0u64;
     let mut batch_id = 0u64;
-    // Retained open through process exit on a successful atomic `Leave`.
     let mut _held_start_lock: Option<File> = None;
     let mut left_via_effect = false;
 
-    // Emit initial `server_start` record via an empty initial batch or on first step; emitting
-    // `Tick`-less startup ensures `events-YYYY-MM.jsonl` records server_start immediately.
     loop {
         let first = match rx.recv() {
             Ok(msg) => msg,
@@ -621,8 +600,8 @@ pub(crate) fn serve(
         }
 
         if state.world.lifecycle == ServerLifecycle::Exited {
-            // A wrapper waiting on `<sock>.start` spawns a replacement as soon as it gets it, so
-            // the port must already be free by then (#124).
+            // Constraint: a wrapper waiting on `<sock>.start` spawns a replacement server as soon
+            // as it gets it, so the status port must already be free by then.
             drop(status_http_server);
             exit_cleanup(&sock, lock, _held_start_lock, left_via_effect);
             return Ok(());
@@ -650,7 +629,8 @@ fn send_frame(conns: &mut HashMap<ConnId, UnixStream>, conn: ConnId, frame: Serv
         }
     }
     if !remaining.is_empty() {
-        // Wakes the reader, which reports EOF through the normal connection path.
+        // Constraint: shutdown wakes the blocked reader with EOF, which it reports through the
+        // normal connection path.
         let _ = stream.shutdown(Shutdown::Both);
         conns.remove(&conn);
     }
@@ -668,7 +648,8 @@ fn client_reader_thread(
     kill_handles: KillHandles,
 ) {
     let mut live = Some(live);
-    // Read while the client surely lives, for its PGID report.
+    // Constraint: /proc/<pid> goes when the client exits, so its pid namespace depth is read while
+    // it surely lives.
     let peer_depth = peer.and_then(|p| sampler::pid_ns_depth(p.pid));
     let mut reader = FdLines::new(stream);
     while let Some(line) = reader.next_line() {
@@ -681,9 +662,9 @@ fn client_reader_thread(
             leader_start_time,
         } = frame
         {
-            // The client's numbers may be another pid namespace's: only a group led by its own
-            // child, found from the kernel, is kept, under its host pid and start time. Any other
-            // is dropped, never signalled.
+            // Constraint: a client in another pid namespace reports that namespace's pids, so only
+            // a group led by its own child, found from the kernel, is kept under its host pid and
+            // start time; any other is dropped, never signalled.
             let leader = peer.and_then(|p| {
                 sampler::own_child_group_leader(p, peer_depth, pgid, leader_start_time)
             });
@@ -695,8 +676,6 @@ fn client_reader_thread(
                 None => ClientFrame::Unknown,
             };
         }
-        // A descriptor is kept only as a REQ's jobserver FIFO or a KILL_HANDLE's slice kill
-        // file; any other is closed here.
         let fds = reader.take_fds();
         if matches!(frame, ClientFrame::Req(_)) {
             let checked = match fds.as_slice() {
@@ -714,7 +693,6 @@ fn client_reader_thread(
                 }
             }
         } else if let ClientFrame::KillHandle { slice, .. } = &frame {
-            // Checked from the descriptor alone, and kept here: only the outcome is a frame.
             let checked = match <[_; 1]>::try_from(fds) {
                 Ok([fd]) => kill_handle::validate(fd, user, peer.map(|p| p.pid), slice),
                 Err(fds) => Err(format!(
@@ -742,7 +720,6 @@ fn client_reader_thread(
             };
         }
         if frame.spares_idle() {
-            // Watchers and SHUTDOWN_IF_IDLE callers do not keep an idle server alive.
             live.take();
         }
         if wire_tx.send(WireKind::Frame { conn, frame }).is_err() {
@@ -767,11 +744,9 @@ fn append_event_record(dir: &Path, record: &EventRecord) {
     });
 }
 
-/// Safely signals `pgid` with `SIGTERM` followed by `SIGCONT` (so stopped processes wake and
-/// handle `SIGTERM`), validating the `leader` `ProcKey` to prevent killing a recycled PID; refuses
-/// without one.
 fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
-    // Only a group whose leader's start time is known: a bare number may be another's group.
+    // Constraint: a bare pgid may name a recycled group, so only one whose leader's start time
+    // matches is signalled.
     let Some(expected) = leader.filter(|l| pgid > 0 && l.pid == pgid) else {
         return false;
     };
@@ -780,7 +755,8 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        // Linux 6.9+ race-free `pidfd_send_signal(PIDFD_SIGNAL_PROCESS_GROUP)` with fallback.
+        // Constraint: PIDFD_SIGNAL_PROCESS_GROUP needs Linux 6.9; older kernels fail with EINVAL or
+        // ENOSYS and fall back to killpg.
         let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pgid as libc::c_int, 0u32) };
         if pidfd >= 0 {
             let ok = sampler::proc_key_of(expected.pid).map(|k| k.start_time)
@@ -796,7 +772,8 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
                     )
                 };
                 if rc == 0 {
-                    // Wake stopped group members so queued SIGTERM is delivered immediately.
+                    // Constraint: stopped group members act on the queued SIGTERM only after
+                    // SIGCONT.
                     let _ = unsafe {
                         libc::syscall(
                             libc::SYS_pidfd_send_signal,
@@ -810,7 +787,7 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
                 } else {
                     let err = io::Error::last_os_error().raw_os_error();
                     if matches!(err, Some(libc::EINVAL) | Some(libc::ENOSYS)) {
-                        None // older kernel: fall back to killpg
+                        None
                     } else {
                         Some(false)
                     }
@@ -831,12 +808,11 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
     ok
 }
 
-/// Every exit's last step: gives up the socket (unless a `Leave` already did), the identity file,
-/// then `<sock>.lock` and last `start`, so a wrapper that gets `<sock>.start` finds the lock free.
-/// An exit that didn't `Leave` waits for `<sock>.start` first, as `Leave` does (#259). Dropping the
-/// lock before the socket instead would let a replacement bind, then lose its socket to us.
+// Constraint: wrappers of any nicely version wait on `<sock>.start` and then expect `<sock>.lock`
+// free, so give up the socket, then the identity file, then the lock, and the start lock last. An
+// exit that did not Leave takes `<sock>.start` first, as Leave does. Dropping the lock before the
+// socket would let a replacement bind, then lose its socket to us.
 pub(crate) fn exit_cleanup(sock: &Path, lock: File, mut start: Option<File>, left: bool) {
-    // With the socket already gone, a wrapper holding `<sock>.start` may be waiting on us.
     if start.is_none() && !left && !socket_missing(sock) {
         start = File::create(sock.with_extension("start"))
             .ok()
@@ -851,15 +827,12 @@ pub(crate) fn exit_cleanup(sock: &Path, lock: File, mut start: Option<File>, lef
     drop(start);
 }
 
-/// The server's socket and who is on it. Connections are accepted only under `gate`, so a check
-/// under it sees every client: accepted and not yet closed (`live`), or still in the backlog.
 pub(crate) struct Door {
     listener: UnixListener,
     gate: Mutex<()>,
     live: AtomicUsize,
 }
 
-/// An accepted connection, counted until it's dropped.
 pub(crate) struct Live(Arc<Door>);
 
 impl Drop for Live {
@@ -872,7 +845,6 @@ impl Door {
     pub(crate) fn bind(sock: &Path) -> io::Result<Arc<Door>> {
         let listener = UnixListener::bind(sock)
             .map_err(|e| io::Error::new(e.kind(), format!("bind {}: {e}", sock.display())))?;
-        // Accepting polls first, so it never blocks while holding the gate.
         listener.set_nonblocking(true)?;
         Ok(Arc::new(Door {
             listener,
@@ -881,7 +853,6 @@ impl Door {
         }))
     }
 
-    /// Whether a connection is waiting in the backlog, within `ms` (-1: until one is).
     fn waiting(&self, ms: i32) -> bool {
         let mut p = libc::pollfd {
             fd: self.listener.as_raw_fd(),
@@ -891,14 +862,14 @@ impl Door {
         unsafe { libc::poll(&mut p, 1, ms) > 0 && p.revents & libc::POLLIN != 0 }
     }
 
-    /// Waits for a client and accepts it.
     pub(crate) fn accept(self: &Arc<Self>) -> io::Result<(UnixStream, Live)> {
         loop {
             self.waiting(-1);
             let _g = self.gate.lock().unwrap();
             match self.listener.accept() {
                 Ok((stream, _)) => {
-                    // macOS hands the listener's O_NONBLOCK on to the connection.
+                    // Constraint: macOS hands the listener's O_NONBLOCK on to the accepted
+                    // connection.
                     stream.set_nonblocking(false)?;
                     self.live.fetch_add(1, Ordering::SeqCst);
                     return Ok((stream, Live(self.clone())));
@@ -909,7 +880,6 @@ impl Door {
         }
     }
 
-    /// No client connected, and none waiting to be.
     pub(crate) fn quiet(&self) -> bool {
         let _g = self.gate.lock().unwrap();
         self.live.load(Ordering::SeqCst) == 0 && !self.waiting(0)
@@ -927,8 +897,9 @@ fn socket_missing(sock: &Path) -> bool {
 }
 
 fn try_leave_after_socket_loss(sock: &Path, door: &Door) -> LeaveAttempt {
-    // A wrapper may be holding the start lock while waiting for us to release the server lock.
-    // The missing path prevents new connects. Leave any replacement path untouched.
+    // Constraint: a wrapper may hold the start lock while it waits for this server's lock, so this
+    // leave takes no start lock; the missing path already stops new connects, and a replacement's
+    // path is left untouched.
     if socket_missing(sock) && door.quiet() {
         LeaveAttempt::Left(None)
     } else {
@@ -936,8 +907,6 @@ fn try_leave_after_socket_loss(sock: &Path, door: &Door) -> LeaveAttempt {
     }
 }
 
-/// Leaves the socket only if nobody is on it or about to be, moving the socket aside under the
-/// start lock before checking `Door` (ADR 0001 §2, preserving v0.5.0's atomic race-free exit).
 pub(crate) fn try_leave_atomic(sock: &Path, door: &Door) -> LeaveAttempt {
     let start = File::create(sock.with_extension("start")).ok();
     if let Some(f) = &start

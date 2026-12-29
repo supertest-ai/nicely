@@ -1,4 +1,4 @@
-//! The command watchdog must never wait on a Docker request.
+// Constraint: a Docker Engine request can hang, so the command watchdog never makes one.
 use super::*;
 use crate::runtime::sampler::{RootfulTwinTracker, largest_peak_kb, read_cgroup_u64};
 
@@ -97,8 +97,8 @@ impl CommandWatch {
 
 impl Watch {
     pub fn report_cpu(&self, up: &Up, reaped: u64, external: u64, duration_ms: u64) -> (u64, u64) {
-        // The kernel covers the final tail of children the command waited for.
-        // The sampler also sees descendants nobody waited for.
+        // Constraint: the kernel's reaped-children CPU time counts only children that were waited for;
+        // the sampler also sees descendants nobody waited for.
         let cpu_ms = self
             .cpu_ms
             .load(Relaxed)

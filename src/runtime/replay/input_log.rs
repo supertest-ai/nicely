@@ -1,4 +1,3 @@
-//! Per-instance input log: checkpointed segments cut between scheduler batches (ADR 0001 §6).
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -15,13 +14,11 @@ pub(super) const SEGMENT_MS: u64 = 3_600_000;
 pub(super) const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 const ROTATION_RETRY_MS: u64 = 60_000;
 
-/// Format UTC `YYYY-MM-DD` from epoch milliseconds.
 pub fn utc_date_str(wall_ms: u64) -> String {
     let (y, m, d) = crate::events::civil_from_days((wall_ms / 86_400_000) as i64);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Append-only input segments cut between scheduler batches.
 pub struct InputLogWriter {
     dir: PathBuf,
     instance_id: String,
@@ -124,7 +121,6 @@ impl InputLogWriter {
         match serde_json::to_string(pkt) {
             Ok(line) if line.len() <= MAX_LINE_BYTES => self.write_raw(&line),
             Ok(_) => {
-                // Bounded line payload: emit an explicit truncation gap marker rather than an unbounded line.
                 let marker = serde_json::json!({
                     "input_log_gap": "oversized_packet",
                     "seq": pkt.seq,
@@ -155,8 +151,6 @@ impl InputLogWriter {
     }
 }
 
-/// Deletes segments past retention and returns plain ones closed over an hour ago that are this
-/// instance's or an exited server's: another live server sharing `dir` may still be writing its own.
 fn prune_old_inputs(dir: &Path, active_path: Option<&Path>, instance: &str) -> Vec<PathBuf> {
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(INPUT_RETENTION_DAYS * 86_400))
@@ -185,8 +179,6 @@ fn prune_old_inputs(dir: &Path, active_path: Option<&Path>, instance: &str) -> V
     closed
 }
 
-/// True when the pid that starts the instance id in `inputs-YYYY-MM-DD-<pid>-…` no longer exists.
-/// A reused pid reads as alive, which only leaves the segment plain.
 pub(super) fn writer_exited(name: &str) -> bool {
     let pid = name
         .get(18..)
@@ -197,7 +189,6 @@ pub(super) fn writer_exited(name: &str) -> bool {
     })
 }
 
-/// Gzips closed segments with the system `gzip`, under `nice`; if that fails they stay plain.
 fn gzip_segments(paths: &[PathBuf]) {
     if !paths.is_empty() {
         let _ = std::process::Command::new("nice")
@@ -302,8 +293,6 @@ mod tests {
                 kind: WireKind::ConnClosed { conn: ConnId(1) },
             },
         ];
-        // A second client disconnects in the same batch as its request.
-        // Splitting this batch would produce an extra grant.
         let mut request = packets[1].clone();
         let WireKind::Frame { conn, .. } = &mut request.kind else {
             unreachable!();
@@ -324,7 +313,6 @@ mod tests {
             packet.wall_ms = header.start_wall_ms + 600;
             packets.push(packet);
         }
-        // Let the clock cross the segment boundary with the first task still granted.
         for packet in &mut packets[2..] {
             packet.mono_ms += SEGMENT_MS;
             packet.wall_ms += SEGMENT_MS;
@@ -416,7 +404,6 @@ mod tests {
         age(&closed, 2 * 3600);
         let fresh = dir.path().join("inputs-2026-01-01-test-gz-9.jsonl");
         std::fs::write(&fresh, "{}\n").unwrap();
-        // Another live server sharing the directory (this process) may still be writing its segment.
         let other = dir.path().join(format!(
             "inputs-2026-01-01-{}-1700-1.jsonl",
             std::process::id()
@@ -467,7 +454,6 @@ mod tests {
         let _writer = InputLogWriter::new(dir.path(), "mine-1".into());
         let gz = PathBuf::from(format!("{}.gz", dead.display()));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        // gzip removes the plain file only once the .gz is written.
         while dead.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }

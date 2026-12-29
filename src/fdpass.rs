@@ -1,15 +1,12 @@
-//! Descriptors passed over the task socket with `SCM_RIGHTS` (ADR 0002 §4): a `nicely run` sends
-//! the jobserver FIFO it made with its `REQ`, and the server checks it at the boundary.
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 use crate::engine::types::UserId;
 
-/// The most descriptors kept from one read; the kernel closes any beyond them.
+// Constraint: the kernel closes passed descriptors that do not fit the control buffer.
 const MAX_FDS: usize = 4;
 
-/// Sends `bytes` with one descriptor attached to the first of them.
 pub fn send_with_fd(sock: &UnixStream, bytes: &[u8], fd: BorrowedFd) -> io::Result<()> {
     let mut iov = libc::iovec {
         iov_base: bytes.as_ptr() as *mut libc::c_void,
@@ -39,12 +36,12 @@ pub fn send_with_fd(sock: &UnixStream, bytes: &[u8], fd: BorrowedFd) -> io::Resu
             return Err(e);
         }
     };
-    // The descriptor went with the first byte; the rest of a short send is plain bytes.
+    // Constraint: SCM_RIGHTS rides only on the first sendmsg, so a short send's rest goes as plain
+    // bytes.
     (&*sock).write_all(&bytes[sent..])
 }
 
-/// Newline-terminated lines read with `recvmsg`, keeping the descriptors that came with them.
-/// A plain `read` would discard them.
+// Constraint: a plain read discards descriptors passed with SCM_RIGHTS; only recvmsg keeps them.
 pub struct FdLines {
     stream: UnixStream,
     buf: Vec<u8>,
@@ -60,8 +57,6 @@ impl FdLines {
         }
     }
 
-    /// The next line, with its newline; `None` at EOF, on an error or on invalid UTF-8. A last
-    /// line without a newline is returned at EOF, as `BufRead::read_line` returns it.
     pub fn next_line(&mut self) -> Option<String> {
         loop {
             if let Some(i) = self.buf.iter().position(|&b| b == b'\n') {
@@ -77,7 +72,6 @@ impl FdLines {
         }
     }
 
-    /// Every descriptor received since the last call.
     pub fn take_fds(&mut self) -> Vec<OwnedFd> {
         std::mem::take(&mut self.fds)
     }
@@ -89,7 +83,7 @@ impl FdLines {
             iov_len: data.len(),
         };
         let space = unsafe { libc::CMSG_SPACE((MAX_FDS * size_of::<RawFd>()) as u32) } as usize;
-        // u64 keeps the control buffer aligned for `cmsghdr`.
+        // Constraint: cmsghdr needs the control buffer aligned; u64 elements align it.
         let mut control = vec![0u64; space.div_ceil(8)];
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &raw mut iov;
@@ -118,7 +112,6 @@ impl FdLines {
                     let p = libc::CMSG_DATA(h).cast::<RawFd>();
                     for i in 0..len / size_of::<RawFd>() {
                         let fd = std::ptr::read_unaligned(p.add(i));
-                        // Owned at once, so every received descriptor is closed when dropped.
                         let owned = OwnedFd::from_raw_fd(fd);
                         libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                         self.fds.push(owned);
@@ -132,7 +125,6 @@ impl FdLines {
     }
 }
 
-/// A jobserver FIFO is kept only if it is one, and its owner is the peer (ADR 0001 boundary).
 pub fn check_fifo(fd: BorrowedFd, peer: Option<UserId>) -> Result<(), String> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
@@ -216,7 +208,6 @@ mod tests {
         let mut lines = FdLines::new(server);
         assert_eq!(lines.next_line().as_deref(), Some("PEAK_MC 5\n"));
         assert_eq!(lines.next_line().as_deref(), Some("CPU 7\n"));
-        // The last line ends at EOF without a newline, as BufRead::read_line gives it.
         assert_eq!(lines.next_line().as_deref(), Some("DONE"));
         assert_eq!(lines.next_line(), None);
     }

@@ -1,4 +1,3 @@
-//! Offline replay of input logs and event records (ADR 0001 §6).
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -28,8 +27,8 @@ pub(super) enum HeaderKind {
     Checkpoint,
 }
 
-// The state payload is private to the engine. Bump checkpoint_schema_version if its
-// encoding changes incompatibly, independent of the WirePacket schema.
+// Constraint: checkpoint files outlive the build that wrote them, so an incompatible change to the
+// state's encoding must bump CHECKPOINT_SCHEMA_VERSION, apart from the WirePacket schema.
 #[derive(Serialize, Deserialize)]
 pub(super) struct Checkpoint<S> {
     pub(super) kind: HeaderKind,
@@ -43,8 +42,6 @@ pub(super) struct Checkpoint<S> {
     pub(super) next_seq: u64,
     pub(super) state: S,
 }
-
-// ---------------------------------------------------------------- Offline Replay & Converter
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReplayReport {
@@ -64,7 +61,6 @@ pub struct ReplayReport {
     pub width_total: usize,
 }
 
-/// Replays an `inputs-*.jsonl` file through the pure engine, checking determinism and invariants.
 pub fn replay_inputs_file(path: &Path) -> io::Result<ReplayReport> {
     let reader: BufReader<Box<dyn io::Read>> = if path.extension().is_some_and(|e| e == "gz") {
         let out = std::process::Command::new("gzip")
@@ -141,7 +137,6 @@ pub(super) fn read_input_start(first: &str) -> io::Result<(EngineState, u64)> {
     Ok((checkpoint.state, checkpoint.next_seq))
 }
 
-/// A checkpoint header of this build's schemas.
 pub(super) fn parse_checkpoint(value: serde_json::Value) -> io::Result<Checkpoint<EngineState>> {
     if value["checkpoint_schema_version"].as_u64() != Some(CHECKPOINT_SCHEMA_VERSION.into())
         || value["trace_schema_version"].as_u64() != Some(TRACE_SCHEMA_VERSION.into())
@@ -162,9 +157,6 @@ pub(super) fn parse_checkpoint(value: serde_json::Value) -> io::Result<Checkpoin
     Ok(checkpoint)
 }
 
-/// Converts a historical `events-*.jsonl` file into an approximate `(ServerStartHeader, Vec<WirePacket>)`
-/// trace. Because `events-*.jsonl` only records completed tasks and 10 s samples (not exact `Want`
-/// wire arrivals or FIFO lease ops), the resulting trace is explicitly flagged `approximate: true`.
 #[allow(clippy::type_complexity)]
 pub fn convert_events_jsonl_to_trace(
     path: &Path,
@@ -280,9 +272,6 @@ pub fn convert_events_jsonl_to_trace(
                         .get("mem_budget_mb")
                         .and_then(|x| x.as_u64())
                         .map(|x| x as usize);
-                    // Legacy sample-first logs lack `mem_budget_base_mb`; when a VM is already
-                    // active on that first sample, treat `mem_budget_mb` as fixed so replay never
-                    // deducts the VM a second time.
                     mem_budget_explicit = explicit || sample_vm.is_some();
                 }
             }
@@ -319,8 +308,6 @@ pub fn convert_events_jsonl_to_trace(
         config: cfg,
     };
 
-    // Build chronological synthetic wire events.
-    // Tuple: (wall_ms, tie_order, WireKind)
     let mut timeline: Vec<(u64, u8, WireKind)> = Vec::new();
     let mut next_conn = 1u64;
     let mut recorded_task_truth: HashMap<ConnId, usize> = HashMap::new();
@@ -328,7 +315,6 @@ pub fn convert_events_jsonl_to_trace(
     for ev in &raw_events {
         let kind = ev.v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
         if kind == "task" {
-            // Skip nested tasks (they aren't scheduled directly by the root server).
             if ev.v.get("parent").is_some_and(|p| !p.is_null()) {
                 continue;
             }
@@ -371,7 +357,6 @@ pub fn convert_events_jsonl_to_trace(
                     .and_then(|x| x.as_u64())
                     .filter(|&c| c > 0)
                     .map(|x| x as usize);
-            // A `--docker` task booked the container memory it learned, not its declared floors.
             let mb = |k: &str| ev.v.get(k).and_then(|x| x.as_u64()).map(|x| x as usize);
             let container_mem_mb = mb("container_mem_learned_mb")
                 .or_else(|| mb("container_mem_mb"))
@@ -406,7 +391,6 @@ pub fn convert_events_jsonl_to_trace(
                     .and_then(|x| x.as_u64())
                     .or_else(|| {
                         ev.v.get("peak_mc").and_then(|x| x.as_u64()).or_else(|| {
-                            // Approximate peak from cpu_ms / duration_ms if neither peak_mc is present.
                             let cpu = ev.v.get("cpu_ms").and_then(|x| x.as_u64())?;
                             (dur_ms > 0).then(|| cpu.saturating_mul(1000) / dur_ms)
                         })
@@ -533,7 +517,6 @@ pub fn convert_events_jsonl_to_trace(
     Ok((header, packets, recorded_task_truth))
 }
 
-/// Reconstructs a `MachineSample` from a logged `"sample"` event JSON object.
 fn sample_from_event_json(
     sample_json: &serde_json::Value,
     mem_budget: usize,
@@ -587,7 +570,6 @@ fn sample_from_event_json(
     }
 }
 
-/// Sorts the reconstructed timeline and numbers it, normalizing so `mono_ms` starts at 0.
 fn number_packets(
     mut header: ServerStartHeader,
     mut timeline: Vec<(u64, u8, WireKind)>,
@@ -615,7 +597,6 @@ fn number_packets(
     (header, packets)
 }
 
-/// Replays a historical `events-*.jsonl` file through the pure engine (approximate converter).
 pub fn replay_events_file(
     path: &Path,
     charge_rule_override: Option<ChargeRule>,
@@ -646,8 +627,6 @@ fn run_checked_replay(
     let mut width_matches = 0usize;
     let mut width_total = 0usize;
 
-    // For approximate events-*.jsonl replay, we track the last SampleMachine op issued so
-    // synthetic SampleReady packets (op == 0) can substitute the current live sample op or skip.
     let mut idx = 0;
     while idx < packets.len() {
         let bid = packets[idx].batch_id;
@@ -657,7 +636,6 @@ fn run_checked_replay(
         }
         let mut batch: Vec<WirePacket> = packets[start..idx].to_vec();
         if approximate {
-            // Re-wire synthetic SampleReady packets to a fresh sample op if none is pending.
             for pkt in &mut batch {
                 if let WireKind::Sampled { op, .. } = &mut pkt.kind
                     && op.0 == 0
@@ -809,10 +787,6 @@ mod tests {
             run_checked_replay(EngineState::from_header(&header), &packets, true, &truth);
         assert!(report.deterministic);
         assert!(report.invariant_violations.is_empty(), "{report:?}");
-        // With mem_budget_mb=16000 (inferred phys=21334) and V=8192, active host budget is
-        // floor(0.75 * (21334 - 8192)) = 9856 MB while a container task runs; `--docker` task `a`
-        // books client 7000 on host (cmem_host=0) and its learned 2000 on VM (cmem_vm=2000), fitting
-        // without oversize clamping.
         assert!(
             effects.iter().any(|ef| matches!(
                 ef,
@@ -828,8 +802,6 @@ mod tests {
             )),
             "expected client 7000 MB on host and 2000 MB on VM under 9856 MB active host budget: {effects:?}"
         );
-        // Task `b` carries container_mem_per_worker_mb=600 through events conversion and books
-        // client(8)=1000 MB on host and C(8)=300+600*8=5100 MB on VM (fits 6144 MB VM and 9856 MB host).
         assert!(
             packets.iter().any(|p| matches!(
                 &p.kind,
@@ -862,9 +834,6 @@ mod tests {
 
     #[test]
     fn events_jsonl_replay_starting_from_sample_does_not_double_subtract_vm() {
-        // 1. Log starting with a `sample` record (no `server_start`, as in a new monthly events
-        //    file rotated while a container task is active) carrying `mem_budget_base_mb`: replay
-        //    restores the base budget instead of reducing it for the VM a second time.
         let dir = tempfile::tempdir().unwrap();
         let ev_with_base = dir.path().join("events-with-base.jsonl");
         let lines = [
@@ -903,8 +872,6 @@ mod tests {
             run_checked_replay(EngineState::from_header(&header), &packets, true, &truth);
         assert!(report.deterministic);
         assert!(report.invariant_violations.is_empty(), "{report:?}");
-        // h1 (18000 MB) fits concurrently alongside c1 (512 MB) under the 21504 MB active budget
-        // without becoming oversize run-alone (double-deduction would leave only ~15360 MB or less).
         assert!(
             effects.iter().any(|ef| matches!(
                 ef,
@@ -920,8 +887,6 @@ mod tests {
             "expected h1 to be granted normally under 21504 MB budget without double-subtraction: {effects:?}"
         );
 
-        // 2. Legacy log starting with a `sample` record without `mem_budget_base_mb`: must not
-        //    subtract the container VM memory a second time.
         let ev_legacy = dir.path().join("events-legacy-sample.jsonl");
         let legacy_lines = [
             serde_json::json!({
@@ -1069,8 +1034,6 @@ mod tests {
                 "cpus_nominal": 32, "cpus_pool": 32, "mem_budget_mb": 4_000,
                 "mem_avail_mb": 4_000, "mem_backstop": false, "load1": 0.1, "pressure": "normal"
             }),
-            // Legacy task event recorded by an older binary without mem_cap_mb: stays uncapped
-            // (2413 + 19*83 = 3990 <= 4000 => granted w=19).
             serde_json::json!({
                 "t": 1_700_000_004_000u64, "kind": "task",
                 "run": "r", "task": "legacy_uncapped", "group": "g1", "class": "gate",
@@ -1078,7 +1041,6 @@ mod tests {
                 "width": 19, "wait_ms": 0, "duration_ms": 2_000, "start_ms": 1_700_000_002_000u64,
                 "est_ms": 2_000, "cpu_ms": 10_000, "exit": 0, "peak_mb": 2195
             }),
-            // New task event with mem_cap_mb=3243: fits at full width w=32 with mem_mb=3243.
             serde_json::json!({
                 "t": 1_700_000_009_000u64, "kind": "task",
                 "run": "r", "task": "capped_wide", "group": "g2", "class": "gate",
@@ -1126,7 +1088,6 @@ mod tests {
             .collect();
         assert_eq!(grants, vec![(19, 2413 + 19 * 83), (32, 3243)]);
 
-        // Old input-log JSON without `mem_cap` in Want deserializes identically with `None`.
         let old_want: Want = serde_json::from_str(
             r#"{"cpu_min":1,"cpu_max":32,"mem_per_worker":83,"mem_fixed":2413}"#,
         )
@@ -1301,8 +1262,6 @@ mod tests {
                 (Some(2_097_152), Some(4096.0), Some(-10.0)),
             ]
         );
-        // `convert_events_jsonl_to_trace` keeps the raw `-10.0` rate in the converted packet;
-        // stepping through the engine drops negative swap rates to `None` in emitted samples.
         let (effs, _) = run_checked_replay(
             EngineState::from_header(&header),
             &packets,
@@ -1334,7 +1293,6 @@ mod tests {
         let ev_report = replay_events_file(&ev_path, None).unwrap();
         assert!(ev_report.deterministic && ev_report.invariant_violations.is_empty());
 
-        // Legacy inputs-*.jsonl whose `sampled` packet omits swap_* fields still replays cleanly.
         let cfg = EngineConfig::new(4, 8000);
         let header = ServerStartHeader {
             trace_schema_version: TRACE_SCHEMA_VERSION,

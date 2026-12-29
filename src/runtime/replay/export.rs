@@ -1,5 +1,3 @@
-//! Offline export of closed input segments through the privacy boundary in [`super::scrub`]
-//! (docs/replay-export.md). Writes only locally; uploading is a separate exporter's job.
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,23 +14,16 @@ use crate::engine::effect::Effect;
 use crate::engine::wire::{ServerFrame, WirePacket};
 use crate::engine::{self, EngineState};
 
-/// A segment rotates at [`SEGMENT_BYTES`] plus one batch; a file far past that is not one.
 const MAX_SEGMENT_BYTES: u64 = 4 * SEGMENT_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportStatus {
-    /// Every record exported, and replaying the export makes the original's decisions.
     Exact,
-    /// Replay makes the same decisions, but the export has gaps: ones the source had, or records
-    /// the boundary refused, each written as a gap marker.
     Approximate,
-    /// Nothing written: see `reason`.
     Refused,
 }
 
-/// One line of `nicely replay-export`'s output. Names files, never their directories, and
-/// gives fixed reasons, never record content.
 #[derive(Debug, Serialize)]
 pub struct SegmentExport {
     pub source: String,
@@ -41,7 +32,6 @@ pub struct SegmentExport {
     pub reason: Option<&'static str>,
     pub packets: usize,
     pub batches: usize,
-    /// Records the boundary refused, each replaced by a gap marker.
     pub dropped_records: usize,
     pub input_log_gaps: usize,
     pub malformed_lines: usize,
@@ -50,7 +40,6 @@ pub struct SegmentExport {
     pub state_equivalent: bool,
 }
 
-/// Exports `paths` (default: every closed segment in `state_dir`) into `out_dir`.
 pub fn export_segments(
     state_dir: &Path,
     out_dir: &Path,
@@ -80,10 +69,9 @@ fn closed_segments(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// A segment no server writes to any more. A plain one must be untouched for longer than a
-/// segment lasts, since the server writing it records every second, and its writer's pid must be
-/// gone: a host that slept leaves a live server's segment untouched too. A gzipped one must have
-/// no plain twin, since `gzip` removes the plain file only once the `.gz` is complete.
+// Constraint: a host that slept leaves a live server's segment untouched too, so a stale plain
+// segment also needs its writer's pid gone; gzip removes the plain file only once the .gz is
+// complete.
 fn is_closed(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let stale = || {
@@ -97,7 +85,6 @@ fn is_closed(path: &Path) -> bool {
             || (name.ends_with(".jsonl") && stale() && writer_exited(&name)))
 }
 
-/// Exports one segment, or refuses it whole.
 pub fn export_segment(path: &Path, out_dir: &Path, scrubber: &mut Scrubber) -> SegmentExport {
     let source = path
         .file_name()
@@ -118,7 +105,6 @@ pub fn export_segment(path: &Path, out_dir: &Path, scrubber: &mut Scrubber) -> S
         decisions_equivalent: false,
         state_equivalent: false,
     };
-    // Status and output stay refused and empty unless the export is written.
     if let Err(reason) = export_into(path, out_dir, scrubber, &mut report) {
         report.reason = Some(reason);
     }
@@ -134,7 +120,8 @@ fn export_into(
     if !is_closed(path) {
         return Err("segment_open");
     }
-    // Canonical first: a bare file name's parent is "", which names no directory.
+    // Constraint: Path::parent of a bare file name is "", which names no directory, so canonicalize
+    // first.
     let source = path.canonicalize().map_err(|_| "unreadable")?;
     if out_dir.canonicalize().ok().as_deref() == source.parent() {
         return Err("output_beside_source");
@@ -204,23 +191,17 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, &'static str> {
     }
 }
 
-/// Where a segment starts, read from its checkpoint line.
 struct Start {
-    /// The engine state the original replay starts from.
     original: EngineState,
-    /// The same state, scrubbed: the export's replay starts from it.
     clean: EngineState,
     next_seq: u64,
-    /// The scrubbed checkpoint line the export opens with.
     header: String,
-    /// The export's file name, built from validated checkpoint fields only.
     name: String,
 }
 
 fn checkpoint(line: &[u8], scrubber: &mut Scrubber) -> Result<Start, &'static str> {
     let raw: Value = serde_json::from_slice(line).map_err(|_| "bad_checkpoint")?;
     if raw.get("kind").is_none() {
-        // A server_start header comes from before checkpoints; its traces aren't exported.
         return Err("legacy_header");
     }
     let cp = parse_checkpoint(raw.clone()).map_err(|_| "unsupported_checkpoint")?;
@@ -273,8 +254,6 @@ fn checkpoint(line: &[u8], scrubber: &mut Scrubber) -> Result<Start, &'static st
     })
 }
 
-/// True when every field `raw` holds is one the typed value holds the same: no field a newer
-/// writer added, or that this build doesn't know, passes the boundary unread.
 fn subsumed(raw: &Value, typed: &Value) -> bool {
     match (raw, typed) {
         (Value::Object(r), Value::Object(t)) => r
@@ -287,7 +266,6 @@ fn subsumed(raw: &Value, typed: &Value) -> bool {
     }
 }
 
-/// The packets to replay on each side, and the lines to write.
 struct Segment {
     original: Vec<WirePacket>,
     clean: Vec<WirePacket>,
@@ -333,7 +311,6 @@ impl Segment {
         let pkt = serde_json::from_value::<WirePacket>(value.clone())
             .ok()
             .filter(|p| serde_json::to_value(p).is_ok_and(|t| subsumed(&value, &t)));
-        // Neither side replays a record this build can't model: it is a gap, so never exact.
         let Some(pkt) = pkt else {
             report.malformed_lines += 1;
             self.out.push(gap("unexportable_record", None));
@@ -369,9 +346,6 @@ fn gap(reason: &str, seq: Option<u64>) -> String {
     .to_string()
 }
 
-/// What the scheduler did in a batch: its grants, its waits with their queue positions, its kills,
-/// the jobserver tokens it handed out or took back, and its sample requests. Event records, logs
-/// and the text of messages are left out, because they word decisions rather than make them.
 fn decisions(effects: &[Effect]) -> Vec<Value> {
     effects
         .iter()
@@ -417,8 +391,7 @@ fn frame_decision(frame: &ServerFrame) -> Value {
     }
 }
 
-/// Writes `lines` gzipped (`-n`: no source name or time in the header) as `out_dir/name`, `0600`.
-/// The temp file is created exclusively under a random name, and is removed unless renamed.
+// Constraint: gzip -n leaves the source name and time out of the header.
 fn write_gz(out_dir: &Path, name: &str, lines: &[String]) -> io::Result<()> {
     std::fs::create_dir_all(out_dir)?;
     let tmp = tempfile::Builder::new()
@@ -460,7 +433,6 @@ mod tests {
 
     const START_WALL: u64 = 1_700_000_000_000;
     const UID: u32 = 1001;
-    /// Fragments of the made-up private data below; none may reach an export.
     const PRIVATE: &[&str] = &[
         "globex", "initech", "hunter", "/home", "cgroup/", "ACME-", "deadbeef", "thread-", "cargo",
         "make ", "nightly", "secret",
@@ -543,7 +515,6 @@ mod tests {
         }
     }
 
-    /// Steps the engine batch by batch, logging batches once `writer` is set.
     struct Host {
         state: EngineState,
         writer: Option<InputLogWriter>,
@@ -597,9 +568,6 @@ mod tests {
         }
     }
 
-    /// Two projects' private data in every free field, some of it already in the checkpoint's
-    /// state, including a share named after a project that group A's tasks join: task A1 of group A runs while B1 waits, then A2 joins group A. Groups schedule by
-    /// their first arrival, so A2 must still go before B1 after the export renames the groups.
     fn record_segment(dir: &Path) -> PathBuf {
         let mut config = EngineConfig::new(2, 8000);
         let builds = crate::engine::types::ShareConfig {
@@ -631,7 +599,6 @@ mod tests {
         let open = host.open(2);
         host.step(vec![open]);
         host.frame(2, want(GROUP_B, "initech"));
-        // A task with no group runs in a run of its own, `task-N`.
         let open = host.open(5);
         host.step(vec![open]);
         host.frame(5, want("", "initech"));
@@ -733,7 +700,6 @@ mod tests {
         segment
     }
 
-    /// The pid of a process that has exited, so a segment it names counts as closed.
     fn dead_pid() -> u32 {
         let mut child = Command::new("true").spawn().unwrap();
         child.wait().unwrap();
@@ -749,7 +715,6 @@ mod tests {
             .unwrap();
     }
 
-    /// Every value of a `user` field in `v`, at any depth.
     fn collect_users(v: &Value, out: &mut Vec<u64>) {
         match v {
             Value::Object(map) => {
@@ -822,7 +787,6 @@ mod tests {
             export_segment(&path, out.path(), &mut scrubber)
         };
 
-        // A field this build doesn't know, from a newer writer.
         let (header, rest) = source.split_once('\n').unwrap();
         let (first, rest) = rest.split_once('\n').unwrap();
         let mut unknown: Value = serde_json::from_str(first).unwrap();
@@ -843,7 +807,6 @@ mod tests {
         std::fs::write(&open, &source).unwrap();
         let report = export_segment(&open, out.path(), &mut Scrubber::with_key([1; 32]));
         assert_eq!(report.reason, Some("segment_open"));
-        // A host that slept leaves a live server's segment untouched for hours.
         let live = src.path().join(format!(
             "inputs-2023-11-14-{}-1-9.jsonl",
             std::process::id()
@@ -853,7 +816,6 @@ mod tests {
         let report = export_segment(&live, out.path(), &mut Scrubber::with_key([1; 32]));
         assert_eq!(report.reason, Some("segment_open"));
         std::fs::remove_file(&live).unwrap();
-        // gzip writes the .gz before it removes the plain file.
         let compressing = segment.with_extension("jsonl.gz");
         std::fs::copy(&segment, &compressing).unwrap();
         let report = export_segment(&compressing, out.path(), &mut Scrubber::with_key([1; 32]));

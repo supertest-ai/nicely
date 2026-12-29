@@ -1,7 +1,3 @@
-//! Thin OS sampler handler (ADR 0001 §5).
-//! Computes self-contained `[t_start, t_end]` machine intervals using `ProcKey { pid, start_time }`
-//! counters, multi-generation `(own + reaped)` subtree reconciliation, disjoint `ours_mc` and
-//! `yielding_mc`, and `run_liveness`. Also resolves `ProcKey` peer/ancestry observations for `REQ`.
 pub mod swap;
 
 use std::collections::{HashMap, HashSet};
@@ -17,35 +13,22 @@ use crate::engine::types::{ProcKey, RunId, UserId};
 use crate::engine::wire::{MachineSample, RootUsage, SampleRoot};
 use crate::machine;
 
-/// Linux PSI `memory` `some avg10` threshold (%) for tripping the memory-pressure backstop.
 #[cfg(any(target_os = "linux", test))]
 const LINUX_PSI_MEM_THRESHOLD_PCT: f64 = 20.0;
 
-/// Host `MemAvailable` scarcity threshold (%) gating both host and task-scope PSI on Linux: below 20% of
-/// `MemTotal` (aligning with the default 75% `--mem-budget`, which leaves 25% headroom).
 #[cfg(any(target_os = "linux", test))]
 const LINUX_HOST_MEM_RESERVE_PCT: u128 = 20;
 
-/// One process entry from a coherent OS process-table snapshot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProcEntry {
     pub key: ProcKey,
     pub ppid: i32,
     pub pgid: i32,
-    /// Process's own cumulative user + system CPU seconds.
     pub own_cpu: f64,
-    /// Cumulative user + system CPU seconds of already-reaped children.
     pub reaped_cpu: f64,
-    /// Resident memory (KB).
     pub rss_kb: u64,
 }
 
-/// Pure multi-generation `(own + reaped)` subtree CPU reconciliation (ADR 0001 §5).
-///
-/// Given `prev_table` at `t_start`, `cur_table` at `t_end`, and the set of governed `ProcKey`s
-/// at both endpoints (`prev_set`, `cur_set`), computes exact CPU seconds consumed by the closed
-/// set `cur_set` without double-counting multi-generation reaped children (`C` reaps `G`, then
-/// `P` reaps `C`) and without subtracting surviving descendants that left the tree!
 pub fn reconcile_set_cpu(
     prev_table: &HashMap<ProcKey, ProcEntry>,
     cur_table: &HashMap<ProcKey, ProcEntry>,
@@ -70,11 +53,8 @@ pub fn reconcile_set_cpu(
         }
     }
 
-    // Index `prev_table` by pid for parent-chain walks at `t_start`.
     let prev_by_pid: HashMap<i32, ProcKey> = prev_table.keys().map(|&k| (k.pid, k)).collect();
 
-    // Only subtract starting baselines for processes in `prev_set` that are ABSENT from the
-    // FULL `cur_table` (i.e. truly exited, never surviving reparented descendants!).
     for &d_key in prev_set {
         if cur_table.contains_key(&d_key) {
             continue;
@@ -82,7 +62,6 @@ pub fn reconcile_set_cpu(
         let Some(d_entry) = prev_table.get(&d_key) else {
             continue;
         };
-        // Walk `t_start` parent pointers (cycle-guarded) to nearest surviving ancestor in `cur_set`.
         let mut cursor_ppid = d_entry.ppid;
         let mut visited: HashSet<i32> = HashSet::new();
         visited.insert(d_key.pid);
@@ -106,8 +85,6 @@ pub fn reconcile_set_cpu(
     (own_sum + reaped_sum).max(0.0)
 }
 
-/// Collects all `ProcKey`s in `table` belonging to a single `SampleRoot` (matching its `pgid`
-/// or descending from its `root_proc` or `pgid` leader).
 pub fn root_members(table: &HashMap<ProcKey, ProcEntry>, root: &SampleRoot) -> HashSet<ProcKey> {
     let mut members: HashSet<ProcKey> = HashSet::new();
     let mut seed_pids: HashSet<i32> = HashSet::new();
@@ -128,7 +105,6 @@ pub fn root_members(table: &HashMap<ProcKey, ProcEntry>, root: &SampleRoot) -> H
     if seed_pids.is_empty() {
         return members;
     }
-    // Descendant closure in `table`.
     let mut children_by_ppid: HashMap<i32, Vec<ProcKey>> = HashMap::new();
     for (&k, e) in table {
         children_by_ppid.entry(e.ppid).or_default().push(k);
@@ -148,7 +124,6 @@ pub fn root_members(table: &HashMap<ProcKey, ProcEntry>, root: &SampleRoot) -> H
     members
 }
 
-/// Full OS process table with separate `(own_cpu, reaped_cpu)` and `start_time`.
 #[allow(deprecated)]
 pub fn full_proc_table() -> HashMap<ProcKey, ProcEntry> {
     let mut t = HashMap::new();
@@ -207,7 +182,9 @@ pub fn full_proc_table() -> HashMap<ProcKey, ProcEntry> {
             let f: Vec<&str> = stat[stat.rfind(')').map_or(0, |i| i + 2)..]
                 .split(' ')
                 .collect();
-            // After ')', field 0=state, 1=ppid, 2=pgrp, 11=utime, 12=stime, 13=cutime, 14=cstime, 19=starttime, 21=rss.
+            // Constraint: /proc/<pid>/stat fields count from after the last ')', since comm may
+            // hold spaces: 0 state, 1 ppid, 2 pgrp, 11 utime, 12 stime, 13 cutime, 14 cstime,
+            // 19 starttime, 21 rss.
             if f.len() > 21 {
                 let n = |i: usize| f[i].parse::<f64>().unwrap_or(0.0);
                 let start_time = f[19].parse::<u64>().unwrap_or(0);
@@ -248,10 +225,6 @@ pub(crate) fn process_usage(
         .collect()
 }
 
-/// macOS: the largest phys_footprint high-water mark (KB) of any of `pids`, so a peak between two
-/// samples still counts. One process's peak is a floor under the tree's, so it never over-reports.
-/// (A process that lives less than a sample interval is still missed, unless it is CMD itself:
-/// `supervise` reads that one as it exits.)
 #[cfg(target_os = "macos")]
 pub(crate) fn largest_peak_kb(pids: &[i32]) -> u64 {
     pids.iter()
@@ -269,7 +242,6 @@ pub(crate) fn largest_peak_kb(_: &[i32]) -> u64 {
     0
 }
 
-/// Reads the `ProcKey { pid, start_time }` for a single PID (if alive and readable).
 #[allow(deprecated)]
 pub fn proc_key_of(pid: i32) -> Option<ProcKey> {
     if pid <= 0 {
@@ -284,7 +256,8 @@ pub fn proc_key_of(pid: i32) -> Option<ProcKey> {
                 start_time: ru.ri_proc_start_abstime,
             });
         }
-        // Fallback for processes where rusage returns EPERM (e.g., PID 1 on macOS): bsdinfo start.
+        // Constraint: proc_pid_rusage fails with EPERM for some processes, such as PID 1 on macOS;
+        // proc_bsdinfo still gives their start time.
         let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let bsz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
         if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bi).cast(), bsz) }
@@ -309,16 +282,8 @@ pub fn proc_key_of(pid: i32) -> Option<ProcKey> {
     }
 }
 
-/// The host `ProcKey` of the process group a client named in `PGID <reported> [<start>]`, which
-/// must be led by the client's own child. The client may run in another pid namespace than the
-/// server (a sandbox), where `reported` is the child's pid as the client sees it and names some
-/// other process here, so it is matched against the pid each of the client's children has in the
-/// client's namespace (`NSpid` at `peer_depth`, the client's depth below this server's), never used
-/// as is. A reported start time must match the live child's identity. Once the client's children
-/// have been reparented, the report must include the leader's start time and come from this server's
-/// own pid namespace. A late report from another namespace is dropped, and a sliced task's slice
-/// is still reaped. `None` when no such group is found. Reads only the client's children while it
-/// lives: it runs on a connection's reader.
+// Constraint: a client in another pid namespace reports pids as it sees them. Match them
+// against each child's NSpid at the client's depth; never use them as host pids.
 pub fn own_child_group_leader(
     peer: ProcKey,
     peer_depth: Option<usize>,
@@ -337,14 +302,15 @@ pub fn own_child_group_leader(
                 (reported_start.is_none_or(|start| child.start_time == start)
                     && parent_and_group(pid) == Some((peer.pid, pid))
                     && ns_pids(pid).get(depth - 1) == Some(&reported)
-                    // Reject a PID recycled while reading ownership or namespace membership.
+                    // Constraint: the kernel can reuse a pid while it is read, so its identity
+                    // is checked last.
                     && proc_key_of(pid) == Some(child))
                 .then_some(child)
             })
     {
         return Some(child);
     }
-    // Checked after the children: it may have died while they were read.
+    // Constraint: the peer can exit while its children are read, so this check comes after them.
     if !exited(peer) || peer_depth != Some(1) {
         return None;
     }
@@ -357,7 +323,6 @@ pub fn own_child_group_leader(
     })
 }
 
-/// Whether the process `key` has exited: gone, or a zombie its parent hasn't reaped.
 fn exited(key: ProcKey) -> bool {
     if proc_key_of(key.pid) != Some(key) {
         return true;
@@ -387,17 +352,16 @@ fn exited(key: ProcKey) -> bool {
     }
 }
 
-/// How deep `pid` sits below the pid namespace of this server's `/proc` (1: the same namespace).
 pub fn pid_ns_depth(pid: i32) -> Option<usize> {
     Some(ns_pids(pid).len()).filter(|&d| d > 0)
 }
 
-/// Host pids that may be `parent`'s child known in its namespace as `reported`.
 fn child_candidates(parent: i32, reported: i32) -> Vec<i32> {
     #[cfg(target_os = "linux")]
     {
         let _ = reported;
-        // Each thread's children (CONFIG_PROC_CHILDREN), else a scan of the process table.
+        // Constraint: /proc/<pid>/task/<tid>/children exists only with CONFIG_PROC_CHILDREN
+        // and lists only that thread's children.
         let mut found = None;
         for t in std::fs::read_dir(format!("/proc/{parent}/task"))
             .into_iter()
@@ -422,11 +386,11 @@ fn child_candidates(parent: i32, reported: i32) -> Vec<i32> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = parent;
-        vec![reported] // no pid namespaces
+        // Constraint: macOS has no pid namespaces, so a reported pid is the host pid.
+        vec![reported]
     }
 }
 
-/// `(ppid, pgid)` of a live process.
 fn parent_and_group(pid: i32) -> Option<(i32, i32)> {
     #[cfg(target_os = "macos")]
     {
@@ -439,13 +403,12 @@ fn parent_and_group(pid: i32) -> Option<(i32, i32)> {
     #[cfg(target_os = "linux")]
     {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // After ')': 0=state, 1=ppid, 2=pgrp.
+        // Constraint: /proc/<pid>/stat fields after the last ')': 0 state, 1 ppid, 2 pgrp.
         let mut f = stat[stat.rfind(')')? + 2..].split(' ').skip(1);
         Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
     }
 }
 
-/// `pid`'s number in each pid namespace it is in, from this server's (its `/proc`'s) inward.
 fn ns_pids(pid: i32) -> Vec<i32> {
     #[cfg(target_os = "linux")]
     {
@@ -463,7 +426,6 @@ fn ns_pids(pid: i32) -> Vec<i32> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        // No pid namespaces: a live process's pid is the only one.
         if proc_key_of(pid).is_some() {
             vec![pid]
         } else {
@@ -472,12 +434,10 @@ fn ns_pids(pid: i32) -> Vec<i32> {
     }
 }
 
-/// Reads the peer `ProcKey` from a connected `UnixStream`.
 pub fn peer_proc_key(stream: &UnixStream) -> Option<ProcKey> {
     peer_pid(stream).and_then(proc_key_of)
 }
 
-/// Reads the peer PID from a connected `UnixStream` (`LOCAL_PEERPID` / `SO_PEERCRED`).
 pub fn peer_pid(stream: &UnixStream) -> Option<i32> {
     use std::os::unix::io::AsRawFd;
     let fd = stream.as_raw_fd();
@@ -513,7 +473,6 @@ pub fn peer_pid(stream: &UnixStream) -> Option<i32> {
     }
 }
 
-/// Reads the peer's uid from a connected `UnixStream` (`getpeereid` / `SO_PEERCRED`).
 pub fn peer_user(stream: &UnixStream) -> Option<UserId> {
     use std::os::unix::io::AsRawFd;
     let fd = stream.as_raw_fd();
@@ -540,8 +499,6 @@ pub fn peer_user(stream: &UnixStream) -> Option<UserId> {
     }
 }
 
-/// Fresh request-time ancestry observation (walks parent PIDs all the way through **PID 1**,
-/// cycle-guarded, plus `pgrp_leader_parent` for reparented children in a governed process group).
 pub fn observe_req_ancestry(peer: Option<ProcKey>) -> (Option<i32>, Vec<ProcKey>, Option<ProcKey>) {
     let Some(peer_key) = peer else {
         return (None, Vec::new(), None);
@@ -558,7 +515,7 @@ pub fn observe_req_ancestry(peer: Option<ProcKey>) -> (Option<i32>, Vec<ProcKey>
         if let Some(entry) = by_pid.get(&cur_ppid) {
             ancestors.push(entry.key);
             if entry.key.pid == 1 {
-                break; // Included PID 1 (39-U2!), now stop.
+                break;
             }
             cur_ppid = entry.ppid;
         } else {
@@ -584,7 +541,6 @@ pub fn observe_req_ancestry(peer: Option<ProcKey>) -> (Option<i32>, Vec<ProcKey>
     (peer_pgid, ancestors, pgrp_leader_parent)
 }
 
-/// Stateful thin sampler handler keeping previous cumulative counters (outside `src/engine/`).
 pub struct Sampler {
     prev: Option<PrevSnapshot>,
     ceiling: Option<MemCeiling>,
@@ -620,7 +576,6 @@ impl Sampler {
         }
     }
 
-    /// Registers a task's grant-time rootful-slice baseline before `GRANT` is sent to the wrapper.
     #[cfg(target_os = "linux")]
     pub fn register_task_twin(&mut self, key: ProcKey, tracker: RootfulTwinTracker) {
         self.twin_trackers.insert(key, tracker);
@@ -667,7 +622,6 @@ impl Sampler {
             per_root_cur.push((*r, m));
         }
 
-        // Convert `union_cur` pids to skip-set for macOS yielding QoS counters (strictly outside U).
         let skip_pids: HashSet<i32> = union_cur.iter().map(|k| k.pid).collect();
         let cur_yielding = crate::yield_counters(&process_usage(&cur_table), &skip_pids);
 
@@ -702,7 +656,6 @@ impl Sampler {
                 let dt_ms = (dt_s * 1000.0).round().max(1.0) as u64;
                 let busy_cores = ((cur_busy - prev.busy) / dt_s).max(0.0);
 
-                // Reconstruct `union_prev` for the exact same frozen `roots` at `t_start`.
                 let mut union_prev: HashSet<ProcKey> = HashSet::new();
                 let mut per_root_prev: Vec<HashSet<ProcKey>> = Vec::new();
                 for r in roots {
@@ -714,7 +667,6 @@ impl Sampler {
                     reconcile_set_cpu(&prev.table, &cur_table, &union_prev, &union_cur);
                 let yielding_cores = crate::yielding_rate(&prev.yielding, &cur_yielding, dt_s);
 
-                // Per-root usage + overlap detection (ADR §5 P2 #5).
                 let mut per_root = Vec::with_capacity(roots.len());
                 for (idx, (r, cur_m)) in per_root_cur.iter().enumerate() {
                     let prev_m = &per_root_prev[idx];
@@ -723,7 +675,6 @@ impl Sampler {
                         .iter()
                         .filter_map(|k| cur_table.get(k).map(|e| e.rss_kb))
                         .sum();
-                    // True if this root's leader is inside another surviving root's member set.
                     let overlaps = r.root_proc.is_some_and(|rk| {
                         per_root_cur
                             .iter()
@@ -819,8 +770,6 @@ fn os_load1() -> f64 {
     l[0]
 }
 
-/// Parses `some avg10=<pct>` from a Linux PSI file (`/proc/pressure/memory` or
-/// `<cgroup>/memory.pressure`).
 #[cfg(any(target_os = "linux", test))]
 fn parse_psi_some_avg10(text: &str) -> Option<f64> {
     let some_line = text
@@ -833,8 +782,6 @@ fn parse_psi_some_avg10(text: &str) -> Option<f64> {
     (val.is_finite() && val >= 0.0).then_some(val + 0.0)
 }
 
-/// Returns true when host `MemAvailable` is below the scarcity reserve (`< 20%` of `MemTotal`),
-/// or when `MemTotal` is unavailable (`0`, failing safe so PSI protection stays active).
 #[cfg(any(target_os = "linux", test))]
 fn linux_host_mem_scarce(mem_total_mb: usize, mem_avail_mb: usize) -> bool {
     if mem_total_mb == 0 {
@@ -843,9 +790,6 @@ fn linux_host_mem_scarce(mem_total_mb: usize, mem_avail_mb: usize) -> bool {
     (mem_avail_mb as u128) * 100 < (mem_total_mb as u128) * LINUX_HOST_MEM_RESERVE_PCT
 }
 
-/// True for a `nicely` task's cgroup directory name: its slice (`nicely_<wrapper_pid>.slice`),
-/// else its scope (`nicely-<wrapper_pid>.scope`). Excludes server scopes
-/// (`nicely-serve-<pid>.scope`) and sibling cgroups (`app-t3code.slice`).
 #[cfg(any(target_os = "linux", test))]
 fn is_nicely_task_scope(name: &str) -> bool {
     name.strip_prefix("nicely-")
@@ -854,45 +798,35 @@ fn is_nicely_task_scope(name: &str) -> bool {
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Cumulative CPU time (µs) observed for a task's user-systemd slice and, when containers run
-/// under rootful Docker with the systemd cgroup driver, its root-level slice of the same name
-/// (`/sys/fs/cgroup/nicely_<wrapper_pid>.slice`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SliceCpu {
     own_usec: Option<u64>,
     twin_usec: Option<u64>,
 }
 
-/// Combined 1 s cgroup reading for one task: cumulative slice CPU plus instantaneous non-reclaimable
-/// memory (`memory.stat`) summed across the user slice and any rootful-twin container slice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SliceStats {
     cpu: SliceCpu,
     nonreclaimable_bytes: Option<u64>,
 }
 
-/// Filesystem identity `(st_dev, st_ino)` used to detect directory recreation.
 pub(crate) type DirIdentity = (u64, u64);
 
-/// Reads `(st_dev, st_ino)` from `meta`.
 pub(crate) fn meta_dev_ino(meta: &std::fs::Metadata) -> DirIdentity {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
 }
 
-/// Parses `usage_usec` from a cgroup v2 `cpu.stat` payload.
 pub(crate) fn parse_cpu_stat_usec(stat: &str) -> Option<u64> {
     stat.lines()
         .find_map(|l| l.strip_prefix("usage_usec ")?.parse::<u64>().ok())
 }
 
-/// Reads `usage_usec` from `<dir>/cpu.stat`.
 pub(crate) fn read_cpu_stat_usec(dir: &Path) -> Option<u64> {
     let stat = std::fs::read_to_string(dir.join("cpu.stat")).ok()?;
     parse_cpu_stat_usec(&stat)
 }
 
-/// Reads a single unsigned integer from `<dir>/<file>` (e.g. `memory.current`).
 pub(crate) fn read_cgroup_u64(dir: &Path, file: &str) -> Option<u64> {
     std::fs::read_to_string(dir.join(file))
         .ok()?
@@ -901,7 +835,6 @@ pub(crate) fn read_cgroup_u64(dir: &Path, file: &str) -> Option<u64> {
         .ok()
 }
 
-/// True when a cgroup v2 directory's `cgroup.events` reports `populated 1`.
 fn cgroup_dir_populated(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("cgroup.events")).is_ok_and(|events| {
         events.lines().any(|l| {
@@ -911,7 +844,6 @@ fn cgroup_dir_populated(dir: &Path) -> bool {
     })
 }
 
-/// Extracts the 12-character container ID prefix from a `docker-<id>.scope` directory name.
 fn parse_docker_scope_id(name: &str) -> Option<String> {
     let raw = name.strip_prefix("docker-")?.strip_suffix(".scope")?;
     if raw.is_empty() {
@@ -920,7 +852,6 @@ fn parse_docker_scope_id(name: &str) -> Option<String> {
     Some(raw.chars().take(12).collect())
 }
 
-/// Lists direct `docker-<id>.scope` child directories under `dir` with their `(dev, ino)`.
 fn list_docker_scopes(dir: &Path) -> Vec<(String, PathBuf, DirIdentity)> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -940,54 +871,34 @@ fn list_docker_scopes(dir: &Path) -> Vec<(String, PathBuf, DirIdentity)> {
     out
 }
 
-/// Root-level cgroup directory where rootful Docker with the systemd cgroup driver places
-/// containers started with `--cgroup-parent=nicely_<wrapper_pid>.slice`.
+// Constraint: rootful Docker with the systemd cgroup driver puts a container started with
+// `--cgroup-parent=nicely_<pid>.slice` at the cgroup root, outside the user's systemd tree.
 pub(crate) fn rootful_twin_slice_dir(cgroup_root: &Path, wrapper_pid: i32) -> PathBuf {
     cgroup_root.join(format!("nicely_{wrapper_pid}.slice"))
 }
 
-/// One live reading from [`RootfulTwinTracker::sample`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TwinSample {
-    /// Current live memory usage (`memory.current`, bytes) across the task's containers in the
-    /// root-level slice.
     pub mem_bytes: u64,
-    /// Cumulative CPU time (`usage_usec`, monotonically non-decreasing across slice recreations
-    /// and sequential container scopes) for this task's containers in the root-level slice.
     pub cpu_usec: u64,
-    /// Current non-reclaimable memory (bytes, from `memory.stat`) across the task's containers in
-    /// the root-level slice (`None` when unreadable).
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub nonreclaimable_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
 enum TwinMode {
-    /// The root-level slice was absent at task start (or a pre-existing slice was later removed
-    /// and recreated). Read the parent slice's totals and accumulate CPU across slice generations.
     WholeSlice {
-        /// `(dev, ino)` of the slice generation currently being read (`None` until first seen).
         cur_id: Option<DirIdentity>,
-        /// Last `usage_usec` observed in the current slice generation.
         cur_gen_cpu_usec: u64,
-        /// Cumulative `usage_usec` banked from earlier slice generations before recreation.
         cpu_offset_usec: u64,
     },
-    /// The root-level slice already existed at task start (recycled PID). Snapshot its existing
-    /// `docker-*.scope` children by `(name, (dev, ino))` and measure only scopes not in that set,
-    /// retaining each new scope's last seen `usage_usec` after it exits.
     NewScopesOnly {
-        /// `(dev, ino)` of the pre-existing parent slice directory.
         parent_id: DirIdentity,
-        /// `docker-*.scope` children present at task start, excluded from measurement.
         stale_scopes: HashSet<(String, DirIdentity)>,
-        /// Last observed `usage_usec` for each non-stale scope `(name, (dev, ino))`.
         scope_cpu_usec: HashMap<(String, DirIdentity), u64>,
     },
 }
 
-/// Tracks a task's root-level slice (`/sys/fs/cgroup/nicely_<wrapper_pid>.slice`) shared by both
-/// the wrapper sampler and the server sampler.
 #[derive(Clone, Debug)]
 pub(crate) struct RootfulTwinTracker {
     twin_dir: PathBuf,
@@ -1028,9 +939,6 @@ impl RootfulTwinTracker {
         self.detected
     }
 
-    /// Samples this task's containers in the root-level slice (`memory.current`, `cpu.stat` and
-    /// `memory.stat`). Returns `None` until the task actually creates a root-level slice (or a
-    /// non-stale `docker-*.scope` inside a pre-existing slice).
     pub(crate) fn sample(&mut self) -> Option<TwinSample> {
         match &mut self.mode {
             TwinMode::WholeSlice {
@@ -1139,10 +1047,6 @@ impl RootfulTwinTracker {
         }
     }
 
-    /// Checks whether this task's containers in the root-level slice still have running processes
-    /// at exit, returning `(has_processes, sorted_short_container_ids)` from populated
-    /// `docker-<id>.scope` directories. Ignores pre-existing stale scopes on recycled PIDs and
-    /// never writes to or stops the system slice.
     pub(crate) fn leftover_containers(&self) -> (bool, Vec<String>) {
         if !self.detected || !self.twin_dir.is_dir() {
             return (false, Vec::new());
@@ -1185,12 +1089,6 @@ impl RootfulTwinTracker {
     }
 }
 
-/// CPU time (µs) and instantaneous non-reclaimable memory (bytes, from `memory.stat`) of each
-/// task's user-systemd slice: the validated one from its kill handle in `task_cgroups` (ADR 0002
-/// §6), else the server's own user's `nicely_<wrapper_pid>.slice`, falling back to
-/// `app.slice/nicely-<wrapper_pid>.scope` only when the slice directory itself does not exist)
-/// and, via `twin_trackers`, any containers placed by rootful Docker in the root-level slice of
-/// the same name.
 #[cfg(any(target_os = "linux", test))]
 fn task_slice_stats(
     roots: &[SampleRoot],
@@ -1244,9 +1142,6 @@ fn task_slice_stats(
         .collect()
 }
 
-/// Non-reclaimable bytes from a cgroup v2 `memory.stat`: `anon + shmem` (both pinned under
-/// `MemorySwapMax=0`) plus unreclaimable kernel memory and `sock`; page cache and reclaimable slab
-/// are left out. `None` when no valid `anon` line exists.
 pub(crate) fn parse_cgroup_nonreclaimable_bytes(stat_text: &str) -> Option<u64> {
     let mut anon: Option<u64> = None;
     let mut shmem: u64 = 0;
@@ -1276,8 +1171,8 @@ pub(crate) fn parse_cgroup_nonreclaimable_bytes(stat_text: &str) -> Option<u64> 
     }
 
     let anon = anon?;
-    // `kernel` is MEMCG_KMEM, which obj_cgroup_charge_zswap charges and mem_cgroup_charge_skmem
-    // does not (Linux mm/memcontrol.c; Documentation/admin-guide/cgroup-v2.rst, memory.stat).
+    // Constraint: memory.stat `kernel` (MEMCG_KMEM) includes zswap but not `sock`, so `sock` is
+    // added on its own and zswap is not.
     let kernel_nonreclaimable = match kernel {
         Some(k) => k.saturating_sub(slab_reclaimable),
         None => kernel_explicit,
@@ -1294,10 +1189,6 @@ fn read_cgroup_nonreclaimable_bytes(dir: &Path) -> Option<u64> {
     parse_cgroup_nonreclaimable_bytes(&text)
 }
 
-/// Reads non-reclaimable bytes from the task's slice (`nicely_<pid>.slice/memory.stat`), falling
-/// back to `app.slice/nicely-<pid>.scope/memory.stat` only when the slice directory itself does
-/// not exist (no `busctl` / older wrapper). When the slice exists without `memory.stat` (e.g.
-/// memory controller not delegated), returns `None` cleanly.
 #[cfg(any(target_os = "linux", test))]
 fn read_task_own_nonreclaimable_bytes(slice_dir: &Path, wrapper_pid: i32) -> Option<u64> {
     if let Some(bytes) = read_cgroup_nonreclaimable_bytes(slice_dir) {
@@ -1312,16 +1203,13 @@ fn read_task_own_nonreclaimable_bytes(slice_dir: &Path, wrapper_pid: i32) -> Opt
     read_cgroup_nonreclaimable_bytes(&scope_dir)
 }
 
-/// The CPU half of [`task_slice_stats`], as [`add_slice_cpu`] takes it.
 fn slice_cpu(stats: &HashMap<ProcKey, SliceStats>) -> HashMap<ProcKey, SliceCpu> {
     stats.iter().map(|(&k, s)| (k, s.cpu)).collect()
 }
 
-/// Adds two cgroup CPU contributions to each task root and returns the total added (ms):
-/// - User-systemd slice delta beyond the already-counted process tree: `max(0, own_delta - tree_cpu)`,
-///   because the task's process tree runs inside the user slice.
-/// - Rootful Docker root-level slice delta (`twin_delta`), added directly because those containers
-///   are owned by `containerd-shim` outside the task's process tree and user slice.
+// Constraint: rootful Docker containers belong to containerd-shim, outside the task's process
+// tree and user slice, so their slice CPU is added whole while the user slice adds only CPU
+// beyond the tree's.
 fn add_slice_cpu(
     roots: &[SampleRoot],
     per_root: &mut [RootUsage],
@@ -1359,10 +1247,6 @@ fn add_slice_cpu(
     added
 }
 
-/// Extracts a task's cgroup directory from `/proc/<pid>/cgroup` (cgroup v2 `0::` line), anchored at
-/// `cgroup_root`: its `nicely_<pid>.slice`, else its `nicely-<pid>.scope`. Returns `None` if the
-/// process is not inside a `nicely` task cgroup so sibling cgroups (e.g. `app-t3code.slice`) are
-/// never read.
 #[cfg(any(target_os = "linux", test))]
 fn parse_proc_cgroup_v2_nicely_scope(cgroup_text: &str, cgroup_root: &Path) -> Option<PathBuf> {
     let rel = cgroup_text
@@ -1384,9 +1268,6 @@ fn parse_proc_cgroup_v2_nicely_scope(cgroup_text: &str, cgroup_root: &Path) -> O
     None
 }
 
-/// Whether a user's systemd manager delegates the memory controller, so task slices have a
-/// readable `memory.stat`: the server's own user's, or a running task's (`task_cgroups`), since
-/// a shared server's own user runs no tasks (ADR 0003).
 fn slice_memory_delegated(task_cgroups: &[(crate::engine::types::OwnerId, String)]) -> bool {
     let own = task_slice_dir(Path::new("/sys/fs/cgroup"), unsafe { libc::getuid() }, 0);
     let delegated = |slice: &Path| {
@@ -1397,8 +1278,6 @@ fn slice_memory_delegated(task_cgroups: &[(crate::engine::types::OwnerId, String
         && (delegated(&own) || task_cgroups.iter().any(|(_, d)| delegated(Path::new(d))))
 }
 
-/// The cgroup directory of the task slice the wrapper with pid `wrapper_pid` makes, under the user's
-/// systemd manager. The wrapper and the server both find it here: no message carries it.
 pub(crate) fn task_slice_dir(
     cgroup_root: &std::path::Path,
     uid: u32,
@@ -1411,7 +1290,6 @@ pub(crate) fn task_slice_dir(
         .join(format!("nicely_{wrapper_pid}.slice"))
 }
 
-/// The task's slice, else (no slice: busctl missing, or an older wrapper) its scope.
 #[cfg(any(target_os = "linux", test))]
 fn user_task_scope_path(cgroup_root: &Path, uid: u32, wrapper_pid: i32) -> Option<PathBuf> {
     (wrapper_pid > 0).then(|| {
@@ -1425,9 +1303,6 @@ fn user_task_scope_path(cgroup_root: &Path, uid: u32, wrapper_pid: i32) -> Optio
     })
 }
 
-/// Reads `memory.pressure` (`some avg10`) across active `nicely` task cgroup scopes for `roots`,
-/// returning the highest value seen or `None` if no active scope pressure is readable.
-/// Vanishing scopes (`ENOENT`, etc.) are safely ignored.
 #[cfg(any(target_os = "linux", test))]
 fn max_active_nicely_scope_psi(
     roots: &[SampleRoot],
@@ -1466,18 +1341,12 @@ fn max_active_nicely_scope_psi(
     max_psi
 }
 
-/// The tightest ancestor cgroup v2 directory whose `memory.max` caps the server's memory.
-/// Discovered once at server start; its `memory.max`, `memory.current`, and `memory.stat`
-/// are re-read on every sample so runtime limit changes take effect immediately.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemCeiling {
-    /// Canonical cgroup v2 path relative to the cgroup root (leading `/`).
     pub cgroup: String,
-    /// Filesystem directory of the ceiling cgroup.
     pub dir: PathBuf,
 }
 
-/// One live reading of a ceiling cgroup's `memory.max`, `memory.current`, and `memory.stat`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CeilingSample {
     pub limit_mb: usize,
@@ -1498,7 +1367,7 @@ fn parse_cgroup_memory_max(text: &str) -> Option<u64> {
 }
 
 fn parse_cgroup_reclaimable_bytes(stat_text: &str) -> u64 {
-    // Match Linux si_mem_available(): inactive_file + active_file + slab_reclaimable (excludes shmem/unevictable; cgroups lack wmark_low, covered by the 25% budget margin).
+    // Constraint: matches Linux si_mem_available(): inactive_file + active_file + slab_reclaimable.
     let mut reclaimable = 0u64;
     for line in stat_text.lines() {
         let mut parts = line.split_whitespace();
@@ -1514,17 +1383,13 @@ fn parse_cgroup_reclaimable_bytes(stat_text: &str) -> u64 {
     reclaimable
 }
 
-/// One live reading of the Linux daemon cgroup(s): total `memory.current` (only when requested
-/// for `--unmeasured` tasks) and non-reclaimable `memory.stat` `anon` (always when readable).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DaemonMemSample {
     pub mem_mb: Option<u64>,
     pub anon_mb: Option<u64>,
 }
 
-/// Parses the `anon <bytes>` entry from a Linux cgroup v2 `memory.stat` file.
-/// Uses `anon` only (matching `util.py`, and avoiding Linux 5.18+'s `kernel` counter which
-/// includes `slab_reclaimable`). Returns `None` when no valid `anon` line exists.
+// Constraint: anon only, since Linux 5.18+'s memory.stat `kernel` includes slab_reclaimable.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_cgroup_anon_bytes(stat_text: &str) -> Option<u64> {
     for line in stat_text.lines() {
@@ -1558,18 +1423,12 @@ fn default_docker_daemon_dirs(cgroup_root: &Path, uid: u32) -> [PathBuf; 3] {
     ]
 }
 
-/// How often [`DaemonCgroupSampler`] refreshes cached glob expansions (`read_dir` listings).
-/// Stays below heavy BuildKit RUN-step lifetimes (p10 2 s, median 4-5 s on rootless build hosts)
-/// while avoiding per-second directory scans on every tick.
+// Constraint: stays below the 2 s p10 lifetime of BuildKit RUN-step cgroups, or they go unseen.
 #[cfg(any(target_os = "linux", test))]
 pub const DAEMON_CGROUP_GLOB_REFRESH: Duration = Duration::from_secs(2);
 
-/// Keeps only top-most unique cgroup paths relative to `cgroup_root`.
-///
-/// Linux cgroup v2 `memory.current` and `memory.stat` are hierarchical (a parent already accounts
-/// for all descendant cgroups), so dropping exact duplicates and any path descending from another
-/// matched path guarantees a cgroup is never double-counted. Uses `Path::starts_with` (component-
-/// wise), so sibling prefixes like `foo` and `foobar` stay distinct.
+// Constraint: cgroup v2 memory.current and memory.stat include every descendant, so a nested
+// match would be counted twice.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn dedupe_topmost_cgroups(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths.sort_by(|a, b| {
@@ -1703,8 +1562,6 @@ fn sum_daemon_cgroup_dirs(
     }
 }
 
-/// Stateful Linux daemon cgroup sampler that caches glob directory listings across ticks and
-/// deduplicates nested cgroup matches so children are never double-counted.
 #[derive(Clone, Debug)]
 pub struct DaemonCgroupSampler {
     #[cfg(any(target_os = "linux", test))]
@@ -1755,13 +1612,6 @@ impl DaemonCgroupSampler {
         }
     }
 
-    /// Reads Linux daemon cgroup memory from `cgroup_root` at timestamp `now`:
-    /// - `DaemonCgroups::Default` checks rootless user `app.slice/docker.service`, then rootless
-    ///   user `docker.service`, then `system.slice/docker.service` (first readable wins).
-    /// - `DaemonCgroups::Configured` expands any globs (refreshing at most every
-    ///   `DAEMON_CGROUP_GLOB_REFRESH`), keeps only top-most unique cgroup paths, sums bytes across
-    ///   readable cgroups, and shifts to MB (`>> 20`). Vanished cgroups between refreshes are
-    ///   silently skipped; returns `None` (never `0`) when nothing is readable or the list is empty.
     #[cfg(any(target_os = "linux", test))]
     pub fn sample_at(
         &mut self,
@@ -1802,8 +1652,6 @@ impl DaemonCgroupSampler {
         }
     }
 
-    /// Samples Linux daemon cgroup memory outside `NICELY_TEST_MACHINE`. Returns absent (`None`)
-    /// fields on macOS or when no daemon cgroup is readable.
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     pub fn discover(&mut self, include_current: bool, now: Instant) -> DaemonMemSample {
         if machine::fixed().is_some() {
@@ -1821,7 +1669,6 @@ impl DaemonCgroupSampler {
     }
 }
 
-/// Stateless one-shot read of Linux daemon cgroup memory from `cgroup_root`.
 #[cfg(test)]
 pub(crate) fn sample_daemon_mem(
     cgroup_root: &Path,
@@ -1837,14 +1684,10 @@ pub(crate) fn sample_daemon_mem(
     )
 }
 
-/// The `NICELY_TEST_MACHINE` ceiling, standing in for the one [`discover_mem_ceiling`] finds.
 pub fn fixed_mem_ceiling() -> Option<usize> {
     machine::fixed()?.mem_ceiling
 }
 
-/// Discovers the tightest Linux cgroup v2 ancestor `memory.max` once at server start.
-/// Returns `None` on non-Linux, under `NICELY_TEST_MACHINE`, or when
-/// uncapped/unreadable.
 pub fn discover_mem_ceiling() -> Option<(MemCeiling, usize)> {
     if machine::fixed().is_some() {
         return None;
@@ -1860,8 +1703,8 @@ pub fn discover_mem_ceiling() -> Option<(MemCeiling, usize)> {
     }
 }
 
-/// Finds the tightest numeric `memory.max` along the server's cgroup v2 ancestor chain
-/// (outermost wins ties, because it accounts for sibling usage under the same limit).
+// Constraint: an outer cgroup's memory.max also covers its siblings, so on a tie the outermost
+// ancestor wins.
 #[cfg(any(target_os = "linux", test))]
 pub fn discover_mem_ceiling_from_str(
     proc_self_cgroup: &str,
@@ -1907,8 +1750,6 @@ pub fn discover_mem_ceiling_from_str(
     best.map(|(ceiling, bytes)| (ceiling, bytes_to_mb(bytes)))
 }
 
-/// Reads the ceiling cgroup's current `memory.max`, `memory.current`, and `memory.stat`.
-/// Returns `None` if `memory.max` is `max` or unreadable (falls back to host `MemAvailable`).
 pub fn sample_mem_ceiling(dir: &Path) -> Option<CeilingSample> {
     let limit_bytes =
         parse_cgroup_memory_max(&std::fs::read_to_string(dir.join("memory.max")).ok()?)?;
@@ -1928,7 +1769,6 @@ pub fn sample_mem_ceiling(dir: &Path) -> Option<CeilingSample> {
     })
 }
 
-/// Combines host memory with an optional ceiling sample into `(avail_mb, ceiling_limit_mb)`.
 pub fn effective_mem_mb(
     host_avail_mb: usize,
     ceiling: Option<CeilingSample>,
@@ -1939,14 +1779,10 @@ pub fn effective_mem_mb(
     }
 }
 
-/// Timeout for `docker info` when probing the macOS container VM memory.
 pub const DOCKER_INFO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How often the sampler thread refreshes the container VM memory budget.
 pub const CONTAINER_VM_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Parses `docker info --format '{{.MemTotal}} {{.OSType}}'` output into VM RAM (MB).
-/// Returns `None` unless the output is `<positive_bytes> linux` (>= 1 MB).
 pub fn parse_docker_info_vm_mem_mb(output: &str) -> Option<usize> {
     let mut parts = output.split_whitespace();
     let bytes_str = parts.next()?;
@@ -1959,11 +1795,8 @@ pub fn parse_docker_info_vm_mem_mb(output: &str) -> Option<usize> {
     (mb > 0).then_some(mb)
 }
 
-/// Consecutive fast failures (non-zero exit, missing binary, unparseable output) required before
-/// a live container VM budget switches off. Timeouts never switch the gate off.
 const CONTAINER_VM_OFF_AFTER_FAILURES: u32 = 3;
 
-/// Result of one `docker info` probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockerProbeResult {
     Ok(usize),
@@ -1977,8 +1810,6 @@ enum ContainerVmTransition {
     SwitchedOn(usize),
 }
 
-/// Runs `<docker_cmd> info --format '{{.MemTotal}} {{.OSType}}'` with a bounded timeout (killing
-/// the probe's process group on timeout) and parses its VM RAM in MB.
 pub fn probe_docker_vm_mem_mb(docker_cmd: &OsStr, timeout: Duration) -> DockerProbeResult {
     let mut cmd = std::process::Command::new(docker_cmd);
     cmd.args(["info", "--format", "{{.MemTotal}} {{.OSType}}"]);
@@ -1992,8 +1823,6 @@ pub fn probe_docker_vm_mem_mb(docker_cmd: &OsStr, timeout: Duration) -> DockerPr
     }
 }
 
-/// Cached container VM memory probe activated lazily on the first `--container-mem` task and
-/// refreshed periodically on the sampler thread thereafter.
 #[derive(Clone, Debug)]
 pub struct ContainerVmProbe {
     docker_cmd: Option<OsString>,
@@ -2007,12 +1836,6 @@ pub struct ContainerVmProbe {
 }
 
 impl ContainerVmProbe {
-    /// Configures lazy container VM probing without executing `docker info` at server start.
-    ///
-    /// On macOS (outside `NICELY_TEST_MACHINE`), arms `docker info` probing for the first
-    /// `--container-mem` task. On Linux, stays disabled because containers share the host kernel
-    /// and cgroups. In debug/test builds, `NICELY_TEST_DOCKER` overrides the docker command path
-    /// so tests can inject a fake script deterministically.
     pub fn configured() -> Self {
         #[cfg(debug_assertions)]
         let test_docker = std::env::var_os("NICELY_TEST_DOCKER");
@@ -2026,8 +1849,6 @@ impl ContainerVmProbe {
         } else {
             Some(OsString::from("docker"))
         };
-        // A test's fake docker answers, but under load its start alone can outlast the real bound,
-        // and the timeout would decide the test, not the code under it.
         #[cfg(debug_assertions)]
         let timeout = std::env::var("NICELY_TEST_DOCKER_TIMEOUT_MS")
             .ok()
@@ -2038,7 +1859,6 @@ impl ContainerVmProbe {
         Self::new_lazy(docker_cmd, timeout, CONTAINER_VM_REFRESH_INTERVAL)
     }
 
-    /// True if this server has a docker command configured for lazy probing.
     pub fn is_enabled(&self) -> bool {
         self.docker_cmd.is_some()
     }
@@ -2065,13 +1885,10 @@ impl ContainerVmProbe {
         }
     }
 
-    /// Runs the initial `docker info` probe on the first `--container-mem` task and arms
-    /// subsequent 60 s refreshes.
     pub fn probe_initial(&mut self, now: Instant) -> Option<usize> {
         self.probe_initial_with(now, probe_docker_vm_mem_mb)
     }
 
-    /// [`Self::probe_initial`], with `probe` standing in for `docker info`.
     fn probe_initial_with(
         &mut self,
         now: Instant,
@@ -2122,7 +1939,6 @@ impl ContainerVmProbe {
                 }
             }
             DockerProbeResult::TimedOut => {
-                // Daemon is alive but slow: keep the last good value and never switch off.
                 self.consecutive_failures = 0;
                 None
             }
@@ -2142,8 +1958,6 @@ impl ContainerVmProbe {
         }
     }
 
-    /// Refreshes like [`Self::refresh_if_due`], with `probe` standing in for `docker info`, and
-    /// says whether the gate switched.
     fn refresh_if_due_with(
         &mut self,
         now: Instant,
@@ -2180,15 +1994,11 @@ impl ContainerVmProbe {
         (self.cached_vm_mem_mb, transition)
     }
 
-    /// Refreshes the cached VM memory if active and `refresh_interval` has elapsed since `last_checked`.
     pub fn refresh_if_due(&mut self, now: Instant) -> Option<usize> {
         self.refresh_if_due_with(now, probe_docker_vm_mem_mb).0
     }
 }
 
-/// Returns true when available memory is below the 20% scarcity reserve on either the host
-/// (`MemAvailable < 20%` of `MemTotal`) or the ceiling cgroup (`ceiling_avail < 20%` of
-/// `ceiling memory.max`). Fails safe (`true`) when a total is `0`.
 #[cfg(any(target_os = "linux", test))]
 fn linux_mem_scarce(
     host_total_mb: usize,
@@ -2199,7 +2009,6 @@ fn linux_mem_scarce(
         || ceiling.is_some_and(|c| linux_host_mem_scarce(c.limit_mb, c.avail_mb))
 }
 
-/// Evaluates the Linux scarcity-gated memory-pressure backstop and formats the `"psi N%"` label.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn linux_mem_pressure_decision(
     host_psi_some10: Option<f64>,
@@ -2320,7 +2129,6 @@ mod tests {
 
     #[test]
     fn two_generations_reaped_in_one_interval_do_not_double_count_historical_cpu() {
-        // ADR §5 P1 #5: C(own=20ms) and G(own=80ms) at t_start; C reaps G, P reaps C with 0 new CPU.
         let (kp, ep) = proc_entry(10, 1, 0.0, 0.0);
         let (kc, ec) = proc_entry(20, 10, 0.020, 0.0);
         let (kg, eg) = proc_entry(30, 20, 0.080, 0.0);
@@ -2337,8 +2145,6 @@ mod tests {
 
     #[test]
     fn surviving_reparented_descendant_is_not_subtracted_from_parent_reaped_delta() {
-        // ADR §5 P1 #5 (round 4): C(10ms) exits and is reaped by P (P.reaped delta = 60ms),
-        // while G(100ms) survives OUTSIDE P's tree in cur_table -> must report 50ms, NOT 0ms!
         let (kp, ep) = proc_entry(10, 1, 0.0, 0.0);
         let (kc, ec) = proc_entry(20, 10, 0.010, 0.0);
         let (kg, eg) = proc_entry(30, 20, 0.100, 0.0);
@@ -2346,7 +2152,6 @@ mod tests {
         let prev_set = HashSet::from([kp, kc, kg]);
 
         let (_, ep_end) = proc_entry(10, 1, 0.0, 0.060);
-        // G survived in cur_table (reparented to PID 1, outside cur_set!).
         let (_, eg_end) = proc_entry(30, 1, 0.100, 0.0);
         let cur = HashMap::from([(kp, ep_end), (kg, eg_end)]);
         let cur_set = HashSet::from([kp]);
@@ -2361,11 +2166,9 @@ mod tests {
     #[test]
     fn linux_backstop_decision_table() {
         let ceiling = |limit_mb, avail_mb| Some(CeilingSample { limit_mb, avail_mb });
-        // 24 GiB ceilings: 4 GiB avail = 16.7% (scarce), 10 GiB = 42% and 20 GiB = 83% (ample).
         let tight = ceiling(24 * 1024, 4 * 1024);
         let ample = ceiling(24 * 1024, 10 * 1024);
         let loose = ceiling(24 * 1024, 20 * 1024);
-        // (name, host psi, scope psi, MemTotal, MemAvailable, ceiling, trips, label)
         type Row<'a> = (
             &'a str,
             Option<f64>,
@@ -2378,53 +2181,32 @@ mod tests {
         );
         #[rustfmt::skip]
         let rows: [Row; 27] = [
-            // Orchestra live incident: host PSI 92.34% from sibling app-t3code.slice MemoryHigh,
-            // MemAvailable 10.4 GB / 32.6 GB (32% free >= 20% reserve), active nicely scope PSI 0%.
             ("sibling MemoryHigh noise, host ample", Some(92.34), Some(0.0), 32_600, 10_400, None, false, Some("psi 92.34%")),
             ("sibling noise, no active scopes yet", Some(92.34), None, 32_600, 10_400, None, false, Some("psi 92.34%")),
-            // Host PSI >= 20% AND MemAvailable < 20% of MemTotal -> trips even with 0% scope PSI.
             ("host psi with host scarcity", Some(25.0), Some(0.0), 32_600, 5_000, None, true, Some("psi 25.00%")),
-            // Exact boundaries: 20.0% PSI and 19.99% free trips; exact 20.0% free does not.
             ("host psi 20.0%, 19.99% free", Some(20.0), Some(0.0), 10_000, 1_999, None, true, None),
             ("host psi 20.0%, exact 20.0% free", Some(20.0), Some(0.0), 10_000, 2_000, None, false, None),
             ("host psi 19.99%, 10% free", Some(19.99), Some(0.0), 10_000, 1_000, None, false, None),
-            // Low MemAvailable without PSI stalls: free_mem_mb() already caps grants by mem_avail_mb.
             ("low free ram, no stall pressure", Some(5.0), Some(0.0), 32_600, 2_000, None, false, Some("psi 5.00%")),
-            // One task stalling against its own MemoryMax while host RAM is ample must not trip
-            // the global backstop, while still surfacing the scope PSI in the label.
             ("scope psi, host ample", Some(4.5), Some(32.5), 32_600, 16_000, None, false, Some("psi 32.50%")),
-            // Same when host PSI is missing and an enclosing cgroup ceiling also has ample headroom.
             ("scope psi, no host psi, ceiling ample", None, Some(85.0), 32_600, 16_000, ample, false, Some("psi 85.00%")),
-            // Exact 20.0% free boundary with scope PSI at 20.0% is not scarce -> does not trip.
             ("scope psi 20.0%, exact 20.0% host free", Some(0.0), Some(20.0), 10_000, 2_000, None, false, None),
             ("scope psi 20.0%, exact 20.0% ceiling free", None, Some(20.0), 32_600, 16_000, ceiling(10_000, 2_000), false, None),
-            // Host scarce (< 20% free) with low or missing host PSI and scope PSI >= 20% -> trips.
             ("scope psi 20.0%, host scarce", Some(5.0), Some(20.0), 10_000, 1_999, None, true, Some("psi 20.00%")),
             ("scope psi 22.0%, no host psi, host scarce", None, Some(22.0), 32_600, 5_000, None, true, Some("psi 22.00%")),
-            // Scope PSI below the 20% threshold stays false even under scarcity.
             ("scope psi 19.99%, host scarce", Some(5.0), Some(19.99), 10_000, 1_999, None, false, None),
             ("scope psi 19.99%, no host psi, host scarce", None, Some(19.99), 32_600, 5_000, None, false, None),
-            // Host ample, but enclosing cgroup ceiling is scarce (4 GiB / 24 GiB = 16.7% < 20%).
             ("scope psi 25%, ceiling scarce", Some(0.0), Some(25.0), 32_600, 16_000, tight, true, Some("psi 25.00%")),
             ("scope psi 19.99%, ceiling scarce", Some(0.0), Some(19.99), 32_600, 16_000, tight, false, None),
-            // MemTotal == 0 fail-safe: scope PSI >= 20% trips, 19.99% stays false.
             ("mem_total 0, scope psi 25%", None, Some(25.0), 0, 0, None, true, None),
             ("mem_total 0, scope psi 25%, host psi 5%", Some(5.0), Some(25.0), 0, 10_000, None, true, None),
             ("mem_total 0, scope psi 19.99%", None, Some(19.99), 0, 0, None, false, None),
-            // mem_total == 0 fails safe: cannot prove ample free RAM, so host PSI >= 20% still trips.
             ("mem_total 0, host psi 25%", Some(25.0), None, 0, 0, None, true, None),
             ("mem_total 0, host psi 25%, scope 0%", Some(25.0), Some(0.0), 0, 10_000, None, true, None),
-            // Host PSI below threshold stays false even when mem_total == 0.
             ("mem_total 0, host psi 10%", Some(10.0), None, 0, 0, None, false, None),
-            // Both PSI sources missing -> false + "unknown".
             ("both psi missing", None, None, 32_600, 1_000, None, false, Some("unknown")),
-            // Host RAM is ample (9 GiB / 29 GiB = 31%), but ceiling is scarce (4 GiB / 24 GiB = 16.7%):
-            // host PSI >= 20% must trip the backstop.
             ("host psi, host ample, ceiling scarce", Some(25.0), Some(0.0), 29 * 1024, 9 * 1024, tight, true, None),
-            // Both host (31%) and ceiling (42%) have ample headroom: sibling MemoryHigh PSI stays ignored.
             ("sibling noise, host and ceiling ample", Some(92.34), Some(0.0), 29 * 1024, 9 * 1024, ample, false, None),
-            // Host itself is scarce (5 GiB / 29 GiB = 17.2%) even though ceiling is ample (20 / 24 GiB):
-            // host PSI >= 20% still trips.
             ("host psi, host scarce, ceiling ample", Some(25.0), Some(0.0), 29 * 1024, 5 * 1024, loose, true, None),
         ];
         for (name, host_psi, scope_psi, total, avail, ceiling, trips, label) in rows {
@@ -2445,20 +2227,17 @@ full avg10=88.00 avg60=40.00 avg300=10.00 total=12345
 ";
         assert_eq!(parse_psi_some_avg10(standard), Some(12.34));
 
-        // Reordered lines still read `some`, not `full`.
         let reordered = "\
 full avg10=88.00 avg60=40.00 avg300=10.00 total=12345
 some avg10=0.00 avg60=0.00 avg300=0.00 total=0
 ";
         assert_eq!(parse_psi_some_avg10(reordered), Some(0.0));
 
-        // Negative zero normalizes to positive zero so label formatting never emits `-0.00%`.
         assert_eq!(
             parse_psi_some_avg10("some avg10=-0.00 avg60=0.00").map(|v| format!("psi {v:.2}%")),
             Some("psi 0.00%".into())
         );
 
-        // Missing `some`, malformed, negative, NaN, or infinite values return None.
         for bad in [
             "",
             "full avg10=50.00 avg60=0.00 total=1",
@@ -2476,7 +2255,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
     fn parse_proc_cgroup_v2_nicely_scope_filters_to_task_scopes_only() {
         let root = Path::new("/sys/fs/cgroup");
 
-        // Standard user systemd task scope.
         assert_eq!(
             parse_proc_cgroup_v2_nicely_scope(
                 "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nicely-4242.scope\n",
@@ -2489,7 +2267,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             )
         );
 
-        // Hybrid cgroup v1 + v2 and sub-cgroup inside a task scope.
         assert_eq!(
             parse_proc_cgroup_v2_nicely_scope(
                 "12:pids:/user.slice/ignored\n0::/custom.slice/nicely-99.scope/sub\n",
@@ -2498,7 +2275,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             Some(root.join("custom.slice/nicely-99.scope"))
         );
 
-        // A task in a slice of its own: the slice, where its containers' pressure shows too.
         assert_eq!(
             parse_proc_cgroup_v2_nicely_scope(
                 "0::/user.slice/user-1000.slice/user@1000.service/nicely_4242.slice/nicely-4242.scope\n",
@@ -2507,7 +2283,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             Some(root.join("user.slice/user-1000.slice/user@1000.service/nicely_4242.slice"))
         );
 
-        // Sibling slices, server scopes, invalid names, and path traversal are rejected.
         for rejected in [
             "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/t3.scope\n",
             "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nicely-serve-123.scope\n",
@@ -2530,11 +2305,9 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         use crate::engine::types::{OwnerId, TaskId};
 
         let tmp = tempfile::tempdir().unwrap();
-        // Another user's slice, the one the task's kill handle resolved to.
         let theirs = tmp
             .path()
             .join("user.slice/user-2000.slice/user@2000.service/nicely_101.slice");
-        // A decoy at the path built from the server's own uid.
         let ours = task_slice_dir(tmp.path(), 1000, 101);
         for (d, usec) in [(&theirs, 4_000_000), (&ours, 9_000_000)] {
             std::fs::create_dir_all(d).unwrap();
@@ -2571,8 +2344,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             pgid: None,
             root_proc: Some(key(pid)),
         };
-        // Task 1 hands work to a container in its slice; task 2's slice holds only its tree; task 3
-        // has no slice (cgroups turned off); a lease's wrapper pid has a stray slice, never counted.
         let roots = [
             root(OwnerId::Task(TaskId(1)), 101),
             root(OwnerId::Task(TaskId(2)), 102),
@@ -2632,7 +2403,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         assert_eq!(per_root[3].cpu_ms, 300);
         assert_eq!(added, 2_200);
 
-        // A slice that appeared since the last sample counts from zero.
         stat(103, 700_000);
         let cur = slice_cpu(&task_slice_stats(
             &roots,
@@ -2655,24 +2425,20 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         let cg_root = tmp.path().join("cgroup");
         let uid = 1000;
 
-        // Helper to write a file with parent directories.
         let write_file = |p: PathBuf, content: &str| {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, content).unwrap();
         };
 
-        // 1. Sibling cgroup under heavy MemoryHigh pressure (must NEVER be picked up).
         write_file(
             cg_root.join("user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/memory.pressure"),
             "some avg10=95.00 avg60=90.00 avg300=80.00 total=999\n",
         );
 
-        // Unscoped task (NICELY_CGROUP=0) running in app-t3code.slice -> must NOT read sibling PSI.
         write_file(
             proc_root.join("2001/cgroup"),
             "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice\n",
         );
-        // Lease (`nicely run`) running in app-t3code.slice -> must NOT read sibling PSI.
         write_file(
             proc_root.join("2002/cgroup"),
             "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice\n",
@@ -2701,7 +2467,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             None
         );
 
-        // 2. Scoped task A in custom slice (via /proc/<pgid>/cgroup) with 4.5% PSI.
         write_file(
             proc_root.join("2010/cgroup"),
             "0::/custom.slice/nicely-1010.scope\n",
@@ -2711,13 +2476,11 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             "some avg10=4.50 avg60=1.00 avg300=0.50 total=10\n",
         );
 
-        // 3. Scoped task B whose pgid is not yet reported (None) -> discovered via wrapper pid fallback.
         write_file(
             cg_root.join("user.slice/user-1000.slice/user@1000.service/app.slice/nicely-1011.scope/memory.pressure"),
             "some avg10=28.75 avg60=10.00 avg300=2.00 total=500\n",
         );
 
-        // 4. Vanished scope C (cgroup entry points to scope whose directory is already gone).
         write_file(
             proc_root.join("2012/cgroup"),
             "0::/custom.slice/nicely-1012.scope\n",
@@ -2754,8 +2517,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             Some(28.75)
         );
 
-        // 5. A task in a slice of its own, pgid not yet reported: found by its wrapper pid, with
-        // the pressure of everything in the slice.
         write_file(
             cg_root.join(
                 "user.slice/user-1000.slice/user@1000.service/nicely_1013.slice/memory.pressure",
@@ -2796,7 +2557,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             "/user.slice/user-900.slice/user@900.service/app.slice/nicely.service";
         const NICELY: &str =
             "0::/user.slice/user-900.slice/user@900.service/app.slice/nicely.service\n";
-        // memory.max per ancestor from USER_SLICE down to SERVICE, in GiB; None writes "max".
         let chain = |max: [Option<usize>; 5]| {
             [USER_SLICE, USER_900, USER_MANAGER, APP_SLICE, SERVICE]
                 .into_iter()
@@ -2804,7 +2564,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                 .collect()
         };
         let all_max = || chain([None; 5]);
-        // (name, /proc/self/cgroup, memory.max writes, root subdir, expected (cgroup, GiB))
         type Row<'a> = (
             &'a str,
             &'a str,
@@ -2821,7 +2580,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                 "",
                 Some((USER_900, 24)),
             ),
-            // A container with its own cgroup namespace sees `0::/` and memory.max at the root.
             (
                 "own cgroup namespace root",
                 "0::/\n",
@@ -2836,7 +2594,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                 "",
                 Some((USER_MANAGER, 18)),
             ),
-            // Tie: same memory.max on parent and child keeps the outer ancestor (it accounts for siblings).
             (
                 "tie prefers the outer ancestor",
                 NICELY,
@@ -2844,7 +2601,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                 "",
                 Some((USER_900, 18)),
             ),
-            // Server's own cgroup wins if strictly tighter than every ancestor.
             (
                 "own cgroup strictly tighter",
                 NICELY,
@@ -2902,8 +2658,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         let gib = 1024u64 * 1024 * 1024;
         let slice = "/user.slice/user-900.slice";
 
-        // 24 GiB limit, 18 GiB memory.current dominated by 12 GiB inactive_file + 2 GiB active_file
-        // + 1 GiB slab_reclaimable, with 2 GiB anon + 1 GiB slab_unreclaimable = 3 GiB non-reclaimable.
         write_cg(cg, slice, "memory.max", &format!("{}\n", 24 * gib));
         write_cg(cg, slice, "memory.current", &format!("{}\n", 18 * gib));
         write_cg(
@@ -2926,7 +2680,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         assert_eq!(sample.limit_mb, 24 * 1024);
         assert_eq!(sample.avail_mb, 21 * 1024);
 
-        // min(host MemAvailable, ceiling available) applies in both directions.
         assert_eq!(
             effective_mem_mb(25 * 1024, Some(sample)),
             (21 * 1024, Some(24 * 1024))
@@ -2936,7 +2689,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             (10 * 1024, Some(24 * 1024))
         );
 
-        // Heavy anon + shmem usage reduces availability (shmem is inside `file`, never discounted).
         write_cg(cg, slice, "memory.current", &format!("{}\n", 20 * gib));
         write_cg(
             cg,
@@ -2953,13 +2705,11 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         let anon_sample = sample_mem_ceiling(&dir).expect("anon sample");
         assert_eq!(anon_sample.avail_mb, 6 * 1024);
 
-        // Runtime limit changes are picked up on the next sample without rediscovery.
         write_cg(cg, slice, "memory.max", &format!("{}\n", 16 * gib));
         let shrunk = sample_mem_ceiling(&dir).expect("shrunk sample");
         assert_eq!(shrunk.limit_mb, 16 * 1024);
         assert_eq!(shrunk.avail_mb, 0);
 
-        // Lifting memory.max back to `max` disables the ceiling on the next sample.
         write_cg(cg, slice, "memory.max", "max\n");
         assert_eq!(sample_mem_ceiling(&dir), None);
     }
@@ -2989,7 +2739,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             None
         );
 
-        // A 0 or <1 MiB inner memory.max must not shadow a valid outer ceiling.
         let gib = 1024u64 * 1024 * 1024;
         write_cg(cg, "/user.slice", "memory.max", &format!("{}\n", 24 * gib));
         let (_, limit_mb) =
@@ -3001,19 +2750,15 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
     fn default_mem_budget_derives_from_ceiling_and_explicit_flag_wins() {
         let host_phys = 29 * 1024;
         let ceiling = 24 * 1024;
-        // 3/4 of min(29 GiB, 24 GiB) = 18 GiB.
         assert_eq!(
             default_mem_budget_mb(host_phys, Some(ceiling), None),
             18 * 1024
         );
-        // Without a ceiling: 3/4 of physical RAM.
         assert_eq!(default_mem_budget_mb(64 * 1024, None, None), 48 * 1024);
-        // When physical RAM is tighter than the ceiling, physical RAM wins.
         assert_eq!(
             default_mem_budget_mb(16 * 1024, Some(ceiling), None),
             12 * 1024
         );
-        // Explicit --mem-budget always wins, whether above or below the ceiling-derived default.
         assert_eq!(
             default_mem_budget_mb(host_phys, Some(ceiling), Some(20_000)),
             20_000
@@ -3034,7 +2779,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             parse_docker_info_vm_mem_mb("  17179869184   linux  \n"),
             Some(16384)
         );
-        // Non-linux OSType, zero/tiny bytes, missing or extra tokens, garbage -> None.
         for bad in [
             "",
             "8589934592",
@@ -3050,8 +2794,8 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         }
     }
 
-    /// Writes an executable script from a child process: a write descriptor held here would be
-    /// inherited by other tests' forks, and exec of the script would fail with ETXTBSY (Linux).
+    // Constraint: on Linux, exec of a file another process holds open for writing fails with
+    // ETXTBSY, and other tests' forks inherit any write descriptor held here.
     fn script(path: &std::path::Path, body: &str) {
         let mut c = std::process::Command::new("sh")
             .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
@@ -3084,15 +2828,11 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             ),
         );
 
-        // A probe that answers returns as soon as it exits; an hour's bound only keeps a slow
-        // start on a loaded machine from reading as a timeout.
         let answered = Duration::from_secs(3600);
-        // Working docker -> Ok(VM MB).
         assert_eq!(
             probe_docker_vm_mem_mb(good.as_os_str(), answered),
             DockerProbeResult::Ok(8192)
         );
-        // Non-zero exit, unparseable output or missing binary -> Failed.
         for cmd in [fail, bad, tmp.path().join("no-such-docker")] {
             assert_eq!(
                 probe_docker_vm_mem_mb(cmd.as_os_str(), answered),
@@ -3100,7 +2840,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                 "{cmd:?}"
             );
         }
-        // Hanging docker -> TimedOut and process group killed.
         assert_eq!(
             probe_docker_vm_mem_mb(hang.as_os_str(), Duration::from_millis(200)),
             DockerProbeResult::TimedOut
@@ -3116,9 +2855,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         }
     }
 
-    /// A `docker info` stand-in that always answers `res`. The probe's timing and process
-    /// handling are [`docker_probe_handles_success_failure_and_timeout`]'s; these tests check
-    /// what the gate does with each answer, so they never race a real timeout.
     fn answers(res: DockerProbeResult) -> impl FnOnce(&OsStr, Duration) -> DockerProbeResult {
         move |_, _| res
     }
@@ -3133,7 +2869,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         );
         let mut ran = false;
         assert_eq!(probe.vm_mem_mb(), None);
-        // Before probe_initial, a refresh never executes docker even after the interval.
         assert_eq!(
             probe.refresh_if_due_with(t0 + Duration::from_secs(120), |_, _| {
                 ran = true;
@@ -3143,14 +2878,12 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         );
         assert!(!ran, "dormant probe must not invoke docker");
 
-        // First --container-mem task triggers probe_initial.
         assert_eq!(
             probe.probe_initial_with(t0, answers(DockerProbeResult::Ok(4096))),
             Some(4096)
         );
         assert_eq!(probe.vm_mem_mb(), Some(4096));
 
-        // Before 60 s elapses, the cached value stays and docker isn't asked.
         assert_eq!(
             probe.refresh_if_due_with(t0 + Duration::from_secs(30), |_, _| {
                 ran = true;
@@ -3160,7 +2893,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         );
         assert!(!ran, "a refresh before the interval must not invoke docker");
 
-        // Once 60 s has elapsed, probe refreshes and picks up 8192 MB.
         assert_eq!(
             probe.refresh_if_due_with(
                 t0 + Duration::from_secs(60),
@@ -3178,7 +2910,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         let lazy =
             || ContainerVmProbe::new_lazy(Some("docker".into()), DOCKER_INFO_TIMEOUT, interval);
 
-        // Initial probe with no prior value stays off on fast failure or timeout.
         for res in [Failed, TimedOut] {
             let mut startup = lazy();
             assert_eq!(
@@ -3189,7 +2920,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             assert_eq!(startup.vm_mem_mb(), None, "{res:?}");
         }
 
-        // Initial probe healthy at 8192 MB.
         let mut probe = lazy();
         assert_eq!(probe.probe_initial_with(t0, answers(Ok(8192))), Some(8192));
         assert_eq!(probe.vm_mem_mb(), Some(8192));
@@ -3200,19 +2930,15 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             probe.refresh_if_due_with(t0 + interval * step as u32, answers(res))
         };
 
-        // Repeated timeouts keep the last good value and never switch off or log off.
         for _ in 0..4 {
             assert_eq!(refresh(TimedOut), (Some(8192), None));
         }
 
-        // One or two fast failures keep the last good value.
         assert_eq!(refresh(Failed), (Some(8192), None));
         assert_eq!(refresh(Failed), (Some(8192), None));
 
-        // A timeout breaks the fast-failure streak and keeps the last good value.
         assert_eq!(refresh(TimedOut), (Some(8192), None));
 
-        // Three consecutive fast failures finally switch off the gate and log once.
         assert_eq!(refresh(Failed), (Some(8192), None));
         assert_eq!(refresh(Failed), (Some(8192), None));
         assert_eq!(
@@ -3220,18 +2946,14 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             (None, Some(ContainerVmTransition::SwitchedOff))
         );
 
-        // Further failures stay off and do not log again.
         assert_eq!(refresh(Failed), (None, None));
 
-        // Recovery restores the gate with the new VM size and logs once.
         assert_eq!(
             refresh(Ok(4096)),
             (Some(4096), Some(ContainerVmTransition::SwitchedOn(4096)))
         );
-        // Steady healthy refresh does not log again.
         assert_eq!(refresh(Ok(4096)), (Some(4096), None));
 
-        // Two fast failures followed by success reset the failure counter.
         assert_eq!(refresh(Failed), (Some(4096), None));
         assert_eq!(refresh(Failed), (Some(4096), None));
         assert_eq!(refresh(Ok(8192)), (Some(8192), None));
@@ -3264,11 +2986,9 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             DaemonCgroups::Default,
         );
 
-        // First sample: 24 GiB limit, 4 GiB non-reclaimable -> 20 GiB ceiling avail < 25 GiB host.
         let (avail, limit, _) = sampler.sample_mem(25 * 1024);
         assert_eq!((avail, limit), (20 * 1024, Some(24 * 1024)));
 
-        // Runtime limit change to 16 GiB with 6 GiB anon -> 10 GiB avail.
         write_cg(cg, slice, "memory.max", &format!("{}\n", 16 * gib));
         write_cg(cg, slice, "memory.current", &format!("{}\n", 16 * gib));
         write_cg(
@@ -3280,7 +3000,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         let (avail, limit, _) = sampler.sample_mem(25 * 1024);
         assert_eq!((avail, limit), (10 * 1024, Some(16 * 1024)));
 
-        // Runtime removal (`max`) falls back to host MemAvailable.
         write_cg(cg, slice, "memory.max", "max\n");
         let (avail, limit, _) = sampler.sample_mem(25 * 1024);
         assert_eq!((avail, limit), (25 * 1024, None));
@@ -3292,13 +3011,11 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         let cg = tmp.path();
         let mib = 1024u64 * 1024;
 
-        // No daemon cgroup present -> None.
         assert_eq!(
             sample_daemon_mem(cg, 1000, &DaemonCgroups::Default, true).mem_mb,
             None
         );
 
-        // System rootful docker.service only -> reads system memory.current.
         write_cg(
             cg,
             "system.slice/docker.service",
@@ -3310,7 +3027,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             Some(512)
         );
 
-        // Direct user rootless docker.service takes precedence over system docker.service.
         write_cg(
             cg,
             "user.slice/user-1000.slice/user@1000.service/docker.service",
@@ -3322,7 +3038,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             Some(320)
         );
 
-        // Rootless docker.service under app.slice takes highest precedence.
         write_cg(
             cg,
             "user.slice/user-1000.slice/user@1000.service/app.slice/docker.service",
@@ -3334,7 +3049,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             Some(768)
         );
 
-        // Another user without rootless docker still falls back to system docker.service.
         assert_eq!(
             sample_daemon_mem(cg, 2000, &DaemonCgroups::Default, true).mem_mb,
             Some(512)
@@ -3363,7 +3077,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             .unwrap();
         };
 
-        // Pre-existing root-level slice for recycled PID 202 with two stale containers before grant.
         let recycled_slice = rootful_twin_slice_dir(cg_root, 202);
         let stale_a = recycled_slice.join("docker-aaaa11111111.scope");
         let stale_b = recycled_slice.join("docker-bbbb22222222.scope");
@@ -3371,28 +3084,23 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         write_stat(&stale_a, 50_000_000);
         write_stat(&stale_b, 49_000_000);
 
-        // Lease PID 204 has a root-level slice; leases must never be counted.
         let lease_slice = rootful_twin_slice_dir(cg_root, 204);
         write_stat(&lease_slice, 1_000_000);
 
-        // User slices for tasks 201 and 202.
         write_stat(&user.join("nicely_201.slice"), 500_000);
         write_stat(&user.join("nicely_202.slice"), 500_000);
 
         let roots = [
-            // Task 1 (PID 201): no root-level slice at grant (normal case).
             SampleRoot {
                 id: OwnerId::Task(TaskId(1)),
                 pgid: None,
                 root_proc: Some(key(201)),
             },
-            // Task 2 (PID 202): root-level slice already exists at grant (recycled PID).
             SampleRoot {
                 id: OwnerId::Task(TaskId(2)),
                 pgid: None,
                 root_proc: Some(key(202)),
             },
-            // Lease (PID 204): never counted.
             SampleRoot {
                 id: OwnerId::Lease(LeaseId(1)),
                 pgid: None,
@@ -3400,15 +3108,10 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             },
         ];
 
-        // Server snapshots grant-time baselines before sending GRANT to the wrappers.
         let mut trackers = HashMap::new();
         trackers.insert(key(201), RootfulTwinTracker::new(cg_root, 201));
         trackers.insert(key(202), RootfulTwinTracker::new(cg_root, 202));
 
-        // Tick 1:
-        // - Task 1 starts container 1 in a fresh root-level slice (2000 ms CPU).
-        // - In Task 2's pre-existing slice, stale sibling B exits (rmdir) while stale A keeps
-        //   burning CPU (+10 s); neither must be credited to Task 2.
         let task1_slice = rootful_twin_slice_dir(cg_root, 201);
         write_stat(&task1_slice, 2_000_000);
         std::fs::remove_dir_all(&stale_b).unwrap();
@@ -3435,12 +3138,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         assert_eq!(per_root[2].cpu_ms, 200, "leases never get twin CPU");
         assert_eq!(added1, 300 + 2_000 + 300);
 
-        // Tick 2:
-        // - Task 1's root-level slice is removed and recreated with a new inode between two
-        //   containers (counter resets to 0 and reaches 900 ms). Keep a placeholder file to
-        //   guarantee the recreated directory gets a distinct inode.
-        // - Task 2 starts its own container scope `docker-cccc33333333.scope` (1400 ms CPU)
-        //   while stale A keeps burning CPU (+5 s). Only the new scope's 1400 ms counts.
         let inode_pin = cg_root.join("pin_old_inode");
         std::fs::rename(&task1_slice, &inode_pin).unwrap();
         write_stat(&task1_slice, 900_000);
@@ -3483,14 +3180,12 @@ active_anon 62009344
 anon_thp 2097152
 ";
         assert_eq!(parse_cgroup_anon_bytes(stat), Some(120_315_904));
-        // Missing `anon` key (even when `active_anon`/`inactive_anon`/`kernel` exist) -> None, never 0.
         let no_anon =
             "file 38854656\nkernel 23183360\nactive_anon 62009344\ninactive_anon 58310656\n";
         assert_eq!(parse_cgroup_anon_bytes(no_anon), None);
         assert_eq!(parse_cgroup_anon_bytes(""), None);
         assert_eq!(parse_cgroup_anon_bytes("anon notanumber\n"), None);
         assert_eq!(parse_cgroup_anon_bytes("anon 100 extra\n"), None);
-        // Genuine `anon 0` returns Some(0).
         assert_eq!(parse_cgroup_anon_bytes("anon 0\nfile 4096\n"), Some(0));
     }
 
@@ -3500,7 +3195,6 @@ anon_thp 2097152
         let cg = tmp.path();
         let mib = 1024u64 * 1024;
 
-        // Absent cgroup tree -> both fields None (never 0).
         assert_eq!(
             sample_daemon_mem(cg, 1000, &DaemonCgroups::Default, true),
             DaemonMemSample {
@@ -3509,7 +3203,6 @@ anon_thp 2097152
             }
         );
 
-        // System docker.service with memory.current only (missing memory.stat): anon stays None.
         write_cg(
             cg,
             "system.slice/docker.service",
@@ -3524,8 +3217,6 @@ anon_thp 2097152
             }
         );
 
-        // Add memory.stat with reclaimable file/kernel cache; anon_mb reflects anon only,
-        // and include_current=false skips memory.current while still reading anon_mb.
         write_cg(
             cg,
             "system.slice/docker.service",
@@ -3553,7 +3244,6 @@ anon_thp 2097152
             }
         );
 
-        // Default discovery checks rootless app.slice, direct rootless, then system docker.service.
         write_cg(
             cg,
             "user.slice/user-1000.slice/user@1000.service/docker.service",
@@ -3592,7 +3282,6 @@ anon_thp 2097152
                 anon_mb: Some(210),
             }
         );
-        // Different uid falls back to system docker.service.
         assert_eq!(
             sample_daemon_mem(cg, 2000, &DaemonCgroups::Default, true),
             DaemonMemSample {
@@ -3601,7 +3290,6 @@ anon_thp 2097152
             }
         );
 
-        // Multiple configured cgroups: summed in bytes before >> 20, missing units skipped.
         write_cg(
             cg,
             "system.slice/containerd.service",
@@ -3637,8 +3325,6 @@ anon_thp 2097152
             DaemonCgroupEntry::exact("system.slice/buildkitd.service"),
             DaemonCgroupEntry::exact("system.slice/missing.service"),
         ]);
-        // mem: 512 MiB + 547.5 MiB + 100.5 MiB = 1160 MiB (summed in bytes before >> 20).
-        // anon: 120 MiB + (40 MiB + 600 KiB) + (30 MiB + 600 KiB) = 191 MiB + 176 KiB -> 191 MiB.
         assert_eq!(
             sample_daemon_mem(cg, 1000, &configured, true),
             DaemonMemSample {
@@ -3654,7 +3340,6 @@ anon_thp 2097152
             }
         );
 
-        // Configured list where no cgroups exist -> None (never 0).
         let all_missing = DaemonCgroups::Configured(vec![
             DaemonCgroupEntry::exact("system.slice/absent-a.service"),
             DaemonCgroupEntry::exact("system.slice/absent-b.service"),
@@ -3667,7 +3352,6 @@ anon_thp 2097152
             }
         );
 
-        // Explicitly empty list disables sampling even when docker.service exists.
         assert_eq!(
             sample_daemon_mem(cg, 1000, &DaemonCgroups::Configured(Vec::new()), true),
             DaemonMemSample {
@@ -3714,14 +3398,11 @@ anon_thp 2097152
             );
         };
 
-        // Parent scope already includes its nested step child (cgroup v2 hierarchical accounting).
         let scope = "user.slice/docker-38f2acf812ee9dc1ee4aaef7ce2739327e9f6e8115c4d6d21503b11de2ffe86b.scope";
         let nested_step = format!("{scope}/vbe9jbbdcjgba454irinv5q99");
         write_mem(scope, 900, 350, 550);
         write_mem(&nested_step, 400, 250, 150);
 
-        // Overlapping patterns: exact scope + wildcard scope + child wildcard.
-        // Top-most dedupe must keep ONLY `scope` (never double-count scope or its nested step).
         let raw = vec![
             scope.to_string(),
             "user.slice/docker-*.scope".to_string(),
@@ -3740,8 +3421,6 @@ anon_thp 2097152
             }
         );
 
-        // New dynamic container scope appears before refresh interval elapses:
-        // cached listing stays active (0 readdir), so new scope is not picked up until refresh.
         let scope2 = "user.slice/docker-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.scope";
         write_mem(scope2, 300, 120, 180);
         assert_eq!(
@@ -3752,7 +3431,6 @@ anon_thp 2097152
             }
         );
 
-        // Once refresh_interval elapses, the new scope is discovered and summed.
         assert_eq!(
             sampler.sample_at(cg, 900, true, t0 + Duration::from_secs(2)),
             DaemonMemSample {
@@ -3761,8 +3439,6 @@ anon_thp 2097152
             }
         );
 
-        // First scope disappears between refreshes: vanished cgroup is skipped immediately
-        // without erroring or waiting for the next directory scan.
         std::fs::remove_dir_all(cg.join(scope)).unwrap();
         assert_eq!(
             sampler.sample_at(cg, 900, true, t0 + Duration::from_secs(3)),
@@ -3772,7 +3448,6 @@ anon_thp 2097152
             }
         );
 
-        // Second scope also disappears: returns None (never 0) both before and after refresh.
         std::fs::remove_dir_all(cg.join(scope2)).unwrap();
         assert_eq!(
             sampler.sample_at(cg, 900, true, t0 + Duration::from_secs(3)),
@@ -3808,10 +3483,8 @@ anon_thp 2097152
             );
         };
 
-        // Control files directly inside app.slice must never be mistaken for child cgroups.
         write_mem(&format!("{u900}/app.slice"), 20_000, 5_000, 15_000);
 
-        // 1. Rootless docker.service filled mostly with reclaimable page cache (14.5 GiB cap).
         write_mem(
             &format!("{u900}/app.slice/docker.service"),
             14_500,
@@ -3819,14 +3492,11 @@ anon_thp 2097152
             13_660,
         );
 
-        // 2. Embedded BuildKit RUN steps: sibling <25-char base36> directories under app.slice.
         let step1 = format!("{u900}/app.slice/ktmfuuasp4dec6c2pnywx5eip");
         let step2 = format!("{u900}/app.slice/48l6bmu18x324vcn9zqxcnso9");
         write_mem(&step1, 1_800, 1_500, 300);
         write_mem(&step2, 900, 620, 280);
 
-        // 3. Shared buildx docker-container builder under user@900.service/user.slice/docker-*.scope
-        //    with a nested RUN step (already included in the parent scope's memory.stat).
         let user_builder = format!(
             "{u900}/user.slice/docker-38f2acf812ee9dc1ee4aaef7ce2739327e9f6e8115c4d6d21503b11de2ffe86b.scope"
         );
@@ -3838,31 +3508,25 @@ anon_thp 2097152
             200,
         );
 
-        // Decoys that MUST NEVER be counted as daemon memory:
-        // - GitHub Actions runner slice in app.slice
         write_mem(
             &format!("{u900}/app.slice/app-github\\x2drunner.slice"),
             8_000,
             2_740,
             5_260,
         );
-        // - nicely.service itself in app.slice
         write_mem(&format!("{u900}/app.slice/nicely.service"), 16, 1, 15);
-        // - runner cache cleanup service in app.slice
         write_mem(
             &format!("{u900}/app.slice/runner-cache-cleanup.service"),
             128,
             32,
             96,
         );
-        // - legacy fallback nicely task scope in app.slice
         write_mem(
             &format!("{u900}/app.slice/nicely-4242.scope"),
             2_000,
             1_200,
             800,
         );
-        // - World (b) cooperating task slice (`--cgroup-parent=nicely_4242.slice`) with build steps inside it
         write_mem(&format!("{u900}/nicely_4242.slice"), 3_000, 2_100, 900);
         write_mem(
             &format!("{u900}/nicely_4242.slice/cooperatingstep1234567890"),
@@ -3871,7 +3535,6 @@ anon_thp 2097152
             700,
         );
 
-        // Default discovery picks ONLY rootless app.slice/docker.service (misses steps & builder).
         assert_eq!(
             sample_daemon_mem(cg, 900, &DaemonCgroups::Default, true),
             DaemonMemSample {
@@ -3880,8 +3543,6 @@ anon_thp 2097152
             }
         );
 
-        // Recommended build-host daemon_cgroups captures docker.service + embedded steps + builder
-        // scope while excluding every decoy and World (b) task slice.
         let raw = vec![
             format!("{u900}/app.slice/docker.service"),
             format!("{u900}/app.slice/+([a-z0-9])"),
@@ -3893,10 +3554,6 @@ anon_thp 2097152
 
         let mut sampler = DaemonCgroupSampler::new(cgroups);
         let t0 = Instant::now();
-        // World (a): 840 (docker.service) + 1500 + 620 (app.slice steps) + 909 (builder scope) = 3869 MB.
-        // mem_mb: 14500 + 1800 + 900 + 4500 = 21700 MB.
-        // None of runner (2740), nicely.service (1), cleanup (32), nicely-4242.scope (1200),
-        // or nicely_4242.slice (2100) are included!
         assert_eq!(
             sampler.sample_at(cg, 900, true, t0),
             DaemonMemSample {
@@ -3912,8 +3569,6 @@ anon_thp 2097152
             }
         );
 
-        // Also verify a builder placed outside user@900.service at top-level user.slice/docker-*.scope
-        // is captured cleanly without affecting user-900.slice decoys.
         let top_builder = "user.slice/docker-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.scope";
         write_mem(top_builder, 600, 250, 350);
         write_mem(
@@ -3930,9 +3585,6 @@ anon_thp 2097152
             }
         );
 
-        // World (b): cooperating builds finish in app.slice (leaving only non-cooperating builder +
-        // docker.service) while nicely_4242.slice grows; daemon_anon_mb drops cleanly and never
-        // double-counts nicely_4242.slice.
         std::fs::remove_dir_all(cg.join(&step1)).unwrap();
         std::fs::remove_dir_all(cg.join(&step2)).unwrap();
         write_mem(&format!("{u900}/nicely_4242.slice"), 6_000, 4_500, 1_500);
@@ -3950,7 +3602,7 @@ anon_thp 2097152
     fn linux_real_docker_service_cgroup_read_only_integration_check() {
         let docker_dir = Path::new("/sys/fs/cgroup/system.slice/docker.service");
         let Ok(stat_raw) = std::fs::read_to_string(docker_dir.join("memory.stat")) else {
-            return; // Host does not expose system docker.service cgroup v2.
+            return;
         };
         let Ok(cur_raw) = std::fs::read_to_string(docker_dir.join("memory.current")) else {
             return;
@@ -3973,7 +3625,6 @@ anon_thp 2097152
         let mem_mb = sampled
             .mem_mb
             .expect("mem_mb must be Some for live docker.service");
-        // Live daemon memory can shift slightly between two sequential reads; bound drift tightly.
         assert!(
             anon_mb.abs_diff(direct_anon_mb) <= 32,
             "sampled anon_mb={anon_mb} diverged from direct read {direct_anon_mb}"
@@ -3982,13 +3633,11 @@ anon_thp 2097152
             mem_mb.abs_diff(direct_cur_mb) <= 64,
             "sampled mem_mb={mem_mb} diverged from direct read {direct_cur_mb}"
         );
-        // Non-reclaimable anon must not exceed total memory.current (allowing minor live drift).
         assert!(
             anon_mb <= mem_mb + 16,
             "anon_mb={anon_mb} unexpectedly exceeded mem_mb={mem_mb}"
         );
 
-        // include_current=false must still read anon_mb while leaving mem_mb absent.
         let anon_only = sample_daemon_mem(Path::new("/sys/fs/cgroup"), 0, &configured, false);
         assert_eq!(anon_only.mem_mb, None);
         assert!(anon_only.anon_mb.is_some());
@@ -4005,7 +3654,6 @@ anon_thp 2097152
                          slab_unrecl_mb: u64,
                          pagetables_mb: u64,
                          sock_mb: u64| {
-            // `kernel` holds the 16 MiB zswap pool; `sock` sits outside it.
             let kernel_mb = slab_recl_mb + slab_unrecl_mb + pagetables_mb + 2 + 16;
             format!(
                 "anon {}\nfile {}\nkernel {}\nkernel_stack {}\npagetables {}\n\
@@ -4027,7 +3675,7 @@ anon_thp 2097152
                 (anon_mb / 2) * mib,
                 (file_mb / 2) * mib,
                 (file_mb / 2) * mib,
-                anon_mb * mib, // overlapping mlocked anon must not double-count
+                anon_mb * mib,
                 slab_recl_mb * mib,
                 slab_unrecl_mb * mib,
                 (slab_recl_mb + slab_unrecl_mb) * mib,
@@ -4036,9 +3684,7 @@ anon_thp 2097152
         };
 
         let base = parse_cgroup_nonreclaimable_bytes(&make_stat(100, 50, 10, 40, 8, 4, 0)).unwrap();
-        // anon + shmem + (kernel - slab_reclaimable), with zswap counted once, inside `kernel`.
         assert_eq!(base, (100 + 10 + 8 + 4 + 2 + 16) * mib);
-        // Adding 400 MiB of reclaimable page cache or 200 MiB of slab_reclaimable does not move it.
         let with_file_cache =
             parse_cgroup_nonreclaimable_bytes(&make_stat(100, 450, 10, 40, 8, 4, 0)).unwrap();
         let with_recl_slab =
@@ -4046,7 +3692,6 @@ anon_thp 2097152
         assert_eq!(with_file_cache, base);
         assert_eq!(with_recl_slab, base);
 
-        // Increasing anon, shmem, unreclaimable kernel, or sock increases it by that exact delta.
         let more_anon =
             parse_cgroup_nonreclaimable_bytes(&make_stat(164, 50, 10, 40, 8, 4, 0)).unwrap();
         let more_shmem =
@@ -4060,8 +3705,6 @@ anon_thp 2097152
         assert_eq!(more_unrecl_slab - base, 12 * mib);
         assert_eq!(more_sock - base, 16 * mib);
 
-        // Pre-5.18 fallback (no `kernel` aggregate line) sums explicit unreclaimable kernel fields
-        // and still ignores `file` and `slab_reclaimable`.
         let legacy_a = format!(
             "anon {}\nfile {}\nshmem {}\nslab_reclaimable {}\nslab_unreclaimable {}\n\
              kernel_stack {}\npagetables {}\nsec_pagetables {}\npercpu {}\nsock {}\nvmalloc {}\n",
@@ -4094,7 +3737,6 @@ anon_thp 2097152
         assert!(legacy_val > (80 + 12) * mib);
         assert!(legacy_val < 200 * mib);
 
-        // Missing or invalid `anon` returns None (never Some(0)); genuine `anon 0` returns Some(0).
         assert_eq!(parse_cgroup_nonreclaimable_bytes(""), None);
         assert_eq!(parse_cgroup_nonreclaimable_bytes("file 4096000\n"), None);
         assert_eq!(parse_cgroup_nonreclaimable_bytes("anon bad\n"), None);
@@ -4115,7 +3757,6 @@ anon_thp 2097152
         let mib = 1024u64 * 1024;
         let key = |pid| ProcKey { pid, start_time: 1 };
 
-        // Task 1: user slice + rootful-twin container slice.
         let t1_own = task_slice_dir(cg, uid, 301);
         std::fs::create_dir_all(&t1_own).unwrap();
         std::fs::write(
@@ -4124,12 +3765,10 @@ anon_thp 2097152
         )
         .unwrap();
 
-        // Task 2: slice directory exists WITHOUT memory.stat (no memory controller delegation).
         let t2_own = task_slice_dir(cg, uid, 302);
         std::fs::create_dir_all(&t2_own).unwrap();
         std::fs::write(t2_own.join("cpu.stat"), "usage_usec 1000\n").unwrap();
 
-        // Task 3: no slice dir, only app.slice/nicely-<pid>.scope fallback (missing busctl).
         let t3_scope = task_slice_dir(cg, uid, 303)
             .with_file_name("app.slice")
             .join("nicely-303.scope");
@@ -4140,9 +3779,6 @@ anon_thp 2097152
         )
         .unwrap();
 
-        // Task 4: unsliced (NICELY_CGROUP=0) -> no cgroup directory at all.
-
-        // Task 5: recycled PID with a pre-existing rootful twin containing a stale scope.
         let t5_own = task_slice_dir(cg, uid, 305);
         std::fs::create_dir_all(&t5_own).unwrap();
         std::fs::write(t5_own.join("memory.stat"), format!("anon {}\n", 20 * mib)).unwrap();
@@ -4155,12 +3791,10 @@ anon_thp 2097152
         )
         .unwrap();
 
-        // Register trackers before task 1's rootful twin appears and while task 5's stale scope exists.
         let mut trackers = HashMap::new();
         trackers.insert(key(301), RootfulTwinTracker::new(cg, 301));
         trackers.insert(key(305), RootfulTwinTracker::new(cg, 305));
 
-        // Now task 1 starts a rootful container in its twin slice, and task 5 starts a new scope.
         let t1_twin = rootful_twin_slice_dir(cg, 301);
         std::fs::create_dir_all(&t1_twin).unwrap();
         std::fs::write(

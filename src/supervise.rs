@@ -1,4 +1,3 @@
-//! Supervise a command's process group (or descendant tree in Case 4) and report its lifecycle.
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
@@ -9,12 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::tty::PendingTtyForeground;
 
-/// How long to wait after `SIGTERM + SIGCONT` before escalating to `SIGKILL` when tearing down
-/// a stopped child.
 const STOP_KILL_ESCALATE: Duration = Duration::from_millis(500);
 
-/// Fixed grace period for external `SIGSTOP`/`SIGTSTP` without job control (30 s in release;
-/// tests may shorten via `NICELY_TEST_STOP_GRACE_MS` in debug builds only).
 fn stop_grace() -> Duration {
     #[cfg(debug_assertions)]
     if let Some(ms) = std::env::var("NICELY_TEST_STOP_GRACE_MS")
@@ -36,12 +31,8 @@ pub(super) enum WaitNoWait {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SuperviseOutcome {
     pub rc: i32,
-    /// True if a cancellation signal was forwarded or externally killed the command leader.
     pub cancelled: bool,
-    /// Signal name (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`) when nicely terminated a stopped
-    /// child to avoid holding a grant indefinitely.
     pub stopped_sig: Option<&'static str>,
-    /// CMD's own memory high-water mark (KB) as it exited, unreaped (macOS; 0 elsewhere).
     pub leader_peak_kb: u64,
 }
 
@@ -89,10 +80,7 @@ fn siginfo_status(si: &libc::siginfo_t) -> i32 {
     }
 }
 
-/// Sends `sig` to the supervised task: `killpg(child_pid, sig)` when `own_pgrp` is true, else
-/// per-PID to `child_pid` and its live `ppid` descendants (never `killpg` of the caller's group).
-/// When `send_cont` is true, sends `SIGCONT` immediately after so stopped processes wake and
-/// handle `SIGTERM`/`SIGHUP`.
+// Constraint: a stopped process acts on SIGTERM or SIGHUP only after SIGCONT wakes it.
 pub(crate) fn signal_task(child_pid: i32, own_pgrp: bool, sig: i32, send_cont: bool) {
     if own_pgrp {
         unsafe { libc::killpg(child_pid, sig) };
@@ -115,7 +103,6 @@ fn signal_pids(pids: &[i32], sig: i32, send_cont: bool) {
     }
 }
 
-/// Self-pipe write fd used by the `SA_SIGINFO` signal handler when `own_pgrp == false` (Case 4).
 static SIGINFO_PIPE_WFD: AtomicI32 = AtomicI32::new(-1);
 
 const FORWARDED_SIGNALS: [libc::c_int; 4] =
@@ -129,8 +116,6 @@ extern "C" fn siginfo_pipe_handler(
     let saved_errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
     let wfd = SIGINFO_PIPE_WFD.load(Ordering::Acquire);
     if wfd >= 0 {
-        // Linux: whether the kernel raised it. macOS: the sender's pid, which the forwarder
-        // classifies (`raised_by_terminal`).
         #[cfg(target_os = "linux")]
         let from = i32::from(!info.is_null() && unsafe { (*info).si_code } == libc::SI_KERNEL);
         #[cfg(target_os = "macos")]
@@ -157,12 +142,9 @@ fn set_errno(val: i32) {
     }
 }
 
-/// macOS: whether a signal from `sender` (its `si_pid`) was raised by the terminal, so in Case 4
-/// it already reached CMD in the shared foreground process group. macOS sets neither `SI_KERNEL`
-/// nor `SI_USER`, and its `si_pid` for a terminal's Ctrl-C is the process whose write to the
-/// terminal raised it (an emulator, sshd, tmux): the terminal's side, never in its session. So a
-/// sender outside this session while this group holds the foreground is taken as the terminal.
-/// (A `kill` from another session at that moment is taken so too, and not passed on.)
+// Constraint: macOS sets neither SI_KERNEL nor SI_USER, and for a terminal's Ctrl-C its si_pid is
+// the process whose write raised it (an emulator, sshd, tmux), never in the terminal's session. So
+// a sender from another session while this group holds the foreground counts as the terminal.
 #[cfg(target_os = "macos")]
 fn raised_by_terminal(sender: libc::pid_t, foreground: bool) -> bool {
     if sender == 0 {
@@ -172,7 +154,6 @@ fn raised_by_terminal(sender: libc::pid_t, foreground: bool) -> bool {
     foreground && sender > 0 && sid >= 0 && sid != unsafe { libc::getsid(0) }
 }
 
-/// Whether this process's group is its controlling terminal's foreground group.
 #[cfg(target_os = "macos")]
 fn in_terminal_foreground() -> bool {
     use std::os::fd::AsRawFd;
@@ -180,7 +161,6 @@ fn in_terminal_foreground() -> bool {
         .is_ok_and(|t| unsafe { libc::tcgetpgrp(t.as_raw_fd()) == libc::getpgrp() })
 }
 
-/// Installs signal interception before `spawn()` and starts forwarding once `child_pid` is known.
 pub(crate) struct PendingSignals {
     inner: Option<PendingSignalsInner>,
 }
@@ -229,7 +209,6 @@ impl Drop for ActiveSignals {
 impl PendingSignals {
     pub(crate) fn install(own_pgrp: bool) -> io::Result<Self> {
         if own_pgrp {
-            // Multiplexed, safe across concurrent unit tests.
             let signals = signal_hook::iterator::Signals::new(FORWARDED_SIGNALS)?;
             return Ok(Self {
                 inner: Some(PendingSignalsInner::OwnPgrp(signals)),
@@ -334,8 +313,8 @@ impl PendingSignals {
                         let kernel_gen = raised_by_terminal(from, in_terminal_foreground());
                         told.store(true, Ordering::Relaxed);
                         fwd.store(sig, Ordering::Relaxed);
-                        // In Case 4, CMD is in caller_pgrp (foreground), so kernel-generated
-                        // SIGINT/SIGQUIT (Ctrl-C / Ctrl-\) already reached CMD directly.
+                        // Constraint: the terminal sends Ctrl-C and Ctrl-\ to its whole foreground
+                        // group, so a CMD sharing that group already has them.
                         if kernel_gen && matches!(sig, libc::SIGINT | libc::SIGQUIT) {
                             continue;
                         }
@@ -402,8 +381,8 @@ enum WaitStep {
     Err(i32),
 }
 
-/// macOS `waitid(WEXITED | WNOWAIT)` can still report `CLD_STOPPED` even without `WSTOPPED`,
-/// so every call site checks `si_code` explicitly and consumes non-exit events without `WEXITED`.
+// Constraint: macOS waitid(WEXITED | WNOWAIT) can report CLD_STOPPED without WSTOPPED, so callers
+// check si_code and consume non-exit events without WEXITED.
 fn is_exit_si_code(code: libc::c_int) -> bool {
     matches!(code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED)
 }
@@ -425,8 +404,6 @@ fn raw_waitid(pid: i32, flags: libc::c_int) -> RawWaitEvent {
     }
 }
 
-/// Consumes a non-exit `waitid` state change without `WEXITED`, so an exited/killed leader is
-/// never reaped here. Returns `true` if an event was consumed.
 fn consume_waitid_event(pid: i32, flags: libc::c_int) -> bool {
     let mut consume: libc::siginfo_t = unsafe { std::mem::zeroed() };
     loop {
@@ -461,7 +438,6 @@ fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
         if code == libc::CLD_STOPPED {
             let stop_sig = siginfo_status(&si);
             if !consume_waitid_event(pid, libc::WSTOPPED) {
-                // Stop was already cleared by SIGCONT or exit before we consumed it.
                 continue;
             }
             return Ok(WaitNoWait::Stopped(stop_sig));
@@ -507,8 +483,8 @@ fn poll_wait_step(pid: i32, flags: libc::c_int) -> WaitStep {
 }
 
 fn teardown_stopped_child(child_pid: i32, own_pgrp: bool) {
-    // Case 4: snapshot the tree while the stopped leader is alive. Its children reparent the
-    // moment it exits, so a later `ppid` walk from the zombie would miss them.
+    // Constraint: the leader's children reparent the moment it exits, so a ppid walk from its
+    // zombie would miss them; walk the tree while it is alive.
     let mut tree = if own_pgrp {
         Vec::new()
     } else {
@@ -528,7 +504,6 @@ fn teardown_stopped_child(child_pid: i32, own_pgrp: bool) {
             poll_wait_step(child_pid, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG),
             WaitStep::Exited | WaitStep::Err(libc::ECHILD)
         );
-        // Case 4 descendants can outlive the leader, so wait for them too before escalating.
         let others_alive = tree
             .iter()
             .any(|&p| p != child_pid && unsafe { libc::kill(p, 0) } == 0);
@@ -566,9 +541,6 @@ fn format_grace(d: Duration) -> String {
     }
 }
 
-/// Waits up to `stop_grace()` (fixed 30 s in release) for a stopped child to receive `SIGCONT`
-/// or exit. Returns `true` if the child resumed or exited, or `false` if the grace period
-/// expired while still stopped.
 fn wait_for_resume_or_grace(child_pid: i32, stop_sig: i32) -> bool {
     let grace = stop_grace();
     let sig_name = stop_sig_name(stop_sig);
@@ -612,15 +584,12 @@ fn wait_for_resume_or_grace(child_pid: i32, stop_sig: i32) -> bool {
         let now = Instant::now();
         let dt = now.saturating_duration_since(last_tick);
         last_tick = now;
-        // Cap each sleep increment so time while nicely itself was suspended (e.g. Ctrl-Z in a
-        // shared foreground process group) does not eat into the child's grace period.
+        // Constraint: the monotonic clock keeps running while this process is stopped (Ctrl-Z in a
+        // shared foreground group), so each sleep step counts for at most 250 ms.
         active_elapsed += dt.min(Duration::from_millis(250));
     }
 }
 
-/// Supervises `c` using [`PendingTtyForeground`] placement and reports `PGID` (when `c` owns its
-/// process group), `DONE`, and optional `STOPPED`. `None` when `c` could not start (said on
-/// stderr; exit 127), so the caller can clean up before it exits.
 pub(crate) fn supervise(
     c: Command,
     on_spawn: impl FnOnce(i32, bool),
@@ -639,18 +608,13 @@ pub(super) fn supervise_with_waiter(
     supervise_inner(c, on_spawn, report, wait_fn)
 }
 
-/// Internal handoff marker set by macOS `verified_handoff` when the outer wrapper has no
-/// job-control parent (e.g. a session-leader PTY), so the handed-off `nicely` does not mistake
-/// the outer handoff wrapper for a job-control shell and deadlock on `raise(SIGSTOP)`.
+// Constraint: a session-leader PTY gives the outer handoff wrapper no job-control parent, so
+// without this marker the handed-off nicely would wait forever after raise(SIGSTOP).
 pub(crate) const NO_JOB_CONTROL_ENV: &str = "NICELY_NO_JOB_CONTROL";
 
 static HANDOFF_NO_JOB_CONTROL: AtomicBool = AtomicBool::new(false);
 
-/// Consumes `NICELY_NO_JOB_CONTROL` from the process environment before threads start so `CMD`
-/// (whether supervised or ungoverned) never inherits it.
-///
-/// # Safety
-/// Must be called while the process is single-threaded.
+// Constraint: std::env::remove_var is sound only while the process is single-threaded.
 pub(crate) unsafe fn take_handoff_no_job_control() {
     if std::env::var_os(NO_JOB_CONTROL_ENV).is_some() {
         HANDOFF_NO_JOB_CONTROL.store(true, Ordering::Relaxed);
@@ -658,10 +622,6 @@ pub(crate) unsafe fn take_handoff_no_job_control() {
     }
 }
 
-/// Returns `true` when this process has a job-control parent in the same session that can
-/// resume it with `SIGCONT` after `raise(SIGSTOP)`: we are not a session leader, our parent
-/// shares our session, our parent is in a different process group, and an outer macOS handoff
-/// wrapper did not propagate absence of job control via `NICELY_NO_JOB_CONTROL`.
 pub(crate) fn has_job_control_parent() -> bool {
     if HANDOFF_NO_JOB_CONTROL.load(Ordering::Relaxed)
         || std::env::var_os(NO_JOB_CONTROL_ENV).is_some()
@@ -689,10 +649,6 @@ fn supervise_inner(
     c.env_remove(NO_JOB_CONTROL_ENV);
     let pending_tty = PendingTtyForeground::prepare(&mut c);
     let own_pgrp = pending_tty.own_pgrp();
-    // Caught from before spawn, so a signal while it starts is passed on once CMD exists. The
-    // exception: when CMD shares the wrapper's foreground group, a terminal's Ctrl-C or Ctrl-\ in
-    // that window is lost, on Linux and macOS alike. The forwarder never passes on the terminal's
-    // signals there, since once CMD runs they reach it directly.
     let pending_signals = PendingSignals::install(own_pgrp).unwrap();
     if own_pgrp {
         c.process_group(0);
@@ -708,10 +664,9 @@ fn supervise_inner(
     };
     let child_pid = child.id() as i32;
     let tty = pending_tty.attach(child_pid);
-    // Only report PGID when CMD owns its process group; never report the caller's group.
     if own_pgrp {
-        // With its start time, so a server that reads this after the wrapper died can still tell
-        // CMD from a process that took its pid since.
+        // Constraint: pids are reused, so the start time lets a server that outlives this wrapper
+        // tell CMD from a later process with its pid.
         match crate::runtime::sampler::proc_key_of(child_pid) {
             Some(k) => report(&format!("PGID {child_pid} {}", k.start_time)),
             None => report(&format!("PGID {child_pid}")),
@@ -719,7 +674,6 @@ fn supervise_inner(
     }
     on_spawn(child_pid, own_pgrp);
 
-    // Track whether the wrapper itself forwarded a signal, and which signal it forwarded.
     let cancelled_flag = Arc::new(AtomicBool::new(false));
     let forwarded_sig = Arc::new(AtomicI32::new(0));
     let _active_signals =
@@ -732,9 +686,7 @@ fn supervise_inner(
     let waited = wait_exited_nowait_with(child_pid, wait_fn, |stop_sig| {
         if watch_stops {
             tty.restore();
-            // Mirror stop to the parent shell; wait until shell resumes us with SIGCONT.
             unsafe { libc::raise(libc::SIGSTOP) };
-            // On resume: recheck foreground ownership before transferring back to child.
             tty.reacquire();
             unsafe { libc::killpg(child_pid, libc::SIGCONT) };
             return StopDecision::Continue;
@@ -754,7 +706,7 @@ fn supervise_inner(
             StopDecision::Terminate(stop_sig)
         }
     });
-    // Before it's reaped, so its pid is still its own: the sampler may have missed its peak.
+    // Constraint: once reaped, the pid may be reused, so read the leader's peak before reaping.
     let leader_peak_kb = crate::runtime::sampler::largest_peak_kb(&[child_pid]);
     let status = match waited {
         Ok(WaitNoWait::Stopped(stop_sig)) => {
@@ -770,9 +722,8 @@ fn supervise_inner(
                 && is_cancellation_signal(sig)
                 && forwarded_sig.load(Ordering::Relaxed) != sig
             {
-                // Leader died from an external cancellation signal: stop the rest of the group
-                // while the leader is still an unreaped zombie (no PID reuse race!). In Case 4 its
-                // children were already reparented on exit, so only the zombie is reached.
+                // Constraint: an unreaped zombie leader holds its pid and group id, so killpg now
+                // cannot hit a reused group; its children are already reparented.
                 signal_task(child_pid, own_pgrp, libc::SIGTERM, true);
                 cancelled = true;
             }
@@ -782,7 +733,6 @@ fn supervise_inner(
             child.wait().unwrap()
         }
         Err(_) => {
-            // Fallback: reap first so DONE never precedes command exit.
             let st = child.wait().unwrap();
             tty.restore();
             cancelled = cancelled_flag.load(Ordering::Relaxed);
@@ -939,8 +889,6 @@ mod tests {
             }
             c.spawn().unwrap()
         };
-        // macOS names the process whose write to the terminal raised the signal: the terminal's
-        // side (an emulator, sshd, tmux), which is never in the terminal's own session.
         let mut outside = sleeper(true);
         let mut inside = sleeper(false);
         let mut gone = sleeper(false);
@@ -952,7 +900,6 @@ mod tests {
         assert!(!raised_by_terminal(inside.id() as i32, true));
         assert!(!raised_by_terminal(gone_pid, true));
         assert!(raised_by_terminal(0, true));
-        // Out of the foreground, the terminal can't signal the wrapper: someone targeted it.
         assert!(!raised_by_terminal(outside.id() as i32, false));
         assert!(raised_by_terminal(0, false));
 

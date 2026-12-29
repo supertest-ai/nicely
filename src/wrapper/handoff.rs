@@ -1,4 +1,3 @@
-//! Transfer the wrapper request to the running server's executable.
 use super::{RetireOutcome, retired, try_retire};
 use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "linux")]
@@ -17,54 +16,35 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 mod watchdog;
 
-/// Exit code when an older server predates a flag in this request and cannot safely be waited on
-/// and retired (for example, a supervised server or a self-deadlocking nested call). Matches BSD
-/// `EX_PROTOCOL` (76), distinct from `64` (`EX_USAGE`), `70` (`EX_SOFTWARE`), and `75`
-/// (`EX_TEMPFAIL`).
 pub(crate) const EXIT_SERVER_TOO_OLD: i32 = 76;
 
-/// First release whose `nicely run` books its lease's memory (`--mem`, `--mem-per-worker`).
 pub(crate) const RUN_MEM_MIN_VERSION: &str = "0.11.1";
 
-/// Original arrival (epoch ms) of this wrapper's queued request once it has asked a server, or 0.
-/// A hand-off passes it on as `NICELY_REQUEUE`, so the binary taking over re-asks with
-/// `arrived_ms=` and keeps the task's place in the queue.
 pub(crate) static REQUEUE_MS: AtomicU64 = AtomicU64::new(0);
 
-/// `NICELY_REQUEUE=<ms>` for the binary a hand-off runs, when this request already queued.
 fn requeue_env() -> Option<(&'static str, String)> {
     let ms = REQUEUE_MS.load(Ordering::Relaxed);
     (ms > 0).then(|| ("NICELY_REQUEUE", ms.to_string()))
 }
 
-/// Poll interval while waiting for a busy older server to go idle so it can be replaced.
 const SKEW_WAIT_POLL: Duration = Duration::from_millis(50);
 
-/// Maximum frequency for repeating the waiting notice while waiting for an older server to go idle.
 const SKEW_WAIT_REMIND: Duration = Duration::from_secs(60);
 
-/// First release whose server answers `SHUTDOWN_IF_IDLE` (commit `43eab91d`, tag `v0.2.0`).
 const SHUTDOWN_IF_IDLE_MIN_VERSION: &str = "0.2.0";
 
-/// Returns `true` when `server_version` parses as a semver older than `0.2.0`, the first release
-/// that answers `SHUTDOWN_IF_IDLE`. Unknown or unparsable versions return `false` so the wrapper
-/// still probes and keeps waiting on a slow reply instead of refusing on guesswork.
 pub(crate) fn server_predates_shutdown_if_idle(server_version: &str) -> bool {
     let min = crate::identity::parse_version(SHUTDOWN_IF_IDLE_MIN_VERSION)
         .expect("SHUTDOWN_IF_IDLE_MIN_VERSION must be valid semver");
     crate::identity::parse_version(server_version).is_some_and(|sv| sv < min)
 }
 
-/// Minimum server version required by a task-wrapper flag in the current request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MinServerVersion {
     pub(crate) flag: &'static str,
     pub(crate) version: &'static str,
 }
 
-/// Returns `required` when `server_version` is older than `required.version` (or unparsable).
-/// When `required` is `None`, returns `None` even for an unparsable `server_version`, so ordinary
-/// hand-off continues for requests that use no newer flags.
 pub(crate) fn incompatible_flag(
     required: Option<MinServerVersion>,
     server_version: &str,
@@ -114,9 +94,6 @@ struct WatchTask {
     pgid: Option<i32>,
 }
 
-/// Pure self-deadlock check against a `pid -> (ppid, pgid)` table: true if `my_pid` is a
-/// descendant of (or shares a process group with) `server_pid` or any task currently running on
-/// that server, so waiting for the server to go idle would wait on ourselves.
 pub(crate) fn is_ancestor_or_same_pgrp(
     my_pid: i32,
     server_pid: i32,
@@ -199,9 +176,6 @@ fn server_has_granted_leases(sock: &Path) -> bool {
     status_has_granted_leases(&line)
 }
 
-/// Checks whether waiting for the busy server on `sock` to go idle would hang forever: either the
-/// server is supervised, or this process runs inside one of its active tasks or `nicely run`
-/// leases.
 fn waiting_is_unsafe(sock: &Path, server_pid: i32) -> bool {
     let my_pid = std::process::id() as i32;
     let full = crate::runtime::sampler::full_proc_table();
@@ -232,8 +206,6 @@ fn waiting_is_unsafe(sock: &Path, server_pid: i32) -> bool {
         return true;
     }
 
-    // `nicely run` leases do not set `NICELY_PARENT` and do not appear in `snap.running`, but
-    // they export `NICELY_GRANTED` and hold a lease keeping the server busy.
     if std::env::var_os("NICELY_GRANTED").is_some()
         && has_nicely_ancestor(my_pid)
         && server_has_granted_leases(sock)
@@ -244,11 +216,6 @@ fn waiting_is_unsafe(sock: &Path, server_pid: i32) -> bool {
     false
 }
 
-/// Resolves version skew against another `nicely` binary serving `sock` before connecting.
-///
-/// Returns `None` when the caller should connect to or start its own server, or `Some(exit_code)`
-/// when the request was handed off, failed verification, or was refused. On `Some`, the caller
-/// must exit with that code and never run the command ungoverned.
 pub(super) fn hand_off(
     sock: &Path,
     required_ver: Option<MinServerVersion>,
@@ -257,10 +224,6 @@ pub(super) fn hand_off(
     let mut last_announced: Option<Instant> = None;
     let mut checked_pid: Option<i32> = None;
 
-    // shortcut: the wait loop has no deadline and does not pause compatible hand-offs, so steady
-    // traffic from other wrappers can keep an older server busy and starve a waiting request.
-    // Upgrade by adding a server draining state or a wait deadline if mixed-version traffic causes
-    // starvation.
     loop {
         let id = other_server(sock)?;
         let Some(req) = incompatible_flag(required_ver, &id.version) else {
@@ -314,11 +277,8 @@ pub(super) fn hand_off(
     }
 }
 
-/// The `NICELY_HANDOFF` value a hand-off leaves for the binary it runs: the version of the server
-/// it handed off to, so that binary can tell whether the server has changed since. Binaries before
-/// ADR 0002 step 2 leave `1`, and so does a server whose version doesn't parse; `1` never hands on,
-/// and stays understood for as long as any older binary may hand off to this one (CONTRIBUTING,
-/// "Versions on one machine").
+// Constraint: older nicely binaries hand off with NICELY_HANDOFF=1, so `1` must keep
+// meaning a marker that never hands on.
 fn handoff_marker(id: &crate::identity::Identity) -> &str {
     if crate::identity::parse_version(&id.version).is_some() {
         &id.version
@@ -327,9 +287,6 @@ fn handoff_marker(id: &crate::identity::Identity) -> &str {
     }
 }
 
-/// The server whose binary should take this request: another executable serving `sock`. A
-/// request already handed off (`handed`, its `NICELY_HANDOFF` value) goes on only when the server
-/// has changed version since (ADR 0002 §12); a marker naming no version never hands on.
 pub fn server_to_hand_to(sock: &Path, handed: Option<&str>) -> Option<crate::identity::Identity> {
     let id = other_server(sock)?;
     match handed {
@@ -338,7 +295,6 @@ pub fn server_to_hand_to(sock: &Path, handed: Option<&str>) -> Option<crate::ide
     }
 }
 
-/// The live server on `sock`, if it runs another executable than this one.
 pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
     if !sock.exists() {
         return None;
@@ -350,10 +306,8 @@ pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
     (Path::new(&id.exe) != me).then_some(id)
 }
 
-/// Runs the current `nicely run` request using the server's binary, as [`exec_server_binary`]
-/// does. A `run` older than [`crate::identity::RUN_MIN_CLIENT_VERSION`] never hands off and leaves
-/// `NICELY_HANDOFF` in its command's environment, where a wrapper would take it for its own: such
-/// a binary gets no marker.
+// Constraint: a `nicely run` older than RUN_MIN_CLIENT_VERSION leaves NICELY_HANDOFF in its
+// command's environment, where a nested wrapper would take it for its own.
 fn exec_server_binary_for_run(id: &crate::identity::Identity) -> i32 {
     let min = crate::identity::parse_version(crate::identity::RUN_MIN_CLIENT_VERSION)
         .expect("RUN_MIN_CLIENT_VERSION must be valid semver");
@@ -361,9 +315,6 @@ fn exec_server_binary_for_run(id: &crate::identity::Identity) -> i32 {
     hand_to(id, strips.then(|| handoff_marker(id)))
 }
 
-/// Hands a top-level `nicely run` to the running server's own binary when that binary differs
-/// from this one. With a memory flag set and a server too old to book memory, returns
-/// [`EXIT_SERVER_TOO_OLD`] instead. `None` means this process serves the request itself.
 pub fn route_run(sock: &Path, handed: Option<&str>, mem_flag: Option<&'static str>) -> Option<i32> {
     if let Some(id) = crate::identity::live(sock)
         && crate::identity::newer(&crate::identity::current_version(), &id.version)
@@ -382,23 +333,10 @@ pub fn route_run(sock: &Path, handed: Option<&str>, mem_flag: Option<&'static st
     server_to_hand_to(sock, handed).map(|id| exec_server_binary_for_run(&id))
 }
 
-/// Runs the current request using the server's binary, with `NICELY_HANDOFF` set to the server's
-/// version (see `handoff_marker`).
-///
-/// When `id` includes the server's loaded executable `(exe_dev, exe_ino)` from the per-socket
-/// identity file, the binary is verified before any of its code runs. On Linux, the wrapper opens
-/// the file, checks its device and inode, and executes that descriptor with `fexecve`. On macOS, it
-/// spawns the binary suspended (in its own process group except when keeping the caller's
-/// foreground group in Case 4), verifies its loaded image with `PROC_PIDREGIONPATHINFO`, hands it
-/// the foreground terminal under the rules of [`crate::tty::TtyForeground::acquire`], propagates
-/// `!has_job_control_parent()` via `NICELY_NO_JOB_CONTROL` so the handed-off wrapper does not
-/// deadlock on `raise(SIGSTOP)` when the outer wrapper omits `WUNTRACED`, and restores the terminal
-/// when the child stops or exits.
 pub fn exec_server_binary(id: &crate::identity::Identity) -> i32 {
     hand_to(id, Some(handoff_marker(id)))
 }
 
-/// [`exec_server_binary`] with `marker` as `NICELY_HANDOFF`, or none.
 fn hand_to(id: &crate::identity::Identity, marker: Option<&str>) -> i32 {
     if let (Some(exp_dev), Some(exp_ino)) = (id.exe_dev, id.exe_ino) {
         match verified_handoff(id, exp_dev, exp_ino, marker) {
@@ -550,8 +488,8 @@ fn verified_handoff(
             io::Error::last_os_error()
         ));
     }
-    // Omit POSIX_SPAWN_SETPGROUP in Case 4 so the handed-off binary stays in the caller's
-    // foreground process group instead of being demoted to a background pgrp on the ctty.
+    // Constraint: POSIX_SPAWN_SETPGROUP moves the child out of the caller's process group, which
+    // the terminal treats as the foreground job when own_pgrp is false.
     let flags = if own_pgrp {
         POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_SETPGROUP
     } else {
@@ -587,7 +525,7 @@ fn verified_handoff(
         ));
     }
 
-    // Verify loaded main executable image BEFORE executing any instruction!
+    // Constraint: the child is spawned suspended; check its loaded image before anything resumes it.
     let loaded = crate::identity::loaded_image_id(child_pid);
     if loaded != Some((exp_dev, exp_ino)) {
         unsafe {
@@ -615,8 +553,6 @@ fn verified_handoff(
         crate::tty::TtyForeground::none()
     };
 
-    // Forward termination signals to the child's process group (or descendant tree in Case 4,
-    // skipping kernel-generated SIGINT/SIGQUIT and sending SIGCONT after SIGTERM/SIGHUP).
     let _active_signals = crate::supervise::PendingSignals::install(own_pgrp)
         .ok()
         .map(|pending| {
@@ -627,7 +563,6 @@ fn verified_handoff(
             )
         });
 
-    // Resume the verified child.
     if own_pgrp {
         unsafe { libc::kill(-child_pid, libc::SIGCONT) };
     } else {
@@ -649,9 +584,9 @@ fn verified_handoff(
         if libc::WIFSTOPPED(st) {
             if watch_stops {
                 tty.restore();
-                // Mirror stop to the parent shell; wait until shell resumes us with SIGCONT.
+                // Constraint: a job-control shell sees the job stop only when this process stops, and may give
+                // the terminal to another job before its SIGCONT, so the foreground is checked again after.
                 unsafe { libc::raise(libc::SIGSTOP) };
-                // On resume: recheck foreground ownership before transferring back to child.
                 tty.reacquire();
                 unsafe { libc::kill(-child_pid, libc::SIGCONT) };
             }
@@ -686,7 +621,6 @@ mod tests {
 
     #[test]
     fn required_server_version_picks_highest_and_allows_compatible_requests() {
-        // Compatible requests using only v0.8.0 flags need no minimum version.
         assert_eq!(
             required(&[
                 "--cpus", "2", "--mem", "1G", "--class", "gate", "--", "echo"
@@ -694,7 +628,6 @@ mod tests {
             None
         );
 
-        // Multiple flags pick the highest semver numerically (0.8.21 > 0.8.14 > 0.8.9 > 0.8.6).
         let cmem_pw_ver = super::super::CONTAINER_MEM_PER_WORKER_MIN_VERSION;
         assert_eq!(
             required(&[
@@ -736,10 +669,8 @@ mod tests {
         let cmem_pw_ver = super::super::CONTAINER_MEM_PER_WORKER_MIN_VERSION;
         let container_mem_pw = min("--container-mem-per-worker", cmem_pw_ver);
 
-        // Compatible requests stay compatible regardless of server version.
         assert_eq!(incompatible_flag(None, "0.8.0"), None);
 
-        // Exact boundary checks.
         assert_eq!(incompatible_flag(off_cpus, "0.8.5"), off_cpus);
         assert_eq!(incompatible_flag(off_cpus, "0.8.6"), None);
         assert_eq!(incompatible_flag(unmeasured, "0.8.8"), unmeasured);
@@ -753,11 +684,9 @@ mod tests {
         );
         assert_eq!(incompatible_flag(container_mem_pw, cmem_pw_ver), None);
 
-        // Numerical semver order, not text order ("0.8.9" < "0.8.14", "0.8.10" > "0.8.9").
         assert_eq!(incompatible_flag(container_mem, "0.8.9"), container_mem);
         assert_eq!(incompatible_flag(unmeasured, "0.8.10"), None);
 
-        // Unknown or unparsable server version: too old only if a newer flag is required.
         for bad_ver in ["", "garbage", "0.8", "unknown"] {
             assert_eq!(
                 incompatible_flag(None, bad_ver),
@@ -780,7 +709,6 @@ mod tests {
         assert!(!server_predates_shutdown_if_idle("0.8.13"));
         assert!(!server_predates_shutdown_if_idle("0.10.0"));
 
-        // Unknown or unparsable versions do not refuse before probing; they keep waiting on timeout.
         for bad_ver in ["", "garbage", "0.2", "unknown"] {
             assert!(
                 !server_predates_shutdown_if_idle(bad_ver),
@@ -791,15 +719,14 @@ mod tests {
 
     #[test]
     fn self_deadlock_detects_descendants_and_same_process_group() {
-        // pid -> (ppid, pgid)
         let table: HashMap<i32, (i32, i32)> = [
             (1, (0, 1)),
-            (100, (1, 100)),   // old server
-            (200, (1, 200)),   // running task wrapper
-            (201, (200, 201)), // task shell (leads pgid 201)
-            (202, (201, 201)), // nested nicely inside task
-            (203, (1, 201)),   // reparented child still in task's pgid 201
-            (300, (1, 300)),   // unrelated sibling process
+            (100, (1, 100)),
+            (200, (1, 200)),
+            (201, (200, 201)),
+            (202, (201, 201)),
+            (203, (1, 201)),
+            (300, (1, 300)),
         ]
         .into_iter()
         .collect();
@@ -808,7 +735,6 @@ mod tests {
         assert!(is_ancestor_or_same_pgrp(202, 100, &running, &table));
         assert!(is_ancestor_or_same_pgrp(203, 100, &running, &table));
         assert!(!is_ancestor_or_same_pgrp(300, 100, &running, &table));
-        // Descendant of server itself also counts as unsafe.
         let mut with_srv_child = table.clone();
         with_srv_child.insert(101, (100, 101));
         assert!(is_ancestor_or_same_pgrp(101, 100, &[], &with_srv_child));
