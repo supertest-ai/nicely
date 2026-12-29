@@ -800,7 +800,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         };
         let container_cap = container_cap_mb(
             cmem_for_cap,
-            if options.docker { 0 } else { cap },
+            if docker.is_some() { 0 } else { cap },
             grant_reply.mem_ceiling_mb,
         );
         c.env("NICELY_TASK_ID", &task_id);
