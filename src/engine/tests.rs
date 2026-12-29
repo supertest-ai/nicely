@@ -3912,6 +3912,22 @@ fn unhelpable_head_does_not_reclaim_tokens_from_a_running_lease() {
             .any(|ef| matches!(ef, Effect::TakeTokens { .. })),
         "unhelpable head must not reclaim tokens from active lease: {e_head:?}"
     );
+
+    let e_next = request(
+        &mut s,
+        &mut seq,
+        ConnId(3),
+        None,
+        want_frame(1, 1, PriorityClass::Gate, None),
+    );
+    let taken: usize = e_next
+        .iter()
+        .filter_map(|ef| match ef {
+            Effect::TakeTokens { max, .. } => Some(*max),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(taken, 1, "{e_next:?}");
     s.world.check_invariants().unwrap();
 }
 
