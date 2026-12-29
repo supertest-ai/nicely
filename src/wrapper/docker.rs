@@ -479,6 +479,36 @@ mod tests {
     }
 
     #[test]
+    fn without_a_vm_budget_or_floors_booking_leaves_the_width_alone() {
+        let docker = Docker {
+            engine: Engine(PathBuf::new()),
+            vm_budget: None,
+            declared: DeclaredContainerMem::default(),
+        };
+        let mut want = Want {
+            cpu_min: 1,
+            cpu_max: 8,
+            mem_fixed: 0,
+            mem_per_worker: 0,
+            mem_cap: None,
+        };
+        assert_eq!(docker.booking(&[], &mut want, 0, 0), (0, 0));
+        assert_eq!(want.cpu_max, 8);
+    }
+
+    #[test]
+    fn a_separate_container_booking_never_inflates_client_history() {
+        let usage = Usage {
+            extra_peak_mb: 900,
+            ..Default::default()
+        };
+        let separate = usage.memory_peaks(100, 300, false, true);
+        assert_eq!(separate.history, 100);
+        assert_eq!(separate.reported, 900);
+        assert_eq!(usage.memory_peaks(100, 300, false, false).history, 900);
+    }
+
+    #[test]
     fn vm_grant_above_budget_fits_only_when_running_alone_in_the_same_vm() {
         let docker = Docker {
             engine: Engine(PathBuf::new()),

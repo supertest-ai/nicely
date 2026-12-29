@@ -735,6 +735,12 @@ mod tests {
         assert!(is_ancestor_or_same_pgrp(202, 100, &running, &table));
         assert!(is_ancestor_or_same_pgrp(203, 100, &running, &table));
         assert!(!is_ancestor_or_same_pgrp(300, 100, &running, &table));
+        assert!(is_ancestor_or_same_pgrp(
+            203,
+            100,
+            &[(None, Some(201))],
+            &table
+        ));
         let mut with_srv_child = table.clone();
         with_srv_child.insert(101, (100, 101));
         assert!(is_ancestor_or_same_pgrp(101, 100, &[], &with_srv_child));

@@ -74,6 +74,8 @@ impl SliceLock {
 }
 
 impl Drop for SliceLock {
+    // Constraint: remove the file before unlocking: a waiter woken by the unlock keeps its flock
+    // on whatever file it opened, even one removed a moment later.
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
         let _ = self.file.unlock();
@@ -443,19 +445,22 @@ mod tests {
         let kill = tempfile::tempfile().unwrap();
         let ask = |answer: Option<&[u8]>| {
             let (wrapper, server) = UnixStream::pair().unwrap();
-            match answer {
-                Some(a) => (&server).write_all(a).unwrap(),
-                None => server.shutdown(std::net::Shutdown::Write).unwrap(),
+            if let Some(a) = answer {
+                (&server).write_all(a).unwrap();
             }
+            server.shutdown(std::net::Shutdown::Write).unwrap();
             let got = register(&wrapper, "nicely_1.slice", std::os::fd::AsFd::as_fd(&kill));
+            let mut rest = Vec::new();
+            (&wrapper).read_to_end(&mut rest).unwrap();
             let mut lines = crate::fdpass::FdLines::new(server);
             let line = lines.next_line();
-            (got, line, lines.take_fds().len())
+            (got, line, lines.take_fds().len(), rest)
         };
-        let (got, line, fds) = ask(Some(b"KILL_HANDLE ok\n"));
+        let (got, line, fds, rest) = ask(Some(b"KILL_HANDLE ok\nGRANT 2\n"));
         assert_eq!(got, Registration::Kept);
         assert_eq!(line.as_deref(), Some("KILL_HANDLE nicely_1.slice\n"));
         assert_eq!(fds, 1);
+        assert_eq!(rest, b"GRANT 2\n");
         assert_eq!(ask(Some(b"KILL_HANDLE refused\n")).0, Registration::Refused);
         assert_eq!(ask(None).0, Registration::Lost);
     }
