@@ -1,6 +1,3 @@
-//! Layer 0 — Edge / Wire packets.
-//! Every external byte or OS observation is parsed once into strongly typed `WirePacket`s.
-//! Only `WirePacket` crosses the dispatcher FIFO and gets logged to `inputs-*.jsonl`.
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -10,10 +7,8 @@ use crate::engine::types::{
 };
 use crate::pool::Want;
 
-/// Maximum runs retained from a `WANT` line's `model=` field (#45-9).
 pub const MAX_MODEL_RUNS: usize = 10;
 
-/// One serialized input delivered to `engine::step_batch`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WirePacket {
     pub seq: u64,
@@ -23,14 +18,12 @@ pub struct WirePacket {
     pub kind: WireKind,
 }
 
-/// Exhaustive set of external inputs and handler completions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WireKind {
     ConnOpened {
         conn: ConnId,
         peer: Option<ProcKey>,
-        /// The peer's uid from `SO_PEERCRED` (absent from a trace recorded before it was read).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<UserId>,
     },
@@ -54,7 +47,6 @@ pub enum WireKind {
         op: OpId,
         vm_mem_mb: Option<usize>,
     },
-    /// The lease's FIFO, from the descriptor its client sent with `REQ`, is held open.
     FifoMade {
         op: OpId,
         lease: LeaseId,
@@ -103,7 +95,6 @@ pub enum LeaveOutcome {
     RestoreFailed { error: String },
 }
 
-/// Strongly typed client protocol frame parsed once at the socket reader edge.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ClientFrame {
@@ -113,9 +104,6 @@ pub enum ClientFrame {
         pgid: i32,
         leader_start_time: Option<u64>,
     },
-    /// `KILL_HANDLE <slice>`, with the slice's `cgroup.kill` descriptor passed over `SCM_RIGHTS`
-    /// (ADR 0002 §4). The socket edge checks the descriptor and keeps it; this carries only the
-    /// outcome: the validated slice directory, else why the descriptor was refused.
     KillHandle {
         slice: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,12 +124,8 @@ pub enum ClientFrame {
     ContainerPeakMb {
         mb: u64,
     },
-    /// Wrapper measured containers through rootful Docker's root-level slice
-    /// (`/sys/fs/cgroup/nicely_<pid>.slice`).
     RootfulTwin,
-    /// Task's containers in rootful Docker's root-level slice were still running at command exit.
     ContainerLeftRunning,
-    /// Wrapper terminated a stopped child to avoid holding a grant (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`).
     Stopped {
         sig: String,
     },
@@ -160,28 +144,18 @@ pub enum ClientFrame {
     Watch,
     Status,
     ShutdownIfIdle,
-    /// `RETIRE_WHEN_IDLE`: leave at the first moment `SHUTDOWN_IF_IDLE` would be honoured, for a
-    /// supervisor to start the new binary. Older servers ignore the line.
     RetireWhenIdle,
-    /// Protocol mismatch detected on `WANT proto=...` or `REQ ... proto=...`.
     ProtocolMismatch {
         client_proto: String,
     },
-    /// `REQ` without `proto=`: a `nicely run` older than [`crate::identity::RUN_MIN_CLIENT_VERSION`],
-    /// which connects to any server directly instead of handing off to its binary.
     RunClientTooOld,
-    /// `REQ` without exactly one descriptor, or with one that isn't a FIFO owned by the peer
-    /// (ADR 0002 §4): refused at the socket boundary, before any lease exists.
     FifoRefused {
         reason: String,
     },
-    /// Syntactically invalid `WANT` or `REQ` that warrants an `ERR bad request` reply.
     BadRequest,
-    /// Unknown line from a newer or older client: ignored per CONTRIBUTING.md.
     Unknown,
 }
 
-/// Parsed `WANT` request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WantFrame {
     pub want: Want,
@@ -191,16 +165,10 @@ pub struct WantFrame {
     pub task: String,
     pub run: String,
     pub thread: Option<String>,
-    /// Unique per-task identifier from the additive `task_id=` wire key (matches `NICELY_TASK_ID`
-    /// and `--label=nicely.task=<id>`), `None` when omitted by an older wrapper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    /// Opaque `NICELY_TAGS` pairs from the additive `tags=` wire key (empty when absent or
-    /// invalid). Recorded on the task event only: nothing schedules, sizes or learns from them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<String, String>,
-    /// The checkout's lowercase `owner/name` from the additive `repo=` wire key (`None` when
-    /// absent or invalid). Recorded on the task event only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     pub pid: Option<i32>,
@@ -208,77 +176,53 @@ pub struct WantFrame {
     pub hist_mb: Option<usize>,
     pub hist_cores: Option<f64>,
     pub hist_cap: Option<f64>,
-    /// Measured 1 s peak in millicores from recent clean runs (`peak_mc=` additive wire key).
     pub hist_peak_mc: Option<u64>,
-    /// Up to 10 `(serial_ms, work_ms, spread)` runs from `model=`.
     pub model: Vec<(u64, u64, f64)>,
     pub wait_updates: bool,
-    /// Declared container memory (MB) from the additive `cmem=` wire key (`0` when absent).
     #[serde(default)]
     pub container_mem_mb: usize,
-    /// Declared container memory per worker (MB) from the additive `cmem_pw=` wire key (`0` when absent).
     #[serde(default)]
     pub container_mem_per_worker_mb: usize,
-    /// True when the task ran with `--unmeasured` (`unmeasured=1` additive wire key).
     #[serde(default)]
     pub unmeasured: bool,
-    /// The standing booking it joins, from the additive `share=` wire key (`None` when absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<String>,
-    /// The container floors `(Cfix, Cpw)` a `--docker` task declared (`docker=F,P` additive wire
-    /// key). Its `container_mem_*` then carry the learned booking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker_declared: Option<(usize, usize)>,
-    /// True when a top-level Linux task runs without a systemd scope, so no cgroup holds it to its
-    /// grant (`unscoped=1` additive wire key).
     #[serde(default)]
     pub unscoped: bool,
-    /// Original arrival (epoch ms) of a queued task re-asking after its server went away
-    /// (`arrived_ms=` additive wire key). The engine honours it only from before its own start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrived_ms: Option<u64>,
 }
 
 impl WantFrame {
-    /// True when either fixed or per-worker container memory was declared.
     pub fn has_container_mem(&self) -> bool {
         self.container_mem_mb > 0 || self.container_mem_per_worker_mb > 0
     }
 
-    /// Declared container memory (MB) at `width`: `C(w) = container_mem_mb + container_mem_per_worker_mb * w`.
     pub fn container_mem_at(&self, width: usize) -> usize {
         self.container_mem_mb
             .saturating_add(width.saturating_mul(self.container_mem_per_worker_mb))
     }
 }
 
-/// Fresh request-time ancestry observation attached to `REQ` at the socket edge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReqObservation {
     pub want: usize,
     pub class: PriorityClass,
     pub peer: Option<ProcKey>,
     pub peer_pgid: Option<i32>,
-    /// Full ancestor chain walked at `REQ` time, including PID 1.
     pub ancestors: Vec<ProcKey>,
-    /// Parent of the caller's process-group leader (recognises reparented children in a task's pgrp).
     pub pgrp_leader_parent: Option<ProcKey>,
-    /// Fixed memory (MB) the lease books, from the additive `mem=` key (`0` when absent).
     #[serde(default)]
     pub mem_fixed_mb: usize,
-    /// Memory (MB) the server counts against its memory budget for each token the lease holds,
-    /// from the additive `mem_pw=` key. `mem_per_worker_mb` also applies to the implicit slot.
     #[serde(default)]
     pub mem_per_worker_mb: usize,
-    /// The lease's label for `top` and the event record, from the additive `task=` key.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub task: String,
 }
 
 impl ReqObservation {
-    /// A request as the socket edge saw the request. `ancestry` holds the requesting peer's pgid,
-    /// the peer's ancestors and the parent of the peer's process-group leader. The request's memory
-    /// and label come from the `REQ` line's keys.
     pub fn new(
         want: usize,
         class: PriorityClass,
@@ -299,8 +243,6 @@ impl ReqObservation {
         }
     }
 
-    /// Adds the request's memory and label from the `REQ` line's additive keys. Those keys are
-    /// `mem=`, `mem_pw=` and `task=`.
     fn with_keys(mut self, fields: &[&str]) -> Self {
         for (k, v) in fields.iter().filter_map(|f| f.split_once('=')) {
             match k {
@@ -314,15 +256,11 @@ impl ReqObservation {
     }
 }
 
-/// Raw JSON object sent on a `NESTED <json>` line, parsed at the edge.
-/// Keeps arbitrary legacy fields while Layer 4 enforces server-owned `t`, `kind: "task"`,
-/// and explicit `null` for any missing `#45` fields.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RawNested {
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Root frozen in `Effect::SampleMachine` so sampling is self-contained for its interval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SampleRoot {
     pub id: OwnerId,
@@ -330,80 +268,49 @@ pub struct SampleRoot {
     pub root_proc: Option<ProcKey>,
 }
 
-/// Per-root CPU/RSS measured over a coherent `[t_start, t_end]` interval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootUsage {
     pub id: OwnerId,
-    /// CPU time consumed during this interval (ms), reconciled for multi-generation reaping.
     pub cpu_ms: u64,
-    /// Current resident memory of the root's tree (KB).
     pub rss_kb: u64,
-    /// Current non-reclaimable memory (KB) of the task's Linux cgroup slice; see
-    /// `parse_cgroup_nonreclaimable_bytes` for what counts. Absent on macOS, unsliced runs, leases, or when `memory.stat` is unavailable.
-    /// Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_nonreclaimable_kb: Option<u64>,
-    /// Whether this root's wrapper/leader is inside another surviving governed root's sampled union.
     pub overlaps_surviving_root: bool,
 }
 
-/// Self-contained machine sample delivered by the thin sampler handler.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MachineSample {
-    /// Monotonic interval duration in ms (`t_end - t_start`, >= 1).
     pub dt_ms: u64,
-    /// Total machine busy CPU over the interval, in millicores (`busy_cores * 1000`).
     pub busy_mc: u64,
-    /// Disjoint union of all governed trees over the interval, in millicores.
     pub ours_mc: u64,
-    /// macOS background/maintenance QoS CPU strictly outside the governed union, in millicores.
     pub yielding_mc: u64,
-    /// Per-root CPU/RSS deltas for the frozen `snapshot_roots`.
     pub per_root: Vec<RootUsage>,
-    /// OS available memory (MB), capped by the ceiling cgroup on Linux when present.
     pub mem_avail_mb: usize,
-    /// Current `memory.max` (MB) of the ceiling cgroup on Linux, if capped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
-    /// Container VM total RAM (MB) on macOS when Docker is reachable (`None` when off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
-    /// Current total memory usage (MB, from `memory.current`) summed across the configured or
-    /// default Linux daemon cgroups, when readable (`None` on macOS or when absent). Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_mem_mb: Option<u64>,
-    /// Current non-reclaimable anonymous memory (MB, from `memory.stat` `anon`) summed across the
-    /// configured or default Linux daemon cgroups (`None` on macOS or when absent). Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_anon_mb: Option<u64>,
-    /// As [`crate::engine::effect::SampleRecord::swap_used_bytes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_used_bytes: Option<u64>,
-    /// As [`crate::engine::effect::SampleRecord::swap_in_bytes_per_sec`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_in_bytes_per_sec: Option<f64>,
-    /// As [`crate::engine::effect::SampleRecord::swap_out_bytes_per_sec`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_out_bytes_per_sec: Option<f64>,
-    /// True when per-task slice memory can be read on this host (Linux with the memory controller
-    /// delegated to the user's systemd manager), so no running slice means 0 governed slice memory.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub slice_mem_supported: bool,
-    /// True if OS memory pressure backstop is active.
     pub mem_pressure: bool,
-    /// Human-readable pressure string (`normal` | `warn` | `critical` | `psi N%`).
     pub pressure_label: String,
-    /// 1-minute load average.
     pub load1: f64,
-    /// Linux PSI cpu some avg10 (%).
     pub psi_cpu_pct: Option<f64>,
-    /// Liveness of tracked run-owner PIDs for deterministic `run_finish`.
     pub run_liveness: Vec<(RunId, bool)>,
 }
 
 use crate::pool::is_zero_usize;
 
-/// Strongly typed frame emitted by Layer 4 to a client socket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
 pub enum ServerFrame {
@@ -420,22 +327,17 @@ pub enum ServerFrame {
         asked_client_mb: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mem_ceiling_mb: Option<usize>,
-        /// The wrapper's pid as the kernel gives it to the server (`SO_PEERCRED`). A wrapper in
-        /// another pid namespace (a sandbox) has another pid there; this one names its slice and
-        /// scope, so they can't collide with another namespace's and the server finds them.
+        // Constraint: a wrapper in another pid namespace sees another pid for itself; only this
+        // `SO_PEERCRED` pid names its slice and scope uniquely on the host.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_pid: Option<i32>,
     },
-    /// The client's children reach the lease through the FIFO it made and passed (ADR 0002 §4).
     GrantLease {
         tokens: usize,
     },
     Wait {
         line: String,
     },
-    /// Telemetry-only Docker daemon memory delta observed over an `--unmeasured` task's window
-    /// on Linux. Sent back to the wrapper on `DONE` so it can record `dmb=`, `dsh=`, and optional
-    /// `danon=` in history.
     DaemonStats {
         peak_mb: u64,
         shared: usize,
@@ -447,31 +349,22 @@ pub enum ServerFrame {
     },
     Bye,
     Busy,
-    /// `SHUTDOWN_IF_IDLE` refused: a supervisor owns this server. Older wrappers read any reply
-    /// but `BYE` as "the server stays".
+    // Constraint: older wrappers read any reply to `SHUTDOWN_IF_IDLE` but `BYE` as "the server stays".
     Supervised,
-    /// `RETIRE_WHEN_IDLE` accepted: the server leaves at its first idle moment.
     Retiring,
-    /// Refusal for an unavailable host resource (for example, lowest-width booking exceeds the
-    /// Linux cgroup hard memory ceiling). Serializes as `ERR unavailable <message>\n`: new
-    /// wrappers exit 69 (EX_UNAVAILABLE); older wrappers treat any non-WAIT/non-GRANT line as
-    /// refusal and exit 70 without hanging.
+    // Constraint: older wrappers treat any line but `WAIT` or `GRANT` as a refusal and exit 70.
     RefuseUnavailable {
         message: String,
     },
     Err {
         message: String,
     },
-    /// The reply to `KILL_HANDLE`: whether the server keeps the slice's kill handle. The wrapper
-    /// spawns its command only after it (ADR 0002 §4). Frozen with the frame (ADR 0002 §8).
     KillHandle {
         accepted: bool,
     },
 }
 
 impl ServerFrame {
-    /// Wire representation sent to the client socket (always newline-terminated except multi-line
-    /// `StatusText` which carries its own newlines).
     pub fn to_wire(&self) -> String {
         match self {
             Self::GrantTask {
@@ -565,7 +458,6 @@ fn leave_request(word: &str) -> ClientFrame {
 }
 
 impl ClientFrame {
-    /// Watchers and leave requesters don't keep an idle server alive (v0.5.0 contract).
     pub fn spares_idle(&self) -> bool {
         matches!(
             self,
@@ -574,8 +466,6 @@ impl ClientFrame {
     }
 }
 
-/// Parses a `WANT` line's `model=` field (`serial:work:spread,...`), keeping only the latest
-/// [`MAX_MODEL_RUNS`] valid runs (#45-9).
 pub fn parse_model(v: &str) -> Vec<(u64, u64, f64)> {
     let mut runs: Vec<(u64, u64, f64)> = v
         .split(',')
@@ -594,14 +484,12 @@ pub fn parse_model(v: &str) -> Vec<(u64, u64, f64)> {
     runs
 }
 
-/// Validates a `nicely.task` / `NICELY_TASK_ID` token: exactly 16 lowercase ASCII hex digits.
 pub fn is_valid_task_id(s: &str) -> bool {
     s.len() == 16
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// A `repo` value a wrapper can have derived: lowercase `owner/name`, two plain segments.
 pub fn is_valid_repo(s: &str) -> bool {
     let plain = |p: &str| {
         !matches!(p, "" | "." | "..")
@@ -611,8 +499,6 @@ pub fn is_valid_repo(s: &str) -> bool {
     s.len() <= 200 && s.split_once('/').is_some_and(|(o, n)| plain(o) && plain(n))
 }
 
-/// Parses `NICELY_TAGS` (`k1=v1,k2=v2`): unique keys of 1-32 `[a-z0-9_.-]`, values of 0-128
-/// printable ASCII without a comma, at most 16 pairs and 1 KiB in all. Empty means no tags.
 pub fn parse_tags(s: &str) -> Result<BTreeMap<String, String>, String> {
     let mut tags = BTreeMap::new();
     if s.is_empty() {
@@ -646,8 +532,6 @@ pub fn parse_tags(s: &str) -> Result<BTreeMap<String, String>, String> {
     Ok(tags)
 }
 
-/// Tags read back from a record (a nested line or the event log), kept only if `parse_tags`
-/// would have accepted them.
 pub fn tags_from_json(v: Option<&serde_json::Value>) -> BTreeMap<String, String> {
     let Some(map) =
         v.and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
@@ -661,7 +545,6 @@ pub fn tags_from_json(v: Option<&serde_json::Value>) -> BTreeMap<String, String>
         .unwrap_or_default()
 }
 
-/// Decodes `%XX`-encoded values used on `WANT` lines.
 pub fn dec_wire(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -681,8 +564,6 @@ pub fn dec_wire(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Parses a single client protocol line at Layer 0.
-/// For `REQ`, the caller supplies the request-time OS ancestry observation.
 fn parse_nested(json: &str) -> ClientFrame {
     match serde_json::from_str::<serde_json::Value>(json) {
         Ok(serde_json::Value::Object(fields)) => ClientFrame::Nested {
@@ -692,7 +573,6 @@ fn parse_nested(json: &str) -> ClientFrame {
     }
 }
 
-/// A `WANT LO HI PER FIXED CLASS [EST GROUP] [key=value...]` line's fields after `WANT`.
 fn parse_want(
     [lo, hi, per, fixed, c]: [&str; 5],
     rest: &[&str],
@@ -802,7 +682,6 @@ fn parse_want(
     }
 }
 
-/// The mismatch a `WANT` reports when its `proto=` (`1` when absent) isn't the server's.
 fn want_proto_mismatch(rest: &[&str], expected_proto: u32) -> Option<ClientFrame> {
     let raw_proto = rest.iter().find_map(|f| f.strip_prefix("proto="));
     let proto = raw_proto.map_or(Some(1), |v| v.parse::<u32>().ok());
@@ -811,13 +690,11 @@ fn want_proto_mismatch(rest: &[&str], expected_proto: u32) -> Option<ClientFrame
     })
 }
 
-/// `docker=F,P`: the container memory floors a `--docker` task declared.
 fn parse_docker_key(field: &str) -> Option<(usize, usize)> {
     let (fixed, per) = field.strip_prefix("docker=")?.split_once(',')?;
     Some((fixed.parse().ok()?, per.parse().ok()?))
 }
 
-/// A `REQ N CLASS proto=P [key=value...]` line's fields after `REQ`.
 fn parse_req(
     n: &str,
     c: &str,
@@ -826,7 +703,6 @@ fn parse_req(
     req_obs: impl FnOnce(usize, PriorityClass) -> ReqObservation,
 ) -> ClientFrame {
     match rest.iter().find_map(|f| f.strip_prefix("proto=")) {
-        // Every `nicely run` that says its protocol hands off to the server's binary first.
         None => ClientFrame::RunClientTooOld,
         Some(p) if p.parse::<u32>().ok() != Some(expected_proto) => ClientFrame::ProtocolMismatch {
             client_proto: p.to_string(),
@@ -840,7 +716,6 @@ fn parse_req(
     }
 }
 
-/// A `PGID P [START]` line's fields after `PGID`.
 fn parse_pgid(p: &str, start: Option<&str>) -> ClientFrame {
     match (p.parse::<i32>(), start.map(str::parse::<u64>).transpose()) {
         (Ok(pgid), Ok(leader_start_time)) => ClientFrame::Pgid {
@@ -991,7 +866,6 @@ mod tests {
         assert_eq!(slice, "nicely_5.slice");
         assert_eq!(cgroup, None);
         assert!(refused.is_some());
-        // Anything else is a line this server doesn't know, ignored.
         for line in ["KILL_HANDLE\n", "KILL_HANDLE a b\n"] {
             assert_eq!(
                 parse_client_line(line, 3, |_, _| unreachable!()),
@@ -1012,8 +886,6 @@ mod tests {
             granted,
             "later fields are additive"
         );
-        // A new `nicely run` sends the lease's memory and label. An older `nicely run` sends
-        // neither. A lease from an older `nicely run` books no memory.
         let mut booked = dummy_obs(3, PriorityClass::Gate);
         (booked.mem_fixed_mb, booked.mem_per_worker_mb) = (1550, 900);
         booked.task = "web:e2e run".into();
@@ -1164,13 +1036,11 @@ mod tests {
                     assert!(!w.has_container_mem(), "{row}");
                 },
             ),
-            // Newer wrapper -> newer server: task_id is parsed and preserved.
             (
                 "task_id=deadbeef01234567",
                 "WANT 1 4 0 512 gate 0 g1 task=test run=ci task_id=deadbeef01234567 proto=1".into(),
                 |row, w| assert_eq!(w.task_id.as_deref(), Some("deadbeef01234567"), "{row}"),
             ),
-            // Older wrapper -> newer server: absent task_id defaults to None.
             (
                 "task_id absent",
                 "WANT 1 4 0 512 gate 0 g1 task=test run=ci proto=1".into(),
@@ -1181,7 +1051,6 @@ mod tests {
                 "WANT 1 4 0 512 gate 0 g1 task=test run=ci task_id= proto=1".into(),
                 |row, w| assert_eq!(w.task_id, None, "{row}"),
             ),
-            // Newer wrapper -> older server behavior: unknown k=v tokens on WANT are ignored.
             (
                 "unknown_future_key is ignored",
                 "WANT 1 4 0 512 gate 0 g1 task=test run=ci unknown_future_key=abc123 proto=1"
@@ -1195,7 +1064,6 @@ mod tests {
             ("mem_cap_mb from mem_cap_key", capped_line, |row, w| {
                 assert_eq!(w.want, capped_want(), "{row}")
             }),
-            // Old WANT line without mem_cap_mb parses as uncapped (None).
             (
                 "mem_cap_mb absent",
                 "WANT 1 32 83 2413 gate 5000 g1 task=check run=ci proto=1".into(),
@@ -1241,7 +1109,6 @@ mod tests {
                 |row, w| assert!(w.tags.is_empty(), "{row}"),
             ),
         ];
-        // Zero or malformed mem_cap_mb values are treated as uncapped.
         for bad in ["mem_cap_mb=0", "mem_cap_mb=bogus", "mem_cap_mb="] {
             rows.push((
                 bad,
@@ -1249,7 +1116,6 @@ mod tests {
                 |row, w| assert_eq!(w.want.mem_cap, None, "{row} must parse as uncapped"),
             ));
         }
-        // The server drops a repo no wrapper would derive, such as a URL, a host or capitals.
         for bad in [
             "Supertest-AI/supertest",
             "https%3A%2F%2Fgithub.com%2Fa%2Fb",
@@ -1387,24 +1253,23 @@ mod tests {
         let invalid_ids = [
             "",
             "12345",
-            "0123456789abcde",    // 15 chars
-            "0123456789abcdef0",  // 17 chars
-            "0123456789ABCDEF",   // uppercase hex
-            "0123456789abcdeg",   // non-hex
-            "01234567 89abcde",   // space
-            "01234567%2089abc",   // percent-encoded space
-            "01234567=89abcde",   // equals
-            "01234567\n89abcde",  // newline
-            "01234567%0A89abc",   // percent-encoded newline
-            "01234567%0a89abc",   // lowercase percent-encoded newline
-            "\x1b[31m0123456789", // raw ANSI ESC
-            "%1B[31m012345678",   // percent-encoded ANSI ESC
-            oversized.as_str(),   // oversized
+            "0123456789abcde",
+            "0123456789abcdef0",
+            "0123456789ABCDEF",
+            "0123456789abcdeg",
+            "01234567 89abcde",
+            "01234567%2089abc",
+            "01234567=89abcde",
+            "01234567\n89abcde",
+            "01234567%0A89abc",
+            "01234567%0a89abc",
+            "\x1b[31m0123456789",
+            "%1B[31m012345678",
+            oversized.as_str(),
         ];
 
         for bad in invalid_ids {
             assert!(!is_valid_task_id(bad), "validator must reject {bad:?}");
-            // Note: raw spaces/newlines split WANT tokens, so test both raw and percent-encoded wire values.
             let line = format!("WANT 1 4 0 512 gate 0 g1 task=test run=ci task_id={bad} proto=1");
             match parse_client_line(&line, 1, dummy_obs) {
                 ClientFrame::Want(w) => {

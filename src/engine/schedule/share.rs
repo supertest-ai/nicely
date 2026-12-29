@@ -1,13 +1,8 @@
-//! Holding back a task that joins a share (`nicely serve --share NAME:MEM:MAX`, see
-//! docs/adr/0005-standing-share-bookings.md) while MAX of the share's members already run.
 use std::collections::BTreeMap;
 
 use crate::engine::types::{BlockReason, QueueId, TaskId};
 use crate::engine::world::WorldState;
 
-/// `queue` without the members of each `--share` past the slots it has free, which go to `held`
-/// with why they wait. Slots go to members in queue order, so a held member never passes an
-/// earlier one. A task naming a share this server wasn't started with is an ordinary task.
 pub(super) fn hold(
     w: &WorldState,
     queue: Vec<QueueId>,

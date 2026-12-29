@@ -109,7 +109,7 @@ fn lease_granted(effects: &[Effect], to: ConnId) -> bool {
 }
 
 #[test]
-fn a_lease_never_borrows_from_another_users_task() {
+fn a_lease_borrows_only_from_a_running_task_of_its_own_user() {
     let mut cfg = EngineConfig::new(2, 8_000);
     cfg.reserve = 0;
     let mut s = EngineState::new(cfg, 1_700_000_000_000);
@@ -122,8 +122,6 @@ fn a_lease_never_borrows_from_another_users_task() {
     let want = want_frame(2, 2, PriorityClass::Gate, None);
     request_as(&mut s, &mut seq, ConnId(1), Some(task), alice, want);
 
-    // Bob's process runs under alice's task, but her task's slots aren't his to use: the pool is
-    // full, so his lease waits.
     let bobs = ProcKey {
         pid: 11,
         start_time: 2,
@@ -133,7 +131,6 @@ fn a_lease_never_borrows_from_another_users_task() {
     let effects = drive_fifo_effects(&mut s, &mut seq, effects);
     assert!(!lease_granted(&effects, ConnId(2)), "{effects:?}");
 
-    // Alice's own lease under the same task borrows from it.
     let alices = ProcKey {
         pid: 12,
         start_time: 3,
@@ -142,6 +139,20 @@ fn a_lease_never_borrows_from_another_users_task() {
     let effects = request_as(&mut s, &mut seq, ConnId(3), Some(alices), alice, req);
     let effects = drive_fifo_effects(&mut s, &mut seq, effects);
     assert!(lease_granted(&effects, ConnId(3)), "{effects:?}");
+
+    let done = WireKind::Frame {
+        conn: ConnId(1),
+        frame: ClientFrame::Done,
+    };
+    send(&mut s, &mut seq, done);
+    let after_done = ProcKey {
+        pid: 13,
+        start_time: 4,
+    };
+    let req = req_frame(1, PriorityClass::Gate, after_done, vec![task]);
+    let effects = request_as(&mut s, &mut seq, ConnId(4), Some(after_done), alice, req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(!lease_granted(&effects, ConnId(4)), "{effects:?}");
 }
 
 #[test]
@@ -176,7 +187,6 @@ fn a_lease_never_borrows_from_another_users_lease() {
     let req = req_frame(1, PriorityClass::Gate, alices, vec![outer]);
     let effects = request_as(&mut s, &mut seq, ConnId(3), Some(alices), alice, req);
     let effects = drive_fifo_effects(&mut s, &mut seq, effects);
-    // The pool is full: only borrowing from her own outer lease can grant alice's inner one.
     assert!(lease_granted(&effects, ConnId(3)), "{effects:?}");
 }
 
@@ -214,7 +224,6 @@ fn a_crashed_task_never_cancels_another_users_lease_that_runs_under_it() {
         },
     );
 
-    // Alice's wrapper dies without DONE.
     let effects = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
     let effects = drive_fifo_effects(&mut s, &mut seq, effects);
     let bob_touched = effects.iter().any(|e| match e {
@@ -225,10 +234,58 @@ fn a_crashed_task_never_cancels_another_users_lease_that_runs_under_it() {
     assert!(!bob_touched, "{effects:?}");
 }
 
-/// A run a batch started, as `(group, uid)`.
+#[test]
+fn a_lease_cancelled_before_its_pgid_arrives_is_killed_when_it_does() {
+    let mut cfg = EngineConfig::new(4, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let task = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let want = want_frame(2, 2, PriorityClass::Gate, None);
+    request(&mut s, &mut seq, ConnId(1), Some(task), want);
+    let child = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+    let req = req_frame(2, PriorityClass::Gate, child, vec![task]);
+    let effects = request(&mut s, &mut seq, ConnId(2), Some(child), req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(lease_granted(&effects, ConnId(2)), "{effects:?}");
+
+    let effects = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(
+        s.world
+            .leases
+            .values()
+            .any(|l| l.conn == ConnId(2) && l.cancelled)
+    );
+
+    let pgid = ClientFrame::Pgid {
+        pgid: child.pid,
+        leader_start_time: Some(child.start_time),
+    };
+    let effects = send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: pgid,
+        },
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::Kill { pgid, .. } if *pgid == child.pid)),
+        "{effects:?}"
+    );
+}
+
 type RunStarted = (String, Option<UserId>);
 
-/// The runs a batch of effects started, and the uid of each task it sealed.
 fn run_starts_and_task_uids(effects: &[Effect]) -> (Vec<RunStarted>, Vec<Option<UserId>>) {
     let (mut runs, mut tasks) = (Vec::new(), Vec::new());
     for e in effects {
@@ -274,7 +331,6 @@ fn users_who_pick_the_same_group_get_runs_of_their_own_and_tasks_record_their_ui
     );
     assert_eq!(s.world.runs.len(), 2);
 
-    // A checkpoint keeps both runs apart.
     let back: crate::engine::world::WorldState =
         serde_json::from_value(serde_json::to_value(&s.world).unwrap()).unwrap();
     assert_eq!(back.runs, s.world.runs);
@@ -610,7 +666,6 @@ fn a_leases_fifo_is_the_one_its_own_connection_sent_even_when_admitted_later() {
     assert_eq!(made_for(&effects), vec![ConnId(9)]);
 }
 
-/// Drives MakeFifo / PutTokens / RemoveFifo effects synchronously in unit tests.
 fn drive_fifo_effects(state: &mut EngineState, seq: &mut u64, effects: Vec<Effect>) -> Vec<Effect> {
     let mut all = effects.clone();
     let mut queue = effects;
@@ -976,7 +1031,6 @@ fn a_batch_with_two_available_slots_opens_a_waiting_child_once() {
 
 #[test]
 fn nested_one_token_chain_never_deadlocks_and_conserves_charge() {
-    // 39-U1: 1-token pool, P(1) -> C(1) -> G(1), then intermediate C closes (splicing G into P).
     let mut cfg = EngineConfig::new(1, 8_000);
     cfg.sched = SchedMode::Easy;
     cfg.reserve = 0;
@@ -986,7 +1040,7 @@ fn nested_one_token_chain_never_deadlocks_and_conserves_charge() {
     let p_key = ProcKey {
         pid: 1,
         start_time: 10,
-    }; // PID 1 container root (39-U2!)
+    };
     let c_key = ProcKey {
         pid: 2,
         start_time: 20,
@@ -996,7 +1050,6 @@ fn nested_one_token_chain_never_deadlocks_and_conserves_charge() {
         start_time: 30,
     };
 
-    // P arrives & gets 1 token.
     seq += 1;
     let _ = step(
         &mut s,
@@ -1032,7 +1085,6 @@ fn nested_one_token_chain_never_deadlocks_and_conserves_charge() {
     )));
     assert_eq!(s.world.total_root_charge_mc(), 1_000);
 
-    // C arrives inside P (on 1-token pool with 0 free!) -> borrows P's implicit slot immediately.
     seq += 1;
     let _ = step(
         &mut s,
@@ -1066,13 +1118,12 @@ fn nested_one_token_chain_never_deadlocks_and_conserves_charge() {
             frame: ServerFrame::GrantLease { tokens: 1, .. }
         }
     )));
-    assert_eq!(s.world.total_root_charge_mc(), 1_000); // 0 extra charge!
+    assert_eq!(s.world.total_root_charge_mc(), 1_000);
     assert_eq!(
         s.world.leases[&LeaseId(1)].implicit,
         ImplicitSlot::LentTo(LeaseId(2))
     );
 
-    // G arrives inside C -> borrows C's implicit slot immediately!
     seq += 1;
     let _ = step(
         &mut s,
@@ -1108,7 +1159,6 @@ fn nested_one_token_chain_never_deadlocks_and_conserves_charge() {
     )));
     assert_eq!(s.world.total_root_charge_mc(), 1_000);
 
-    // Intermediate C closes cleanly -> G splices into P.implicit (P.implicit is NOT freed!).
     seq += 1;
     let e = step(
         &mut s,
@@ -1132,7 +1182,6 @@ fn nested_one_token_chain_never_deadlocks_and_conserves_charge() {
     );
     assert_eq!(s.world.total_root_charge_mc(), 1_000);
 
-    // G finishes -> P.implicit returns to SelfHeld (and NO PutTokens into P's 1-token FIFO!).
     seq += 1;
     let e = step(
         &mut s,
@@ -1158,8 +1207,6 @@ fn nested_one_token_chain_never_deadlocks_and_conserves_charge() {
 
 #[test]
 fn rolling_nested_children_never_starve_a_queued_two_cpu_gate() {
-    // 39-U3: Pool 3, 1-token parent P, 2-CPU gate arrives, P spawns two -n1 children.
-    // Child 1 borrows P's 1 token; free stays 2 so the 2-CPU gate starts immediately!
     let mut cfg = EngineConfig::new(3, 8_000);
     cfg.sched = SchedMode::Easy;
     cfg.reserve = 0;
@@ -1205,7 +1252,6 @@ fn rolling_nested_children_never_starve_a_queued_two_cpu_gate() {
     );
     drive_fifo_effects(&mut s, &mut seq, e);
 
-    // Child 1 & Child 2 arrive under 1-token P.
     seq += 1;
     step(
         &mut s,
@@ -1259,10 +1305,8 @@ fn rolling_nested_children_never_starve_a_queued_two_cpu_gate() {
         ),
     );
     drive_fifo_effects(&mut s, &mut seq, e);
-    // Child 2 waits in P's owner-local queue; global pool still has 2000 mc free!
     assert_eq!(s.world.free_mc(), 2_000);
 
-    // 2-CPU gate task arrives and starts IMMEDIATELY!
     seq += 1;
     step(
         &mut s,
@@ -1299,8 +1343,6 @@ fn rolling_nested_children_never_starve_a_queued_two_cpu_gate() {
 
 #[test]
 fn orphan_promotion_from_fractional_task_backs_charge_at_lend_time_and_never_inflates_on_exit() {
-    // ADR §3 P1 #4: 50 mc learned-peak task of width 2 lends 2 slots to a legacy child.
-    // Charge upgrades at lend time; when parent exits, promotion preserves or reduces charge!
     let mut cfg = EngineConfig::new(2, 8_000);
     cfg.sched = SchedMode::Easy;
     cfg.charge_rule = ChargeRule::V1Peak;
@@ -1343,7 +1385,6 @@ fn orphan_promotion_from_fractional_task_backs_charge_at_lend_time_and_never_inf
     );
     assert_eq!(s.world.tasks[&TaskId(1)].charge_mc, 50);
 
-    // Legacy child borrows 2 slots from task -> task charge upgrades to 2000 mc at lend time.
     seq += 1;
     step(
         &mut s,
@@ -1373,7 +1414,6 @@ fn orphan_promotion_from_fractional_task_backs_charge_at_lend_time_and_never_inf
     let charge_before_exit = s.world.total_root_charge_mc();
     assert_eq!(charge_before_exit, 2_000);
 
-    // Parent task exits while legacy child survives -> promoted child carries 2000 mc; delta <= 0!
     seq += 1;
     step(
         &mut s,
@@ -1387,8 +1427,6 @@ fn orphan_promotion_from_fractional_task_backs_charge_at_lend_time_and_never_inf
 
 #[test]
 fn root_promotion_rebases_pending_put_to_pool_root_and_releases_unwritten_byte() {
-    // ADR §3 P1 #2 (round 8): Root P has PendingPut(target: G, BorrowedFrom(P), 2), closes
-    // and promotes G, then partial TokensPut(1) arrives -> G keeps 1, pool gets 1 back!
     let mut cfg = EngineConfig::new(4, 8_000);
     cfg.sched = SchedMode::Easy;
     cfg.reserve = 0;
@@ -1430,7 +1468,6 @@ fn root_promotion_rebases_pending_put_to_pool_root_and_releases_unwritten_byte()
     );
     drive_fifo_effects(&mut s, &mut seq, e);
 
-    // Admit child G under P (1 implicit + 2 pending transfer).
     seq += 1;
     step(
         &mut s,
@@ -1456,7 +1493,6 @@ fn root_promotion_rebases_pending_put_to_pool_root_and_releases_unwritten_byte()
             },
         ),
     );
-    // Complete MakeFifo for G so G is Active, and simulate a 2-byte PendingPut(BorrowedFrom(P)).
     let _ = drive_fifo_effects(&mut s, &mut seq, e);
     let put_op = s.world.alloc_op();
     s.world.pending_ops.insert(
@@ -1468,7 +1504,6 @@ fn root_promotion_rebases_pending_put_to_pool_root_and_releases_unwritten_byte()
             is_initial_setup: false,
         },
     );
-    // Root P closes -> promotes G to root (3000 mc) and rebases put_op to PoolRoot(G).
     seq += 1;
     let e = step(
         &mut s,
@@ -1492,10 +1527,7 @@ fn root_promotion_rebases_pending_put_to_pool_root_and_releases_unwritten_byte()
         })
     ));
 
-    // Partial TokensPut(1) arrives -> G gets 1 issued_explicit (2000 mc root charge), 1 returns to pool!
     seq += 1;
-    // Fill remaining 1 CPU of the 4-CPU pool and queue a 1-CPU task so the unwritten byte
-    // released by TokensPut(1) goes straight to the queued task instead of re-growing G.
     seq += 1;
     step(
         &mut s,
@@ -1554,8 +1586,6 @@ fn root_promotion_rebases_pending_put_to_pool_root_and_releases_unwritten_byte()
         }
     )));
 
-    // Partial TokensPut(1) arrives -> G gets 1 issued_explicit (2000 mc), 1 returns to pool
-    // and immediately grants queued task 4!
     seq += 1;
     let e = step(
         &mut s,
@@ -1725,128 +1755,290 @@ fn nested_lease_keeps_pending_tokens_reserved_when_its_owners_finish() {
 
 #[test]
 fn eof_after_fifo_made_before_grant_suppresses_grant_and_holds_through_put_failed_and_remove() {
-    // ADR §3 Rule 3: multi-token lease gets FifoMade, initial PutTokens is in flight, client
-    // hits EOF -> GRANT suppressed, OpFailed(n=0) + FifoRemoved releases commitment cleanly.
-    let mut cfg = EngineConfig::new(2, 8_000);
-    cfg.sched = SchedMode::Fifo;
-    let mut s = EngineState::new(cfg, 1_700_000_000_000);
-    step(
-        &mut s,
-        &make_pkt(
-            1,
-            10,
-            WireKind::ConnOpened {
-                conn: ConnId(1),
-                peer: None,
-                user: None,
-            },
-        ),
-    );
-    let e1 = step(
-        &mut s,
-        &make_pkt(
-            2,
-            20,
-            WireKind::Frame {
-                conn: ConnId(1),
-                frame: req_frame(
-                    2,
-                    PriorityClass::Gate,
-                    ProcKey {
-                        pid: 5,
-                        start_time: 1,
-                    },
-                    vec![],
-                ),
-            },
-        ),
-    );
-    let mk_op = e1
+    for remove_fails in [false, true] {
+        let mut cfg = EngineConfig::new(2, 8_000);
+        cfg.sched = SchedMode::Fifo;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        step(
+            &mut s,
+            &make_pkt(
+                1,
+                10,
+                WireKind::ConnOpened {
+                    conn: ConnId(1),
+                    peer: None,
+                    user: None,
+                },
+            ),
+        );
+        let e1 = step(
+            &mut s,
+            &make_pkt(
+                2,
+                20,
+                WireKind::Frame {
+                    conn: ConnId(1),
+                    frame: req_frame(
+                        2,
+                        PriorityClass::Gate,
+                        ProcKey {
+                            pid: 5,
+                            start_time: 1,
+                        },
+                        vec![],
+                    ),
+                },
+            ),
+        );
+        let mk_op = e1
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::MakeFifo { op, .. } => Some(*op),
+                _ => None,
+            })
+            .unwrap();
+        let e2 = step(
+            &mut s,
+            &make_pkt(
+                3,
+                30,
+                WireKind::FifoMade {
+                    op: mk_op,
+                    lease: LeaseId(1),
+                },
+            ),
+        );
+        let put_op = e2
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::PutTokens { op, .. } => Some(*op),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            s.world.leases[&LeaseId(1)].phase,
+            LeasePhase::SetupPut { .. }
+        ));
+
+        let e3 = step(
+            &mut s,
+            &make_pkt(4, 40, WireKind::ConnClosed { conn: ConnId(1) }),
+        );
+        assert!(!e3.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                frame: ServerFrame::GrantLease { .. },
+                ..
+            }
+        )));
+        let rm_op = e3
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::RemoveFifo { op, .. } => Some(*op),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(s.world.total_root_charge_mc(), 2_000);
+
+        let e4 = step(
+            &mut s,
+            &make_pkt(
+                5,
+                50,
+                WireKind::OpFailed {
+                    op: put_op,
+                    error: "EPIPE".into(),
+                },
+            ),
+        );
+        assert!(!e4.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                frame: ServerFrame::GrantLease { .. },
+                ..
+            }
+        )));
+        assert_eq!(s.world.total_root_charge_mc(), 2_000);
+
+        let removed = if remove_fails {
+            WireKind::OpFailed {
+                op: rm_op,
+                error: "ENOENT".into(),
+            }
+        } else {
+            WireKind::FifoRemoved {
+                op: rm_op,
+                lease: LeaseId(1),
+            }
+        };
+        step(&mut s, &make_pkt(6, 60, removed));
+        assert!(s.world.leases.is_empty(), "remove_fails={remove_fails}");
+        assert_eq!(s.world.total_root_charge_mc(), 0);
+    }
+}
+
+#[test]
+fn a_fifo_made_after_its_lease_closed_or_its_op_settled_is_removed() {
+    let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
+    let mut seq = 0;
+    let peer = ProcKey {
+        pid: 5,
+        start_time: 1,
+    };
+    let req = req_frame(2, PriorityClass::Gate, peer, vec![]);
+    let effects = request(&mut s, &mut seq, ConnId(1), Some(peer), req);
+    let mk_op = effects
         .iter()
         .find_map(|ef| match ef {
             Effect::MakeFifo { op, .. } => Some(*op),
             _ => None,
         })
         .unwrap();
-    let e2 = step(
-        &mut s,
-        &make_pkt(
-            3,
-            30,
-            WireKind::FifoMade {
-                op: mk_op,
-                lease: LeaseId(1),
-            },
-        ),
-    );
-    let put_op = e2
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::PutTokens { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    assert!(matches!(
-        s.world.leases[&LeaseId(1)].phase,
-        LeasePhase::SetupPut { .. }
-    ));
+    send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
 
-    // Client closes before PutTokens finishes -> RemoveFifo emitted, charge held!
-    let e3 = step(
-        &mut s,
-        &make_pkt(4, 40, WireKind::ConnClosed { conn: ConnId(1) }),
-    );
-    assert!(!e3.iter().any(|ef| matches!(
-        ef,
-        Effect::Send {
-            frame: ServerFrame::GrantLease { .. },
-            ..
-        }
-    )));
-    let rm_op = e3
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::RemoveFifo { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(s.world.total_root_charge_mc(), 2_000);
-
-    // Initial PutTokens fails (n = 0) -> still held until FifoRemoved!
-    let e4 = step(
-        &mut s,
-        &make_pkt(
-            5,
-            50,
-            WireKind::OpFailed {
-                op: put_op,
-                error: "EPIPE".into(),
-            },
-        ),
-    );
-    assert!(!e4.iter().any(|ef| matches!(
-        ef,
-        Effect::Send {
-            frame: ServerFrame::GrantLease { .. },
-            ..
-        }
-    )));
-    assert_eq!(s.world.total_root_charge_mc(), 2_000);
-
-    // FifoRemoved settles -> commitment released cleanly!
-    step(
-        &mut s,
-        &make_pkt(
-            6,
-            60,
-            WireKind::FifoRemoved {
-                op: rm_op,
-                lease: LeaseId(1),
-            },
-        ),
-    );
+    let removes = |effects: &[Effect]| {
+        effects
+            .iter()
+            .filter_map(|ef| match ef {
+                Effect::RemoveFifo { op, lease } => Some((*op, *lease)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let made = WireKind::FifoMade {
+        op: mk_op,
+        lease: LeaseId(1),
+    };
+    let effects = send(&mut s, &mut seq, made.clone());
+    assert!(!lease_granted(&effects, ConnId(1)), "{effects:?}");
+    let [(rm_op, LeaseId(1))] = removes(&effects)[..] else {
+        panic!("{effects:?}");
+    };
+    let removed = WireKind::FifoRemoved {
+        op: rm_op,
+        lease: LeaseId(1),
+    };
+    send(&mut s, &mut seq, removed);
     assert!(s.world.leases.is_empty());
     assert_eq!(s.world.total_root_charge_mc(), 0);
+
+    let effects = send(&mut s, &mut seq, made);
+    assert!(
+        matches!(removes(&effects)[..], [(_, LeaseId(1))]),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn a_pending_retire_leaves_once_at_a_time_and_retries_on_the_next_fact_after_busy() {
+    let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
+    let mut seq = 0;
+    let leaves = |effects: &[Effect]| {
+        effects
+            .iter()
+            .filter_map(|ef| match ef {
+                Effect::Leave { op, .. } => Some(*op),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let effects = request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        None,
+        ClientFrame::RetireWhenIdle,
+    );
+    let [op] = leaves(&effects)[..] else {
+        panic!("{effects:?}");
+    };
+    assert!(leaves(&send(&mut s, &mut seq, WireKind::Tick)).is_empty());
+
+    let busy = WireKind::LeaveResult {
+        op,
+        outcome: crate::engine::wire::LeaveOutcome::Busy,
+    };
+    assert!(leaves(&send(&mut s, &mut seq, busy)).is_empty());
+    assert_eq!(leaves(&send(&mut s, &mut seq, WireKind::Tick)).len(), 1);
+}
+
+#[test]
+fn under_fifo_a_running_lease_does_not_grow_while_the_head_waits() {
+    let mut cfg = EngineConfig::new(4, 8_000);
+    cfg.sched = SchedMode::Fifo;
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let first = want_frame(2, 2, PriorityClass::Gate, None);
+    assert!(task_granted(
+        &request(&mut s, &mut seq, ConnId(1), None, first),
+        ConnId(1)
+    ));
+    let peer = ProcKey {
+        pid: 20,
+        start_time: 1,
+    };
+    let req = req_frame(4, PriorityClass::Gate, peer, vec![]);
+    let effects = request(&mut s, &mut seq, ConnId(2), Some(peer), req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(lease_granted(&effects, ConnId(2)), "{effects:?}");
+    let head = want_frame(3, 3, PriorityClass::Gate, None);
+    assert!(!task_granted(
+        &request(&mut s, &mut seq, ConnId(3), None, head),
+        ConnId(3)
+    ));
+
+    let done = WireKind::Frame {
+        conn: ConnId(1),
+        frame: ClientFrame::Done,
+    };
+    send(&mut s, &mut seq, done);
+    let effects = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    assert!(
+        !effects.iter().any(|e| matches!(
+            e,
+            Effect::PutTokens {
+                lease: LeaseId(1),
+                ..
+            }
+        )),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn a_waiting_low_weight_lease_reclaims_a_token_from_a_heavier_running_lease() {
+    let mut cfg = EngineConfig::new(2, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let (a, b) = (
+        ProcKey {
+            pid: 20,
+            start_time: 1,
+        },
+        ProcKey {
+            pid: 21,
+            start_time: 1,
+        },
+    );
+    let req = req_frame(2, PriorityClass::Interactive, a, vec![]);
+    let effects = request(&mut s, &mut seq, ConnId(1), Some(a), req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(lease_granted(&effects, ConnId(1)), "{effects:?}");
+
+    let req = req_frame(1, PriorityClass::Background, b, vec![]);
+    let effects = request(&mut s, &mut seq, ConnId(2), Some(b), req);
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::TakeTokens {
+                lease: LeaseId(1),
+                ..
+            }
+        )),
+        "{effects:?}"
+    );
 }
 
 #[test]
@@ -1904,7 +2096,6 @@ fn nested_record_serializes_as_kind_task_with_explicit_nulls_and_replay_matches_
         serde_json::to_string(&out2).unwrap()
     );
 
-    // Check nested record JSON has server-owned `kind: "task"`, `t`, and explicit `null` for missing #45 fields.
     let nested_json = out1[1]
         .iter()
         .find_map(|ef| match ef {
@@ -1977,8 +2168,6 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                 op,
                 crate::engine::world::PendingOp::SampleMachine { roots: Vec::new() },
             );
-            // Keep total non-yielding CPU busy at nominal so utilization-gated feedback stays
-            // active while `busy - ours == competing` holds `target = pool + 1` inside the band.
             let ours = nominal - competing;
             send(
                 s,
@@ -2041,7 +2230,7 @@ fn container_mem_tasks_exceeding_budget_run_serially_with_container_mem_wait() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
         let mut cfg = EngineConfig::new(8, 16_000);
         cfg.sched = sched;
-        cfg.container_vm_mem_mb = Some(4_096); // budget = 3072 MB
+        cfg.container_vm_mem_mb = Some(4_096);
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0;
 
@@ -2088,7 +2277,6 @@ fn container_mem_tasks_exceeding_budget_run_serially_with_container_mem_wait() {
             "{sched:?}: expected ContainerMem block reason"
         );
 
-        // Advance time and finish task 1 -> task 2 is admitted and accumulates container_mem wait.
         seq += 1;
         let _ = step(
             &mut s,
@@ -2121,7 +2309,6 @@ fn container_mem_tasks_exceeding_budget_run_serially_with_container_mem_wait() {
             "{sched:?}: second cmem task must start once first releases"
         );
 
-        // Finish task 2 and verify its TaskRecord has wait_by.container_mem > 0 and container_mem_mb.
         seq += 1;
         let _ = step(
             &mut s,
@@ -2187,7 +2374,6 @@ fn refuse_oversize_vm_refuses_without_blocking_later_tasks() {
                 );
                 assert_eq!(granted_conns(&started), vec![ConnId(1)]);
             }
-            // Fits the physical VM but exceeds its usable budget even at one worker.
             let refused = request(
                 &mut s,
                 &mut seq,
@@ -2224,12 +2410,11 @@ fn oversize_container_mem_task_runs_alone_without_deadlocking() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
         let mut cfg = EngineConfig::new(8, 16_000);
         cfg.sched = sched;
-        cfg.alone_grace_s = 0; // test immediate draining once an oversize VM head waits
-        cfg.container_vm_mem_mb = Some(4_096); // budget = 3072 MB
+        cfg.alone_grace_s = 0;
+        cfg.container_vm_mem_mb = Some(4_096);
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0;
 
-        // Oversize task (5000 > 3072) starts immediately when no other cmem task runs.
         let e1 = request(
             &mut s,
             &mut seq,
@@ -2249,7 +2434,6 @@ fn oversize_container_mem_task_runs_alone_without_deadlocking() {
         );
         s.world.check_invariants().unwrap();
 
-        // While oversize runs, even a small cmem task must wait.
         let e2 = request(
             &mut s,
             &mut seq,
@@ -2265,7 +2449,6 @@ fn oversize_container_mem_task_runs_alone_without_deadlocking() {
             }
         )));
 
-        // Finish oversize -> small task starts.
         send(
             &mut s,
             &mut seq,
@@ -2283,7 +2466,6 @@ fn oversize_container_mem_task_runs_alone_without_deadlocking() {
             }
         )));
 
-        // Another oversize arrives while small (500 MB) runs -> waits on container_mem.
         let e3 = request(
             &mut s,
             &mut seq,
@@ -2304,9 +2486,6 @@ fn oversize_container_mem_task_runs_alone_without_deadlocking() {
             "{sched:?}: oversize task waiting behind active cmem task"
         );
 
-        // While oversize task 3 waits behind task 2, a small cmem task 4 that would fit alongside
-        // task 2 (500 + 500 <= 3072) must not backfill past the waiting head (EASY/Group guard
-        // spare_cmem == 0 for an oversize head; FIFO head blocks it too).
         let e4 = request(
             &mut s,
             &mut seq,
@@ -2326,7 +2505,6 @@ fn oversize_container_mem_task_runs_alone_without_deadlocking() {
         );
         s.world.check_invariants().unwrap();
 
-        // Finish task 2 -> oversize task 3 is granted before task 4, while task 4 still waits.
         send(
             &mut s,
             &mut seq,
@@ -2358,7 +2536,6 @@ fn oversize_container_mem_task_runs_alone_without_deadlocking() {
         );
         s.world.check_invariants().unwrap();
 
-        // Finish task 3 -> task 4 finally gets its grant.
         send(
             &mut s,
             &mut seq,
@@ -2402,9 +2579,6 @@ fn want_frame_mem_and_cmem(
 #[test]
 fn container_mem_books_both_host_and_vm_on_vm_host_and_host_only_without_vm() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
-        // Without a container budget, cmem is added to the task's host booking:
-        // two tasks each needing 200 MB client + 400 MB container = 600 MB exceed the 1000 MB
-        // host budget together, so they run serially and wait on `mem`.
         let mut cfg_off = EngineConfig::new(8, 1_000);
         cfg_off.sched = sched;
         cfg_off.container_vm_mem_mb = None;
@@ -2462,7 +2636,6 @@ fn container_mem_books_both_host_and_vm_on_vm_host_and_host_only_without_vm() {
             "{sched:?}: folded cmem overflow must block on host mem"
         );
 
-        // Advance time and finish task 1 -> task 2 starts with folded cmem_host=400.
         seq += 1;
         let _ = step(
             &mut s_off,
@@ -2501,7 +2674,6 @@ fn container_mem_books_both_host_and_vm_on_vm_host_and_host_only_without_vm() {
         );
         assert_eq!(s_off.world.reserved_mem_mb(), 600, "{sched:?}");
 
-        // Finish task 2 and check TaskRecord carries container_mem_host_mb and wait_by.mem.
         seq += 1;
         let _ = step(
             &mut s_off,
@@ -2549,10 +2721,6 @@ fn container_mem_books_both_host_and_vm_on_vm_host_and_host_only_without_vm() {
         assert_eq!(s_off.world.reserved_mem_mb(), 0, "{sched:?}");
         s_off.world.check_invariants().unwrap();
 
-        // With a container VM budget (4096 MB VM -> 3072 MB budget) and explicit host budget (1000 MB),
-        // containers book ONLY the VM budget (not host) while clients still book the host budget:
-        // two tasks each needing 200 MB client + 400 MB container both fit concurrently
-        // (host 200+200=400 <= 1000, VM 400+400=800 <= 3072), while a 700 MB client waits on host mem.
         let mut cfg_on = EngineConfig::new(8, 1_000);
         cfg_on.mem_budget_explicit = true;
         cfg_on.sched = sched;
@@ -2676,8 +2844,6 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
         eff
     };
 
-    // 1. Per-worker task with folded cmem: 1..8 workers * 200M + 100M fixed + 300M cmem on 1000M
-    //    budget -> 3 workers fit (client=700M, cmem_host=300M, total host=1000M).
     push(
         &mut s,
         10,
@@ -2722,7 +2888,6 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
     push(&mut s, 40, WireKind::ConnClosed { conn: ConnId(1) });
     assert_eq!(s.world.reserved_mem_mb(), 0);
 
-    // 2. Oversize folded task (client=0, cmem=1500 > 1000 budget) runs alone clamped to 1000M.
     push(
         &mut s,
         50,
@@ -2757,8 +2922,6 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
     );
     assert_eq!(s.world.reserved_mem_mb(), 1_000);
 
-    // 3. While that folded task runs, a Docker VM appears on a sample: the already-running task
-    //    keeps its host booking (does not move to the VM budget), and a new cmem task books the VM.
     let tick_eff = push(&mut s, 1_000, WireKind::Tick);
     let op = tick_eff
         .iter()
@@ -2820,7 +2983,6 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
     assert_eq!(rec2.container_mem_host_mb, 1_000);
     assert_eq!(s.world.reserved_mem_mb(), 0);
 
-    // Deterministic replay reproduces exact state and outputs byte-for-byte.
     let (replayed_state, replayed_outputs) = replay(&header, &packets);
     assert_eq!(replayed_state, s);
     assert_eq!(
@@ -2833,7 +2995,7 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
 fn container_budget_refresh_changes_admission_and_replays_deterministically() {
     let mut cfg = EngineConfig::new(8, 16_000);
     cfg.sched = SchedMode::Group;
-    cfg.container_vm_mem_mb = Some(4_096); // budget = 3072 MB
+    cfg.container_vm_mem_mb = Some(4_096);
     let start_wall = 1_700_000_000_000;
     let header = crate::engine::types::ServerStartHeader {
         trace_schema_version: TRACE_SCHEMA_VERSION,
@@ -2862,7 +3024,6 @@ fn container_budget_refresh_changes_admission_and_replays_deterministically() {
         eff
     };
 
-    // Task 1 (2000 MB) starts; Task 2 (2000 MB) waits on container_mem.
     push(
         &mut s,
         10,
@@ -2905,7 +3066,6 @@ fn container_budget_refresh_changes_admission_and_replays_deterministically() {
         }
     )));
 
-    // Tick requests a sample; sample refreshes VM RAM to 8192 MB (budget 6144 MB) -> Task 2 starts!
     let tick_eff = push(&mut s, 1_000, WireKind::Tick);
     let op = tick_eff
         .iter()
@@ -2955,7 +3115,6 @@ fn container_budget_refresh_changes_admission_and_replays_deterministically() {
     assert_eq!(s.world.container_budget_mb(), Some(6_144));
     assert_eq!(s.world.reserved_container_mem_mb(), 4_000);
 
-    // Deterministic replay reproduces exact state and outputs byte-for-byte.
     let (replayed_state, replayed_outputs) = replay(&header, &packets);
     assert_eq!(replayed_state, s);
     assert_eq!(
@@ -3007,7 +3166,6 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
         eff
     };
 
-    // 1. Initial tick emits server_start with no container fields and does NOT probe docker.
     let tick0 = push(&mut s, 0, WireKind::Tick);
     let start_rec = tick0
         .iter()
@@ -3028,7 +3186,6 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
             .any(|ef| matches!(ef, Effect::ProbeContainerVm { .. }))
     );
 
-    // 2. Ordinary non-cmem task runs immediately and never triggers the probe.
     push(
         &mut s,
         10,
@@ -3063,7 +3220,6 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
     );
     assert!(!s.world.container_vm_probed);
 
-    // 3. First --container-mem task emits ProbeContainerVm once and waits until it finishes.
     push(
         &mut s,
         30,
@@ -3100,7 +3256,6 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
         Some(crate::engine::types::BlockReason::ContainerMem)
     );
 
-    // 4. Second cmem task while probe is in flight does not emit a duplicate ProbeContainerVm.
     push(
         &mut s,
         50,
@@ -3123,10 +3278,6 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
             .any(|ef| matches!(ef, Effect::ProbeContainerVm { .. }))
     );
 
-    // 5. Probe completes with 4096 MB VM (3072 MB container budget): Task 2 starts booking ONLY
-    //    client (500) on host (plus Task 1's 2000 = 2500) and 2000 on VM, so default host budget
-    //    switches to floor(0.75 * (16000 - 4096)) = 8928 MB while Task 2 runs; Task 3 waits on
-    //    container_mem (2000+2000 > 3072).
     let e_probed = push(
         &mut s,
         100,
@@ -3160,7 +3311,6 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
     assert_eq!(s.world.reserved_mem_mb(), 2_500);
     assert_eq!(s.world.reserved_container_mem_mb(), 2_000);
 
-    // Deterministic replay reproduces exact state and outputs byte-for-byte.
     let (replayed_state, replayed_outputs) = replay(&header, &packets);
     assert_eq!(replayed_state, s);
     assert_eq!(
@@ -3174,11 +3324,10 @@ fn host_budget_follows_container_vm_changes_and_vm_shrink_tracks_container_debt(
     let mut cfg = EngineConfig::new(8, 12_000);
     cfg.sched = SchedMode::Group;
     cfg.initial_mem_avail_mb = 16_000;
-    cfg.container_vm_mem_mb = Some(8_192); // 6144 MB VM budget; active host budget = floor(0.75 * (16000 - 8192)) = 5856 MB
+    cfg.container_vm_mem_mb = Some(8_192);
     let mut s = EngineState::new(cfg, 1_700_000_000_000);
     let mut seq = 0u64;
 
-    // Two 2500 MB cmem tasks run concurrently (VM 5000 <= 6144, host 0 <= 5856).
     for id in 1..=2 {
         let eff = request(
             &mut s,
@@ -3203,9 +3352,6 @@ fn host_budget_follows_container_vm_changes_and_vm_shrink_tracks_container_debt(
     assert_eq!(s.world.reserved_mem_mb(), 0);
     assert_eq!(s.world.reserved_container_mem_mb(), 5_000);
 
-    // VM shrinks to 4096 MB (3072 MB container budget) on a sample: host budget while container
-    // tasks run rises to floor(0.75 * (16000 - 4096)) = 8928 MB, and container_mem_debt_mb books
-    // the 1928 MB overshoot while both tasks keep running.
     let tick0 = send(&mut s, &mut seq, WireKind::Tick);
     let op = tick0
         .iter()
@@ -3247,7 +3393,6 @@ fn host_budget_follows_container_vm_changes_and_vm_shrink_tracks_container_debt(
     assert_eq!(s.world.container_mem_debt_mb, 1_928);
     s.world.check_invariants().unwrap();
 
-    // Task 1 finishes -> container debt repays to 0.
     send(
         &mut s,
         &mut seq,
@@ -3285,7 +3430,6 @@ fn unclean_task_close_emits_stop_slice_only_when_granted_without_done_and_not_wa
             .collect()
     };
 
-    // 1. Clean close (DONE before ConnClosed): never emits StopSlice.
     let p_clean = ProcKey {
         pid: 1001,
         start_time: 10,
@@ -3311,7 +3455,6 @@ fn unclean_task_close_emits_stop_slice_only_when_granted_without_done_and_not_wa
         "clean close must not stop slice: {eff:?}"
     );
 
-    // 2. Unclean close with enforce=watchdog (macOS / NICELY_CGROUP=0): never emits StopSlice.
     let p_wd = ProcKey {
         pid: 1002,
         start_time: 20,
@@ -3329,10 +3472,6 @@ fn unclean_task_close_emits_stop_slice_only_when_granted_without_done_and_not_wa
         "watchdog task must not emit StopSlice: {eff:?}"
     );
 
-    // 3. Two concurrent cgroup tasks + a third queued task:
-    //    - Closing the queued (ungranted) task emits no StopSlice.
-    //    - Uncleanly closing task A emits StopSlice ONLY for A's peer (even without PGID),
-    //      leaving task B untouched.
     let p_a = ProcKey {
         pid: 2001,
         start_time: 30,
@@ -3374,8 +3513,6 @@ fn unclean_task_close_emits_stop_slice_only_when_granted_without_done_and_not_wa
     let eff_a = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(3) });
     assert_eq!(stop_slices(&eff_a), vec![p_a]);
 
-    // 4. PID reuse in-engine: if a new task reusing B's pid has already arrived before B's
-    //    unclean ConnClosed is processed, do not emit StopSlice for B's pid.
     let p_b_reused = ProcKey {
         pid: p_b.pid,
         start_time: 99,
@@ -3463,8 +3600,6 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Live-bug shape: head wants 3..6 CPUs, 5200M client + 6600M container = 11800M host,
-        // while 0 tasks are running and OS reports only 8000M available.
         let mut head = want_frame_mem_and_cmem(3, 6, 0, 5_200, 6_600, PriorityClass::Gate);
         if let ClientFrame::Want(w) = &mut head {
             w.task = "big:e2e".into();
@@ -3478,7 +3613,6 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
             "{sched:?}: head must wait while mem_avail is 8000M < 11800M"
         );
 
-        // Waiting reminder on Tick names need (11800 MB), free memory (8000 MB), and outside usage (4000 MB).
         let tick_eff = send(&mut s, &mut seq, WireKind::Tick);
         let wait_raw = tick_eff
             .iter()
@@ -3503,7 +3637,6 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
             rendered.contains("expected start unknown"),
             "{sched:?}: unhelpable head has no start estimate: {rendered}"
         );
-        // Settle the pending sample op triggered by the tick above so later ticks sample cleanly.
         if let Some(op) = s.world.last_sample_op {
             send(
                 &mut s,
@@ -3535,7 +3668,6 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
             );
         }
 
-        // Small task behind the unhelpable head MUST be admitted immediately.
         let mut small = want_frame_mem(1, 1, PriorityClass::Background, 500);
         if let ClientFrame::Want(w) = &mut small {
             w.task = "small:lint".into();
@@ -3548,7 +3680,6 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
             "{sched:?}: small task behind unhelpable head must be admitted"
         );
 
-        // Head remains queued at position 0, and snapshot has no blocking head reservation.
         let watch = request(&mut s, &mut seq, ConnId(99), None, ClientFrame::Watch);
         let snap = watch
             .iter()
@@ -3568,7 +3699,6 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
         assert_eq!(snap.queue[0].start_in_s, None);
         s.world.check_invariants().unwrap();
 
-        // Finish small task; head still waits while mem_avail is 8000M.
         send(
             &mut s,
             &mut seq,
@@ -3583,7 +3713,6 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
             "{sched:?}: head still cannot fit at 8000M"
         );
 
-        // Once mem_avail recovers to 12000M, head is admitted!
         let e_rec = sample_mem(&mut s, &mut seq, 12_000, false, vec![]);
         assert_eq!(
             granted_conns(&e_rec),
@@ -3604,10 +3733,9 @@ fn helpable_head_still_blocks_backfill_and_fifo_as_today() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Running task holds 5000M; OS mem_avail drops to 8000M (so 8000 + 5000 >= 12000 budget).
         let mut runner = want_frame_mem(2, 2, PriorityClass::Gate, 5_000);
         if let ClientFrame::Want(w) = &mut runner {
-            w.est_ms = 0; // unknown duration -> no on-time backfill
+            w.est_ms = 0;
             w.group = "g-run".into();
         }
         let e_run = request(&mut s, &mut seq, ConnId(1), None, runner);
@@ -3615,8 +3743,6 @@ fn helpable_head_still_blocks_backfill_and_fifo_as_today() {
 
         sample_mem(&mut s, &mut seq, 8_000, false, vec![]);
 
-        // Head needs 11500M: cannot fit now (free = min(7000, 8000) = 7000), CAN fit once runner
-        // ends (min(12000, 8000 + 5000) = 12000 >= 11500).
         let mut head = want_frame_mem(3, 3, PriorityClass::Gate, 11_500);
         if let ClientFrame::Want(w) = &mut head {
             w.est_ms = 30_000;
@@ -3625,8 +3751,6 @@ fn helpable_head_still_blocks_backfill_and_fifo_as_today() {
         let e_head = request(&mut s, &mut seq, ConnId(2), None, head);
         assert!(granted_conns(&e_head).is_empty());
 
-        // Task behind head needs 2000M (more than the 500M spare left by head, unknown duration):
-        // MUST be blocked by the helpable head!
         let mut behind = want_frame_mem(1, 1, PriorityClass::Gate, 2_000);
         if let ClientFrame::Want(w) = &mut behind {
             w.est_ms = 0;
@@ -3638,7 +3762,6 @@ fn helpable_head_still_blocks_backfill_and_fifo_as_today() {
             "{sched:?}: helpable head must still block task behind it"
         );
 
-        // When runner finishes and mem_avail recovers to 12000M, head starts before behind.
         send(
             &mut s,
             &mut seq,
@@ -3668,7 +3791,6 @@ fn unhelpable_head_ahead_of_reserved_head_keeps_head_view_and_why_truthful() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // 1. Unhelpable head (needs 11800M, mem_avail 8000M, 0 running).
         let mut unhelpable = want_frame_mem(2, 2, PriorityClass::Gate, 11_800);
         if let ClientFrame::Want(w) = &mut unhelpable {
             w.task = "unhelpable".into();
@@ -3676,7 +3798,6 @@ fn unhelpable_head_ahead_of_reserved_head_keeps_head_view_and_why_truthful() {
         }
         request(&mut s, &mut seq, ConnId(1), None, unhelpable);
 
-        // 2. Small task fills both CPUs (est 10s, 500M).
         let mut s1 = want_frame_mem(2, 2, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut s1 {
             w.task = "runner".into();
@@ -3690,7 +3811,6 @@ fn unhelpable_head_ahead_of_reserved_head_keeps_head_view_and_why_truthful() {
             "{sched:?}: runner admitted"
         );
 
-        // 3. Second small task waits on CPUs -> becomes the real blocking/reserved head.
         let mut s2 = want_frame_mem(2, 2, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut s2 {
             w.task = "reserved_head".into();
@@ -3700,7 +3820,6 @@ fn unhelpable_head_ahead_of_reserved_head_keeps_head_view_and_why_truthful() {
         let e2 = request(&mut s, &mut seq, ConnId(3), None, s2);
         assert!(granted_conns(&e2).is_empty());
 
-        // 4. Third small task waits behind reserved_head.
         let mut s3 = want_frame_mem(1, 1, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut s3 {
             w.task = "tail_waiter".into();
@@ -3721,11 +3840,9 @@ fn unhelpable_head_ahead_of_reserved_head_keeps_head_view_and_why_truthful() {
             })
             .expect("snapshot");
 
-        // Queue order preserves unhelpable at front, followed by reserved_head and tail_waiter.
         let names: Vec<&str> = snap.queue.iter().map(|t| t.task.as_str()).collect();
         assert_eq!(names, vec!["unhelpable", "reserved_head", "tail_waiter"]);
 
-        // HeadView points to reserved_head (TaskId(3)), NOT unhelpable.
         let head = snap
             .head
             .as_ref()
@@ -3735,7 +3852,6 @@ fn unhelpable_head_ahead_of_reserved_head_keeps_head_view_and_why_truthful() {
             "{sched:?}: HeadView must point to reserved_head"
         );
 
-        // Unhelpable reports mem + outside usage (not masked by 0 free CPUs!) and no start_in_s.
         let u = &snap.queue[0];
         assert_eq!(u.blocked.as_deref(), Some("mem"), "{sched:?}: {u:?}");
         let u_why = u.why.as_deref().unwrap_or("");
@@ -3749,8 +3865,6 @@ fn unhelpable_head_ahead_of_reserved_head_keeps_head_view_and_why_truthful() {
             "{sched:?}: unhelpable must not inherit reserved_head's reservation"
         );
 
-        // reserved_head gets its reservation (in EASY/Group); tail_waiter cannot fit in 0 free
-        // CPUs now so it reports its own cpu shortfall while still inheriting the >= start bound.
         let r = &snap.queue[1];
         let tw = &snap.queue[2];
         assert_eq!(tw.blocked.as_deref(), Some("cpu"), "{sched:?}: {tw:?}");
@@ -3785,8 +3899,6 @@ fn unhelpable_head_does_not_reclaim_tokens_from_a_running_lease() {
     drive_fifo_effects(&mut s, &mut seq, e_req);
     assert_eq!(s.world.leases[&LeaseId(1)].root_charge_mc, 4_000);
 
-    // Unhelpable head arrives needing 11800M while mem_avail is 8000M: reclaiming CPU tokens from
-    // the lease cannot help it, so the lease must keep its tokens without TakeTokens thrash.
     let e_head = request(
         &mut s,
         &mut seq,
@@ -3800,6 +3912,22 @@ fn unhelpable_head_does_not_reclaim_tokens_from_a_running_lease() {
             .any(|ef| matches!(ef, Effect::TakeTokens { .. })),
         "unhelpable head must not reclaim tokens from active lease: {e_head:?}"
     );
+
+    let e_next = request(
+        &mut s,
+        &mut seq,
+        ConnId(3),
+        None,
+        want_frame(1, 1, PriorityClass::Gate, None),
+    );
+    let taken: usize = e_next
+        .iter()
+        .filter_map(|ef| match ef {
+            Effect::TakeTokens { max, .. } => Some(*max),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(taken, 1, "{e_next:?}");
     s.world.check_invariants().unwrap();
 }
 
@@ -3822,7 +3950,6 @@ fn a_lease_grows_only_by_tokens_whose_memory_fits_and_reclaimed_tokens_release_i
     let tokens = |s: &EngineState| s.world.subtree_tokens(lease);
     let booked = |s: &EngineState| s.world.leases[&lease].reserved_mem_mb();
 
-    // A task holds 5000 of the 10000 MB budget.
     let e = request(
         &mut s,
         &mut seq,
@@ -3832,7 +3959,6 @@ fn a_lease_grows_only_by_tokens_whose_memory_fits_and_reclaimed_tokens_release_i
     );
     assert_eq!(granted_conns(&e), vec![ConnId(1)]);
 
-    // `nicely run -n 4 --mem 1000M --mem-per-worker 2000M`: CPUs for 4 tokens, memory for 2.
     let peer = ProcKey {
         pid: 500,
         start_time: 1,
@@ -3847,8 +3973,6 @@ fn a_lease_grows_only_by_tokens_whose_memory_fits_and_reclaimed_tokens_release_i
     drive_fifo_effects(&mut s, &mut seq, e);
     assert_eq!((tokens(&s), booked(&s)), (2, 5_000));
 
-    // The task ends under memory pressure. The memory-pressure backstop then grants no more
-    // memory. The event record keeps what the lease holds.
     let e = sample_mem(&mut s, &mut seq, 10_000, true, vec![]);
     let recorded = e.iter().find_map(|ef| match ef {
         Effect::Record { record } => match record.as_ref() {
@@ -3871,13 +3995,11 @@ fn a_lease_grows_only_by_tokens_whose_memory_fits_and_reclaimed_tokens_release_i
     drive_fifo_effects(&mut s, &mut seq, e);
     assert_eq!(tokens(&s), 2, "no growth under memory pressure");
 
-    // Pressure clears. The memory now fits. The lease grows to its 4 tokens.
     let e = sample_mem(&mut s, &mut seq, 10_000, false, vec![]);
     drive_fifo_effects(&mut s, &mut seq, e);
     assert_eq!((tokens(&s), booked(&s)), (4, 9_000));
     assert_eq!(s.world.reserved_mem_mb(), 9_000);
 
-    // A 6-CPU task needs tokens back. The reclaimed tokens release their memory.
     let e = request(
         &mut s,
         &mut seq,
@@ -3899,8 +4021,6 @@ fn a_lease_grows_only_by_tokens_whose_memory_fits_and_reclaimed_tokens_release_i
         WireKind::TokensTaken { op, lease, n: max },
     );
     assert_eq!((tokens(&s), booked(&s)), (2, 5_000));
-    // Until the next sample shows the released memory, the server counts that memory as coming
-    // back.
     assert_eq!(s.world.releasable_host_mem_mb() - releasable, 4_000);
     assert_eq!(granted_conns(&e), vec![ConnId(3)]);
     s.world.check_invariants().unwrap();
@@ -3915,7 +4035,6 @@ fn a_head_waiting_only_on_lease_held_memory_lets_a_task_that_fits_now_run() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // A lease with no expected end holds 6000 of the 10000 MB.
         let peer = ProcKey {
             pid: 500,
             start_time: 1,
@@ -3930,7 +4049,6 @@ fn a_head_waiting_only_on_lease_held_memory_lets_a_task_that_fits_now_run() {
         drive_fifo_effects(&mut s, &mut seq, e);
         assert_eq!(s.world.leases[&LeaseId(1)].reserved_mem_mb(), 6_000);
 
-        // The head fits only once the lease ends. A small task behind the head fits now.
         let e_head = request(
             &mut s,
             &mut seq,
@@ -3951,8 +4069,6 @@ fn a_head_waiting_only_on_lease_held_memory_lets_a_task_that_fits_now_run() {
             vec![ConnId(3)],
             "{sched:?}: a task that fits now waits behind a head only the lease's end can help"
         );
-        // The head neither runs nor is refused. The head waits until the lease ends. The head's
-        // blocked reason names the lease's memory.
         let head = |s: &EngineState| {
             let t = s.world.tasks.values().find(|t| t.conn == ConnId(2));
             t.map(|t| {
@@ -3985,7 +4101,6 @@ fn a_head_waiting_only_on_lease_held_memory_lets_a_task_that_fits_now_run() {
 
 #[test]
 fn a_lease_backfills_only_the_memory_the_heads_reservation_leaves() {
-    // Completes every take until no take stays armed. A loop that never settles fails.
     fn settle(s: &mut EngineState, seq: &mut u64, e: Vec<Effect>) -> Vec<Effect> {
         let mut all = drive_fifo_effects(s, seq, e);
         for _ in 0..20 {
@@ -4014,8 +4129,6 @@ fn a_lease_backfills_only_the_memory_the_heads_reservation_leaves() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // A task holding 3000 MB runs with an expected end. The head needs 8000 MB. The head
-        // therefore reserves at that task's end.
         let running = want_frame_mem(2, 2, PriorityClass::Gate, 3_000);
         let e = request(&mut s, &mut seq, ConnId(1), None, running);
         assert_eq!(granted_conns(&e), vec![ConnId(1)], "{sched:?}");
@@ -4023,8 +4136,6 @@ fn a_lease_backfills_only_the_memory_the_heads_reservation_leaves() {
         let e = request(&mut s, &mut seq, ConnId(2), None, head);
         assert!(granted_conns(&e).is_empty(), "{sched:?}");
 
-        // A lease asks for 8 tokens at 2000 MB each. 7000 MB is free now. The head's reservation
-        // leaves 2000 MB.
         let peer = ProcKey {
             pid: 500,
             start_time: 1,
@@ -4046,7 +4157,6 @@ fn a_lease_backfills_only_the_memory_the_heads_reservation_leaves() {
             "{sched:?}: the lease booked {booked} MB"
         );
 
-        // The task ends. The head then fits beside the lease. Every take settles.
         let (conn, frame) = (ConnId(1), ClientFrame::Done);
         send(&mut s, &mut seq, WireKind::Frame { conn, frame });
         let e = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
@@ -4066,8 +4176,6 @@ fn unhelpable_head_with_small_running_task_still_admits_tasks_behind_it() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Running task holds 2000M; outside usage pushes mem_avail down to 5000M.
-        // Even if the 2000M runner finishes, max free is min(12000, 5000 + 2000) = 7000M < 11800M.
         let e1 = request(
             &mut s,
             &mut seq,
@@ -4113,7 +4221,6 @@ fn undeclared_running_task_with_high_sampled_rss_keeps_head_helpable_and_blockin
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Running undeclared task (grant.mem = 0) actually uses 5000M RSS, dropping mem_avail to 8000M.
         let e1 = request(
             &mut s,
             &mut seq,
@@ -4136,7 +4243,6 @@ fn undeclared_running_task_with_high_sampled_rss_keeps_head_helpable_and_blockin
             }],
         );
 
-        // Head needs 11500M: ending TaskId(1) could free 5000M -> ceiling 12000M >= 11500M -> helpable!
         let e_head = request(
             &mut s,
             &mut seq,
@@ -4146,7 +4252,6 @@ fn undeclared_running_task_with_high_sampled_rss_keeps_head_helpable_and_blockin
         );
         assert!(granted_conns(&e_head).is_empty());
 
-        // Task behind head must NOT bypass the helpable head (L7 protection preserved).
         let e_behind = request(
             &mut s,
             &mut seq,
@@ -4186,7 +4291,6 @@ fn lease_holding_cpus_keeps_cpu_blocked_head_helpable_and_l7_blocking() {
         drive_fifo_effects(&mut s, &mut seq, e_req);
         assert_eq!(s.world.leases[&LeaseId(1)].root_charge_mc, 3_000);
 
-        // Head wants 2 CPUs (1 CPU free; lease holds 3 CPUs -> waiting on lease CAN help head).
         let e_head = request(
             &mut s,
             &mut seq,
@@ -4196,7 +4300,6 @@ fn lease_holding_cpus_keeps_cpu_blocked_head_helpable_and_l7_blocking() {
         );
         assert!(granted_conns(&e_head).is_empty());
 
-        // Small 1-CPU task behind head MUST NOT backfill (L7: lease holds tokens, no backfill or Grow).
         let e_behind = request(
             &mut s,
             &mut seq,
@@ -4222,7 +4325,6 @@ fn in_flight_sample_race_protects_helpable_head_until_fresh_post_exit_sample_set
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Running task holds 5000M; mem_avail drops to 8000M.
         let mut runner = want_frame_mem(2, 2, PriorityClass::Gate, 5_000);
         if let ClientFrame::Want(w) = &mut runner {
             w.est_ms = 0;
@@ -4248,7 +4350,6 @@ fn in_flight_sample_race_protects_helpable_head_until_fresh_post_exit_sample_set
         }
         assert!(granted_conns(&request(&mut s, &mut seq, ConnId(3), None, behind)).is_empty());
 
-        // Start a SampleMachine BEFORE runner exits (in-flight sample).
         let tick1 = send(&mut s, &mut seq, WireKind::Tick);
         let op1 = tick1
             .iter()
@@ -4258,7 +4359,6 @@ fn in_flight_sample_race_protects_helpable_head_until_fresh_post_exit_sample_set
             })
             .expect("op1");
 
-        // Runner exits while op1 is in flight -> head stays protected (behind must NOT jump ahead).
         send(
             &mut s,
             &mut seq,
@@ -4273,8 +4373,6 @@ fn in_flight_sample_race_protects_helpable_head_until_fresh_post_exit_sample_set
             "{sched:?}: behind must not jump ahead before post-exit sample arrives"
         );
 
-        // Stale in-flight op1 settles with pre-exit 8000M -> head STILL protected until a sample
-        // started AFTER the exit settles.
         let e_stale = send(
             &mut s,
             &mut seq,
@@ -4308,8 +4406,6 @@ fn in_flight_sample_race_protects_helpable_head_until_fresh_post_exit_sample_set
             "{sched:?}: stale in-flight sample must not mark head unhelpable"
         );
 
-        // Fresh post-exit sample confirms mem_avail is STILL 8000M (outside usage!) -> now head
-        // is truly unhelpable and behind is admitted!
         let e_fresh = sample_mem(&mut s, &mut seq, 8_000, false, vec![]);
         assert_eq!(
             granted_conns(&e_fresh),
@@ -4322,7 +4418,6 @@ fn in_flight_sample_race_protects_helpable_head_until_fresh_post_exit_sample_set
 
 #[test]
 fn unclean_disconnect_of_undeclared_high_rss_task_keeps_head_helpable_until_post_exit_sample() {
-    // Rows differ only in how the unclean disconnect's Kill settles before the next sample.
     enum Settle {
         KillDone,
         OpFailed,
@@ -4344,8 +4439,6 @@ fn unclean_disconnect_of_undeclared_high_rss_task_keeps_head_helpable_until_post
             let mut s = EngineState::new(cfg, 1_700_000_000_000);
             let mut seq = 0u64;
 
-            // Undeclared task 1 (grant.mem = 0) with registered pgid consumes 5000M RSS,
-            // dropping mem_avail from 12000M to 7000M.
             let mut runner = want_frame_mem(1, 1, PriorityClass::Gate, 0);
             if let ClientFrame::Want(w) = &mut runner {
                 w.est_ms = 0;
@@ -4381,7 +4474,6 @@ fn unclean_disconnect_of_undeclared_high_rss_task_keeps_head_helpable_until_post
                 }],
             );
 
-            // Helpable head needs 11500M (7000 + 5000 = 12000 >= 11500), blocking small (2000M).
             let mut head = want_frame_mem(2, 2, PriorityClass::Gate, 11_500);
             if let ClientFrame::Want(w) = &mut head {
                 w.est_ms = 30_000;
@@ -4402,7 +4494,6 @@ fn unclean_disconnect_of_undeclared_high_rss_task_keeps_head_helpable_until_post
                 "{row} {sched:?}: small blocked behind head"
             );
 
-            // Task 1 disconnects uncleanly -> PendingOp::Kill must preserve the 5000M releasable figure.
             let e_close = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
             let (kill_op, kill_target) = e_close
                 .iter()
@@ -4417,7 +4508,6 @@ fn unclean_disconnect_of_undeclared_high_rss_task_keeps_head_helpable_until_post
             );
             invariants(&s);
 
-            // The Kill settles before the next sample -> released memory keeps head helpable.
             let settled = match settle {
                 Settle::KillDone => WireKind::KillDone {
                     op: kill_op,
@@ -4436,7 +4526,6 @@ fn unclean_disconnect_of_undeclared_high_rss_task_keeps_head_helpable_until_post
             );
             invariants(&s);
 
-            // Fresh post-exit sample sees 12000M available -> head wins ahead of small.
             let e_rec = sample_mem(&mut s, &mut seq, 12_000, false, vec![]);
             assert_eq!(
                 granted_conns(&e_rec),
@@ -4458,8 +4547,6 @@ fn subsecond_undeclared_task_exit_peak_mb_keeps_head_helpable_until_post_exit_sa
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Sub-second undeclared task (grant.mem = 0) misses the sampler (sampled_rss_mb = 0),
-        // drops mem_avail to 7000M, and reports its 5000M peak via EXIT before ConnClosed.
         let mut runner = want_frame_mem(1, 1, PriorityClass::Gate, 0);
         if let ClientFrame::Want(w) = &mut runner {
             w.est_ms = 0;
@@ -4490,7 +4577,6 @@ fn subsecond_undeclared_task_exit_peak_mb_keeps_head_helpable_until_post_exit_sa
             },
         );
 
-        // Helpable head needs 11500M (7000 + 5000 = 12000 >= 11500) -> must block small (2000M).
         let mut head = want_frame_mem(2, 2, PriorityClass::Gate, 11_500);
         if let ClientFrame::Want(w) = &mut head {
             w.est_ms = 30_000;
@@ -4508,7 +4594,6 @@ fn subsecond_undeclared_task_exit_peak_mb_keeps_head_helpable_until_post_exit_sa
             "{sched:?}: peak_mb must count toward releasable memory while task closes"
         );
 
-        // ConnClosed carries peak_mb into released_before_sample_mb until post-exit sample arrives.
         let e_close = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
         assert!(
             granted_conns(&e_close).is_empty(),
@@ -4535,12 +4620,8 @@ fn oversize_head_with_outside_usage_and_empty_machine_runs_alone_at_lo() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Outside usage pushes mem_avail below budget and even triggers memory pressure.
         sample_mem(&mut s, &mut seq, 10_000, true, vec![]);
 
-        // Oversize task asking 2..8 CPUs at 10000 MB/worker (20000 MB at lo=2 > 16000 MB budget).
-        // Nothing is running, so it must be admitted alone at lo=2 despite mem_avail < budget and
-        // memory pressure.
         let e = request(
             &mut s,
             &mut seq,
@@ -4575,7 +4656,6 @@ fn task_arriving_while_oversize_runs_alone_queues_even_with_zero_mem() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Oversize task (1 CPU, 20000 MB > 16000 MB) runs alone.
         let e1 = request(
             &mut s,
             &mut seq,
@@ -4585,7 +4665,6 @@ fn task_arriving_while_oversize_runs_alone_queues_even_with_zero_mem() {
         );
         assert_eq!(granted_conns(&e1), vec![ConnId(1)], "{sched:?}");
 
-        // A 0-MB task and a 100-MB task arriving while oversize runs alone must both queue.
         let e2 = request(
             &mut s,
             &mut seq,
@@ -4610,7 +4689,6 @@ fn task_arriving_while_oversize_runs_alone_queues_even_with_zero_mem() {
         );
         s.world.check_invariants().unwrap();
 
-        // When oversize finishes, queued tasks start.
         send(
             &mut s,
             &mut seq,
@@ -4646,7 +4724,6 @@ fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
             eff
         };
 
-        // Running small task 1 at t=100 ms.
         at(
             &mut s,
             100,
@@ -4666,7 +4743,6 @@ fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
         );
         assert_eq!(granted_conns(&e1), vec![ConnId(1)], "{sched:?}");
 
-        // Oversize task 2 arrives at t=1_000 ms asking 2..4 CPUs, 20000 MB fixed (> 16000 MB).
         at(
             &mut s,
             1_000,
@@ -4686,8 +4762,6 @@ fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
         );
         assert!(granted_conns(&e2).is_empty(), "{sched:?}");
 
-        // Status within grace period names asked (20000), budget (16000), running alone, and
-        // remaining grace time.
         let why_grace = s.world.tasks[&TaskId(2)]
             .last_blocked
             .as_ref()
@@ -4701,7 +4775,6 @@ fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
             "{sched:?}: expected grace status with figures and countdown, got {why_grace:?}"
         );
 
-        // Within grace period (t=10_000 ms), smaller task 3 is admitted without being blocked.
         at(
             &mut s,
             10_000,
@@ -4725,7 +4798,6 @@ fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
             "{sched:?}: smaller task must be admitted while oversize waits within grace period"
         );
 
-        // Advance past default 600 s grace period (t=602_000 ms).
         at(&mut s, 602_000, WireKind::Tick);
         let why_drain = s.world.tasks[&TaskId(2)]
             .last_blocked
@@ -4737,7 +4809,6 @@ fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
             "{sched:?}: expected draining status after grace expiry, got {why_drain:?}"
         );
 
-        // Even a higher-class small task 4 arriving while draining must NOT be admitted.
         at(
             &mut s,
             603_000,
@@ -4760,7 +4831,6 @@ fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
             "{sched:?}: new task must be blocked while draining for oversize head: {e4:?}"
         );
 
-        // Task 1 finishes; task 3 still runs -> oversize still waits.
         at(
             &mut s,
             604_000,
@@ -4775,7 +4845,6 @@ fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
             "{sched:?}: oversize must wait until all running tasks finish"
         );
 
-        // Task 3 finishes -> machine is now empty -> oversize task 2 runs alone at lo=2!
         at(
             &mut s,
             605_000,
@@ -4793,7 +4862,6 @@ fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
         assert_eq!(s.world.tasks[&TaskId(2)].grant.map(|g| g.cpus), Some(2));
         assert_eq!(s.world.reserved_mem_mb(), 16_000);
 
-        // Task 2 finishes -> queued task 4 finally starts.
         at(
             &mut s,
             606_000,
@@ -4817,11 +4885,10 @@ fn oversize_container_vm_task_waits_for_non_container_tasks_and_runs_alone() {
         let mut cfg = EngineConfig::new(8, 16_000);
         cfg.sched = sched;
         cfg.reserve = 0;
-        cfg.container_vm_mem_mb = Some(4_096); // VM budget = 3072 MB
+        cfg.container_vm_mem_mb = Some(4_096);
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Non-container task 1 is running (cmem = 0).
         let e1 = request(
             &mut s,
             &mut seq,
@@ -4831,8 +4898,6 @@ fn oversize_container_vm_task_waits_for_non_container_tasks_and_runs_alone() {
         );
         assert_eq!(granted_conns(&e1), vec![ConnId(1)], "{sched:?}");
 
-        // Oversize VM task 2 (cmem=5000 > 3072, fits 16000 host budget) arrives: must wait for
-        // non-container task 1 too (not run alongside it).
         let e2 = request(
             &mut s,
             &mut seq,
@@ -4845,8 +4910,6 @@ fn oversize_container_vm_task_waits_for_non_container_tasks_and_runs_alone() {
             "{sched:?}: oversize VM task must wait for non-container tasks too: {e2:?}"
         );
 
-        // When non-container task 1 finishes, oversize VM task 2 runs alone at lo=1 with full
-        // host budget booked.
         send(
             &mut s,
             &mut seq,
@@ -4869,7 +4932,6 @@ fn oversize_container_vm_task_waits_for_non_container_tasks_and_runs_alone() {
         );
         assert_eq!(s.world.host_mem_budget_mb(), 12_928, "{sched:?}");
 
-        // Non-container task 3 arriving while oversize VM task runs alone must queue.
         let e3 = request(
             &mut s,
             &mut seq,
@@ -4888,7 +4950,6 @@ fn oversize_container_vm_task_waits_for_non_container_tasks_and_runs_alone() {
 #[test]
 fn hard_ceiling_refuses_above_ceiling_and_runs_alone_between_budget_and_ceiling() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
-        // Hard ceiling 24000 MB -> budget 18000 MB, mem_avail 12000 MB.
         let mut cfg = EngineConfig::new(8, 18_000);
         cfg.sched = sched;
         cfg.reserve = 0;
@@ -4897,8 +4958,6 @@ fn hard_ceiling_refuses_above_ceiling_and_runs_alone_between_budget_and_ceiling(
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Task asking 26000 MB (> 24000 MB ceiling) must be refused with ERR unavailable naming
-        // both 26000 and 24000, and closed immediately.
         let e_refuse = request(
             &mut s,
             &mut seq,
@@ -4930,7 +4989,6 @@ fn hard_ceiling_refuses_above_ceiling_and_runs_alone_between_budget_and_ceiling(
             "{sched:?}: refused task must not remain queued"
         );
 
-        // Task asking 20000 MB (above 18000 MB budget, within 24000 MB ceiling) runs alone.
         let e_alone = request(
             &mut s,
             &mut seq,
@@ -4984,7 +5042,6 @@ fn oversize_waits_for_pending_kill_and_active_lease_and_draining_stops_lease_gro
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Task 1 starts and registers a pgid, then disconnects uncleanly -> PendingOp::Kill.
         let e1 = request(
             &mut s,
             &mut seq,
@@ -5013,7 +5070,6 @@ fn oversize_waits_for_pending_kill_and_active_lease_and_draining_stops_lease_gro
             })
             .expect("pending kill emitted");
 
-        // Oversize task 2 arrives while PendingOp::Kill is active -> must wait until KillDone.
         let e2 = request(
             &mut s,
             &mut seq,
@@ -5027,7 +5083,6 @@ fn oversize_waits_for_pending_kill_and_active_lease_and_draining_stops_lease_gro
         );
         s.world.check_invariants().unwrap();
 
-        // KillDone settles -> machine is clear -> oversize task 2 runs alone.
         let e_done = send(
             &mut s,
             &mut seq,
@@ -5044,7 +5099,6 @@ fn oversize_waits_for_pending_kill_and_active_lease_and_draining_stops_lease_gro
         );
         s.world.check_invariants().unwrap();
 
-        // Finish task 2.
         send(
             &mut s,
             &mut seq,
@@ -5055,7 +5109,6 @@ fn oversize_waits_for_pending_kill_and_active_lease_and_draining_stops_lease_gro
         );
         send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
 
-        // Active root lease holds 2 of 4 tokens (wants 4, capped by another task initially).
         let e_hold = request(
             &mut s,
             &mut seq,
@@ -5079,7 +5132,6 @@ fn oversize_waits_for_pending_kill_and_active_lease_and_draining_stops_lease_gro
         drive_fifo_effects(&mut s, &mut seq, e_lease);
         assert_eq!(s.world.leases[&LeaseId(1)].root_charge_mc, 2_000);
 
-        // Oversize task 5 arrives while lease + task 3 run.
         let e5 = request(
             &mut s,
             &mut seq,
@@ -5089,12 +5141,9 @@ fn oversize_waits_for_pending_kill_and_active_lease_and_draining_stops_lease_gro
         );
         assert!(granted_conns(&e5).is_empty());
 
-        // Advance past alone_grace_s (10 s) so task 5 becomes a draining head.
         seq += 1;
         let _ = step(&mut s, &make_pkt(seq, 20_000, WireKind::Tick));
 
-        // Task 3 finishes, freeing 2 CPUs: lease wants 4 tokens, but draining oversize head must
-        // prevent Grow (no PutTokens) AND task 5 must still wait for the active lease.
         seq += 1;
         let _ = step(
             &mut s,
@@ -5126,7 +5175,6 @@ fn oversize_waits_for_pending_kill_and_active_lease_and_draining_stops_lease_gro
 
 #[test]
 fn cmem_pw_only_triggers_lazy_vm_probe_and_narrows_easy_backfill_by_vm_guard() {
-    // 8 CPUs, 24 GB host budget, lazy VM probe enabled (starts unprobed).
     let mut cfg = EngineConfig::new(8, 24_000);
     cfg.sched = SchedMode::Easy;
     cfg.reserve = 0;
@@ -5144,7 +5192,6 @@ fn cmem_pw_only_triggers_lazy_vm_probe_and_narrows_easy_backfill_by_vm_guard() {
         f
     };
 
-    // 1. Task with ONLY cmem_pw=500 triggers lazy ProbeContainerVm and waits until probed.
     let eff1 = request(
         &mut s,
         &mut seq,
@@ -5161,8 +5208,6 @@ fn cmem_pw_only_triggers_lazy_vm_probe_and_narrows_easy_backfill_by_vm_guard() {
         .expect("cmem_pw-only task must trigger ProbeContainerVm");
     assert!(s.world.tasks.values().all(|t| t.grant.is_none()));
 
-    // VM reports 8192 MB -> container budget = 6144 MB.
-    // Task 1 gets w=4, cmem_host = cmem_vm = 2000 MB.
     let eff_probed = send(
         &mut s,
         &mut seq,
@@ -5192,10 +5237,6 @@ fn cmem_pw_only_triggers_lazy_vm_probe_and_narrows_easy_backfill_by_vm_guard() {
     assert_eq!(s.world.reserved_container_mem_mb(), 2_000);
     s.world.check_invariants().unwrap();
 
-    // 2. Head (ConnId 2) needs 5..6 CPUs and C(w) = 500 + 500*w (at lo=5 -> 3000 MB VM;
-    //    at hi=6 -> 3500 MB VM). Can't start yet because only 4 CPUs are free.
-    //    Its reservation leaves spare_cmem = 6144 - 3000 = 3144 MB (same run/older)
-    //    and unused_cmem = 6144 - 3500 = 2644 MB (younger).
     let eff2 = request(
         &mut s,
         &mut seq,
@@ -5214,11 +5255,6 @@ fn cmem_pw_only_triggers_lazy_vm_probe_and_narrows_easy_backfill_by_vm_guard() {
         "head must wait for CPUs"
     );
 
-    // 3. Backfill candidate (ConnId 3, younger, unknown duration -> must fit unused guard):
-    //    wants 1..4 CPUs, C(w) = 500 + 1000*w.
-    //    Current free VM is 6144 - 2000 = 4144 (fits w=3 -> 3500),
-    //    but head's unused_cmem is 2644 (fits w=2 -> 2500 <= 2644, w=3 -> 3500 > 2644)!
-    //    Candidate must backfill narrowed to w=2 (cmem=2500), not w=3!
     let mut f3 = want_cmem(1, 4, 500, 1_000, 0);
     if let ClientFrame::Want(w) = &mut f3 {
         w.group = "younger-run".into();
@@ -5267,11 +5303,6 @@ fn container_mem_per_worker_lowest_booking_drives_oversize_run_alone_and_ceiling
         };
 
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
-        // 1. Host-oversize ONLY because of `per_worker * lo`:
-        //    budget = 4000 MB, cpus = 4..8, mem_fixed = 500, cmem_fixed = 1000, cmem_pw = 1000.
-        //    Fixed-only booking would be 1500 <= 4000, but lowest width booking is
-        //    500 + (1000 + 1000 * 4) = 5500 > 4000 -> must classify as HostMem oversize,
-        //    wait non-blocking during grace, drain after grace, and run alone at lo=4.
         let mut cfg = EngineConfig::new(8, 4_000);
         cfg.sched = sched;
         cfg.reserve = 0;
@@ -5337,7 +5368,6 @@ fn container_mem_per_worker_lowest_booking_drives_oversize_run_alone_and_ceiling
             "{sched:?}: expected grace reason naming lowest booking 5500/4000, got {why_grace:?}"
         );
 
-        // During grace (t=5s), a small task 3 passes without being blocked.
         at(
             &mut s,
             5_000,
@@ -5361,7 +5391,6 @@ fn container_mem_per_worker_lowest_booking_drives_oversize_run_alone_and_ceiling
             "{sched:?}: small task must pass during grace"
         );
 
-        // After grace (t=12s), draining blocks a new small task 4.
         at(
             &mut s,
             12_000,
@@ -5384,7 +5413,6 @@ fn container_mem_per_worker_lowest_booking_drives_oversize_run_alone_and_ceiling
             "{sched:?}: draining cmem_pw oversize task must block new admissions"
         );
 
-        // Finish tasks 1 and 3 -> task 2 runs alone at lo=4 with clamped host mem (500 + 3500 = 4000).
         for conn in [ConnId(1), ConnId(3)] {
             at(
                 &mut s,
@@ -5430,14 +5458,10 @@ fn container_mem_per_worker_lowest_booking_drives_oversize_run_alone_and_ceiling
             "{sched:?}"
         );
 
-        // 2. Container-VM oversize ONLY because of `per_worker * lo`:
-        //    host budget = 16000 MB, VM budget = 3072 MB (4096 * 75%),
-        //    cpus = 4..8, mem_fixed = 200, cmem_fixed = 500, cmem_pw = 1000.
-        //    Fixed-only VM booking would be 500 <= 3072, but lowest-width C(4) = 4500 > 3072!
         let mut vm_cfg = EngineConfig::new(8, 16_000);
         vm_cfg.sched = sched;
         vm_cfg.reserve = 0;
-        vm_cfg.container_vm_mem_mb = Some(4_096); // VM budget = 3072 MB
+        vm_cfg.container_vm_mem_mb = Some(4_096);
         let mut s_vm = EngineState::new(vm_cfg, 1_700_000_000_000);
         let mut seq_vm = 0u64;
 
@@ -5519,8 +5543,6 @@ fn container_mem_per_worker_lowest_booking_drives_oversize_run_alone_and_ceiling
         assert_eq!(s_vm.world.reserved_container_mem_mb(), 4_500, "{sched:?}");
         s_vm.world.check_invariants().unwrap();
 
-        // 3. Hard memory ceiling refusal ONLY because of `per_worker * lo`:
-        //    ceiling = 5000 MB, budget = 4000 MB, lowest host booking = 500 + (1000 + 1000*4) = 5500 > 5000.
         let mut ceil_cfg = EngineConfig::new(8, 4_000);
         ceil_cfg.sched = sched;
         ceil_cfg.reserve = 0;
@@ -5555,8 +5577,6 @@ fn container_mem_per_worker_lowest_booking_drives_oversize_run_alone_and_ceiling
 #[test]
 fn macos_vm_present_books_container_on_vm_only_and_leaves_host_capacity_for_clients() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
-        // 12000 MB base host budget, 4096 MB Docker VM (3072 MB VM budget) ->
-        // effective host budget = 12000 - 4096 = 7904 MB.
         let mut cfg = EngineConfig::new(8, 12_000);
         cfg.sched = sched;
         cfg.reserve = 0;
@@ -5566,8 +5586,6 @@ fn macos_vm_present_books_container_on_vm_only_and_leaves_host_capacity_for_clie
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Container task: 512 MB client + 2048 MB container.
-        // Must book 512 MB on host (cmem_host=0) and 2048 MB on VM.
         let e1 = request(
             &mut s,
             &mut seq,
@@ -5593,8 +5611,6 @@ fn macos_vm_present_books_container_on_vm_only_and_leaves_host_capacity_for_clie
         assert_eq!(s.world.reserved_mem_mb(), 512, "{sched:?}");
         assert_eq!(s.world.reserved_container_mem_mb(), 2_048, "{sched:?}");
 
-        // Host still has 7904 - 512 = 7392 MB free for client work (if cmem had been
-        // double-booked on host, only 5344 MB would remain and a 6500 MB client would block).
         let e2 = request(
             &mut s,
             &mut seq,
@@ -5609,8 +5625,6 @@ fn macos_vm_present_books_container_on_vm_only_and_leaves_host_capacity_for_clie
         );
         assert_eq!(s.world.reserved_mem_mb(), 7_012, "{sched:?}");
 
-        // A second container task (512 MB client + 2048 MB VM) exceeds the 3072 MB VM budget
-        // (2048 + 2048 > 3072) and waits on container_mem.
         let e3 = request(
             &mut s,
             &mut seq,
@@ -5643,7 +5657,6 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // 1. Cold start: first container task triggers lazy probe; VM is down so probe returns None.
         let e1 = request(
             &mut s,
             &mut seq,
@@ -5666,7 +5679,6 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
                 vm_mem_mb: None,
             },
         );
-        // Must book client memory (512 MB) only — never phantom 2048 MB host memory.
         assert!(
             e_down.iter().any(|ef| matches!(
                 ef,
@@ -5685,7 +5697,6 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
         assert_eq!(s.world.reserved_mem_mb(), 512, "{sched:?}");
         assert_eq!(s.world.reserved_container_mem_mb(), 0, "{sched:?}");
 
-        // Host keeps full 12000 MB budget while VM is down: an 11000 MB client fits alongside 512 MB.
         let e2 = request(
             &mut s,
             &mut seq,
@@ -5700,11 +5711,6 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
         );
         assert_eq!(s.world.reserved_mem_mb(), 11_512, "{sched:?}");
 
-        // 2. VM starts dynamically while server runs (4096 MB -> VM budget 3072 MB):
-        //    no task currently holds cmem_vm > 0, so host budget stays 12000 MB until a container
-        //    task books the VM. Once a container task books the VM, host budget switches to
-        //    floor(0.75 * (16000 - 4096)) = 8928 MB, tracking overshoot in host_mem_debt_mb until
-        //    running tasks finish, then returning to 12000 MB when the container task exits.
         let tick = send(&mut s, &mut seq, WireKind::Tick);
         let sample_op = tick
             .iter()
@@ -5745,8 +5751,6 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
         assert_eq!(s.world.container_budget_mb(), Some(3_072), "{sched:?}");
         assert_eq!(s.world.host_mem_budget_mb(), 12_000, "{sched:?}");
 
-        // A container task arrives and books the VM -> host budget switches to 8928 MB;
-        // running host tasks overshoot by 11512 + 100 - 8928 = 2684 MB in host_mem_debt_mb.
         let e3 = request(
             &mut s,
             &mut seq,
@@ -5759,7 +5763,6 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
         assert_eq!(s.world.free_mem_mb(), 0, "{sched:?}");
         s.world.check_invariants().unwrap();
 
-        // Finish the two non-container tasks -> host debt clears, free_mem_mb = 8928 - 100 = 8828 MB.
         for conn in [ConnId(1), ConnId(2)] {
             send(
                 &mut s,
@@ -5774,7 +5777,6 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
         assert_eq!(s.world.reserved_mem_mb(), 100, "{sched:?}");
         assert_eq!(s.world.free_mem_mb(), 8_828, "{sched:?}");
 
-        // Finish the container task -> host budget returns to 12000 MB.
         send(
             &mut s,
             &mut seq,
@@ -5794,7 +5796,6 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
 #[test]
 fn linux_container_mem_still_books_host_memory_regression() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
-        // Linux: container_vm_probe_enabled = false, container_vm_mem_mb = None.
         let mut cfg = EngineConfig::new(8, 4_000);
         cfg.sched = sched;
         cfg.reserve = 0;
@@ -5827,7 +5828,6 @@ fn linux_container_mem_still_books_host_memory_regression() {
         assert_eq!(s.world.reserved_mem_mb(), 2_560, "{sched:?}");
         assert_eq!(s.world.reserved_container_mem_mb(), 0, "{sched:?}");
 
-        // A 2000 MB client task must wait on host mem (2560 + 2000 > 4000).
         let e2 = request(
             &mut s,
             &mut seq,
@@ -5850,9 +5850,6 @@ fn container_peak_mb_is_mirrored_in_task_event_and_omitted_when_absent() {
     let mut s = EngineState::new(EngineConfig::new(4, 8_000), 1_700_000_000_000);
     let mut seq = 0u64;
 
-    // Task 1 reports CONTAINER_PEAK_MB -> mirrored in TaskRecord. A `--docker` task (conn 3)
-    // reports its labelled containers' peak on the same line and books what it learned (1024 MB):
-    // the record keeps its declared floors and files the peak as `docker_peak_mb`.
     for (conn, docker) in [(1, None), (3, Some((0, 300)))] {
         let mut want = want_frame_mem_and_cmem(1, 1, 0, 256, 1_024, PriorityClass::Gate);
         if let ClientFrame::Want(w) = &mut want {
@@ -5908,7 +5905,6 @@ fn container_peak_mb_is_mirrored_in_task_event_and_omitted_when_absent() {
         }
     }
 
-    // Task 2 does not report CONTAINER_PEAK_MB -> omitted from JSON.
     request(
         &mut s,
         &mut seq,
@@ -5945,8 +5941,6 @@ fn container_cgroup_and_left_running_are_recorded_when_reported_and_omitted_othe
     let mut s = EngineState::new(EngineConfig::new(4, 8_000), 1_700_000_000_000);
     let mut seq = 0u64;
 
-    // Task 1 reports containers measured in rootful Docker's root-level slice, with a container
-    // still running at command exit.
     request(
         &mut s,
         &mut seq,
@@ -5997,7 +5991,6 @@ fn container_cgroup_and_left_running_are_recorded_when_reported_and_omitted_othe
     assert_eq!(j1["container_cgroup"], "rootful-twin");
     assert_eq!(j1["container_left_running"], true);
 
-    // Task 2 (ordinary path) omits both fields from JSON.
     request(
         &mut s,
         &mut seq,
@@ -6084,7 +6077,6 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
         f
     };
 
-    // 0. Idle server and measured-only workloads never request daemon cgroup sampling.
     sample_daemon(&mut s, &mut seq, false, Some(200));
     request(
         &mut s,
@@ -6095,10 +6087,6 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
     );
     sample_daemon(&mut s, &mut seq, false, Some(200));
 
-    // 1. Lone --unmeasured task T1 + concurrent measured task M1.
-    //    First sample while T1 runs establishes base=200; daemon rises to 550 (+350), then drops
-    //    to 400 (+200). T1 gets DaemonStats (peak_mb=350, shared=1) on DONE and records
-    //    daemon_base_mb=200, daemon_peak_mb=350, daemon_shared=1. M1 (measured) gets NO telemetry.
     request(&mut s, &mut seq, ConnId(1), None, want_unmeasured());
     sample_daemon(&mut s, &mut seq, true, Some(200));
     sample_daemon(&mut s, &mut seq, true, Some(550));
@@ -6175,8 +6163,6 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
     assert!(jm.get("daemon_shared").is_none(), "{jm}");
     assert!(jm.get("daemon_base_mb").is_none(), "{jm}");
 
-    // 2. Two overlapping --unmeasured tasks (base=400); daemon spikes to 900 (+500).
-    //    Both record daemon_shared=2 (upper bound) and daemon_peak_mb=500.
     request(&mut s, &mut seq, ConnId(3), None, want_unmeasured());
     request(&mut s, &mut seq, ConnId(4), None, want_unmeasured());
     sample_daemon(&mut s, &mut seq, true, Some(900));
@@ -6220,10 +6206,8 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
         assert_eq!(rec.daemon_shared, Some(2));
     }
 
-    // 3. Once no --unmeasured tasks remain, daemon cgroup sampling turns off again.
     sample_daemon(&mut s, &mut seq, false, Some(900));
 
-    // 4. When daemon cgroup is absent (macOS / no docker.service), DaemonStats and daemon_* fields are absent.
     request(&mut s, &mut seq, ConnId(5), None, want_unmeasured());
     sample_daemon(&mut s, &mut seq, true, None);
     let e_done5 = send(
@@ -6315,8 +6299,6 @@ fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unm
         )
     };
 
-    // 1. Idle server (sample_daemon_mem=false): daemon_anon_mb still populates SampleRecord,
-    //    Snapshot, and HttpStatus!
     let effs = send_sample(&mut s, &mut seq, false, Some(500), Some(120));
     let sample_rec = effs
         .iter()
@@ -6335,7 +6317,6 @@ fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unm
     let http_idle = build_http_status(&s.world, "orchestra");
     assert_eq!(http_idle.daemon_anon_mb, Some(120));
 
-    // 2. Measured task + --unmeasured task admitted after idle baseline of 120 MB anon.
     request(
         &mut s,
         &mut seq,
@@ -6349,9 +6330,7 @@ fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unm
     }
     request(&mut s, &mut seq, ConnId(2), None, unm);
 
-    // Daemon spikes to current=800 (first sample base=800 -> delta 0), anon=470 (idle base=120 -> delta +350).
     send_sample(&mut s, &mut seq, true, Some(800), Some(470));
-    // Daemon moves to current=1050 (+250), anon=300 (+180 now, peak stays +350).
     send_sample(&mut s, &mut seq, true, Some(1050), Some(300));
 
     let snap_run = build_snapshot(&s.world, &SchedulePlan::default());
@@ -6374,7 +6353,6 @@ fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unm
     assert_eq!(tv_unm.daemon_anon_peak_mb, Some(350));
     assert_eq!(tv_unm.daemon_shared, Some(1));
 
-    // DONE emits DaemonStats carrying both peak_mb and anon_peak_mb; TaskRecord carries both.
     let e_done = send(
         &mut s,
         &mut seq,
@@ -6414,7 +6392,6 @@ fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unm
     assert_eq!(rec.daemon_anon_peak_mb, Some(350));
     assert_eq!(rec.daemon_shared, Some(1));
 
-    // Close measured task and verify all daemon_* fields are omitted from JSON.
     send(
         &mut s,
         &mut seq,
@@ -6438,7 +6415,6 @@ fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unm
     assert!(jm.get("daemon_anon_peak_mb").is_none(), "{jm}");
     assert!(jm.get("daemon_anon_base_mb").is_none(), "{jm}");
 
-    // 3. When daemon cgroup is absent (macOS / no cgroup), daemon_anon_mb is omitted (never 0).
     send_sample(&mut s, &mut seq, false, None, None);
     let snap_none =
         serde_json::to_value(build_snapshot(&s.world, &SchedulePlan::default())).unwrap();
@@ -6449,9 +6425,6 @@ fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unm
 
 #[test]
 fn macos_never_running_container_task_keeps_full_default_budget_with_and_without_vm() {
-    // 36 GiB Mac -> full default host budget = floor(0.75 * 36864) = 27648 MB.
-    // With no container-memory task booked, host tasks keep the full default budget whether the
-    // Docker VM is absent, 8 GiB, or 28 GiB.
     let phys_mb = 36_864;
     let base_budget = crate::engine::types::default_mem_budget_mb(phys_mb, None, None);
     for vm_mb in [None, Some(8_192), Some(28_672)] {
@@ -6496,13 +6469,9 @@ fn macos_never_running_container_task_keeps_full_default_budget_with_and_without
 
 #[test]
 fn macos_host_budget_switches_while_container_task_booked_and_returns_after() {
-    // 36 GiB Mac (36864 MB, idle default host budget 27648 MB):
-    // - 8 GiB VM (8192 MB) -> host budget while a container task runs = floor(0.75 * (36864 - 8192)) = 21504 MB
-    // - 28 GiB VM (28672 MB) -> host budget while a container task runs = floor(0.75 * (36864 - 28672)) = 6144 MB
     let phys_mb = 36_864;
     let base_budget = crate::engine::types::default_mem_budget_mb(phys_mb, None, None);
 
-    // 1. 8 GiB VM: drops to 21504 while container task runs, returns to 27648 on release.
     {
         let mut cfg = EngineConfig::new(8, base_budget);
         cfg.sched = SchedMode::Group;
@@ -6515,7 +6484,6 @@ fn macos_host_budget_switches_while_container_task_booked_and_returns_after() {
 
         assert_eq!(s.world.host_mem_budget_mb(), 27_648);
 
-        // Admit container task (512 MB client, 2048 MB VM) -> host budget drops to 21504 MB.
         let e1 = request(
             &mut s,
             &mut seq,
@@ -6526,7 +6494,6 @@ fn macos_host_budget_switches_while_container_task_booked_and_returns_after() {
         assert_eq!(granted_conns(&e1), vec![ConnId(1)]);
         assert_eq!(s.world.host_mem_budget_mb(), 21_504);
 
-        // A 20000 MB host task fits alongside 512 MB client (20512 <= 21504).
         let e2 = request(
             &mut s,
             &mut seq,
@@ -6536,7 +6503,6 @@ fn macos_host_budget_switches_while_container_task_booked_and_returns_after() {
         );
         assert_eq!(granted_conns(&e2), vec![ConnId(2)]);
 
-        // A 2000 MB host task waits on mem (20512 + 2000 > 21504).
         let e3 = request(
             &mut s,
             &mut seq,
@@ -6546,8 +6512,6 @@ fn macos_host_budget_switches_while_container_task_booked_and_returns_after() {
         );
         assert!(granted_conns(&e3).is_empty());
 
-        // Release the container task -> host budget returns to 27648 MB and the waiting 2000 MB
-        // task immediately starts alongside the still-running 20000 MB host task.
         send(
             &mut s,
             &mut seq,
@@ -6562,9 +6526,6 @@ fn macos_host_budget_switches_while_container_task_booked_and_returns_after() {
         s.world.check_invariants().unwrap();
     }
 
-    // 2. 28 GiB VM on 36 GiB Mac: active host budget is 6144 MB (NOT 0), overshoot on admission
-    //    goes through host_mem_debt_mb, and once cleared, multiple host tasks run concurrently
-    //    alongside the container task instead of serializing as run-alone.
     {
         let mut cfg = EngineConfig::new(8, base_budget);
         cfg.sched = SchedMode::Group;
@@ -6575,7 +6536,6 @@ fn macos_host_budget_switches_while_container_task_booked_and_returns_after() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // 10000 MB host task runs under full 27648 MB idle budget.
         let e_host = request(
             &mut s,
             &mut seq,
@@ -6585,8 +6545,6 @@ fn macos_host_budget_switches_while_container_task_booked_and_returns_after() {
         );
         assert_eq!(granted_conns(&e_host), vec![ConnId(1)]);
 
-        // Container task (512 MB client, 4096 MB VM) starts -> host budget drops to 6144 MB;
-        // the 10512 - 6144 = 4368 MB overshoot is tracked as host_mem_debt_mb.
         let e_cmem = request(
             &mut s,
             &mut seq,
@@ -6599,8 +6557,6 @@ fn macos_host_budget_switches_while_container_task_booked_and_returns_after() {
         assert_eq!(s.world.host_mem_debt_mb, 10_512 - 6_144);
         s.world.check_invariants().unwrap();
 
-        // Finish the 10000 MB host task -> debt clears; two 2560 MB host tasks run concurrently
-        // alongside the container task (512 + 2560 + 2560 = 5632 <= 6144), not run-alone.
         send(
             &mut s,
             &mut seq,
@@ -6631,7 +6587,6 @@ fn macos_host_budget_switches_while_container_task_booked_and_returns_after() {
         assert!(!s.world.has_run_alone_active());
         s.world.check_invariants().unwrap();
 
-        // Release the container task -> host budget returns to 27648 MB.
         send(
             &mut s,
             &mut seq,
@@ -6645,8 +6600,6 @@ fn macos_host_budget_switches_while_container_task_booked_and_returns_after() {
         s.world.check_invariants().unwrap();
     }
 
-    // 3. VM >= physical RAM (36864 MB) -> active host budget reaches 0 while container task runs,
-    //    and returns to 27648 MB once the container task ends.
     {
         let mut cfg = EngineConfig::new(8, base_budget);
         cfg.sched = SchedMode::Group;
@@ -6696,7 +6649,6 @@ fn explicit_mem_budget_stays_fixed_and_warns_once_when_vm_reaches_budget() {
     let mut s = EngineState::new(cfg, 1_700_000_000_000);
     let mut seq = 0u64;
 
-    // Trigger lazy probe with a container task; VM is 8192 MB (< explicit 16000 MB) -> no warning.
     let e_want = request(
         &mut s,
         &mut seq,
@@ -6725,7 +6677,6 @@ fn explicit_mem_budget_stays_fixed_and_warns_once_when_vm_reaches_budget() {
     );
     assert_eq!(s.world.host_mem_budget_mb(), 16_000);
 
-    // VM grows to 16000 MB (>= explicit 16000 MB) -> emits exactly ONE warning and keeps budget 16000.
     let sample_vm = |s: &mut EngineState, seq: &mut u64, vm_mb: usize| {
         let tick = send(s, seq, WireKind::Tick);
         let op = tick
@@ -6776,7 +6727,6 @@ fn explicit_mem_budget_stays_fixed_and_warns_once_when_vm_reaches_budget() {
     );
     assert_eq!(s.world.host_mem_budget_mb(), 16_000);
 
-    // Subsequent samples with even larger VM (28672 MB) keep budget at 16000 and emit no repeat warning.
     let e_bigger = sample_vm(&mut s, &mut seq, 28_672);
     assert!(
         !e_bigger.iter().any(|ef| matches!(ef, Effect::Warn { .. })),
@@ -6784,7 +6734,6 @@ fn explicit_mem_budget_stays_fixed_and_warns_once_when_vm_reaches_budget() {
     );
     assert_eq!(s.world.host_mem_budget_mb(), 16_000);
 
-    // Explicit 16000 MB budget still admits concurrent host tasks (512 + 7000 + 7000 <= 16000).
     let e2 = request(
         &mut s,
         &mut seq,
@@ -6846,10 +6795,8 @@ fn host_head_is_not_starved_by_container_backfill_stream_with_and_without_runnin
             let mut s = EngineState::new(cfg, 1_700_000_000_000);
             let mut seq = 0u64;
 
-            // Track (conn, finish_mono_ms) for currently running tasks.
             let mut running: Vec<(ConnId, u64)> = Vec::new();
 
-            // Initial blocker running from t=0 to t=10_000 ms.
             let init_conn = ConnId(1);
             let mut init_want = if initial_cmem_running {
                 want_frame_mem_and_cmem(1, 1, 0, 512, 2_048, PriorityClass::Gate)
@@ -6870,9 +6817,6 @@ fn host_head_is_not_starved_by_container_backfill_stream_with_and_without_runnin
                 "{sched:?} initial_cmem_running={initial_cmem_running}"
             );
 
-            // Waiting host head arrives at t=1_000 ms: needs 8192 MB (fits idle budget 27648 MB,
-            // exceeds active-VM budget 6144 MB). When initial_cmem_running is false it waits on
-            // CPUs (needs 4, only 2 free); when true it waits on host memory (5632 < 8192).
             let head_conn = ConnId(2);
             let mut head_want = want_frame_mem(4, 4, PriorityClass::Gate, 8_192);
             if let ClientFrame::Want(w) = &mut head_want {
@@ -6886,13 +6830,10 @@ fn host_head_is_not_starved_by_container_backfill_stream_with_and_without_runnin
                 "{sched:?} initial_cmem_running={initial_cmem_running}: head must wait initially"
             );
 
-            // Simulate a stream of short container tasks (10 s each, alternating 512 MB and 0 MB
-            // client memory) arriving every 5 s while running tasks finish at their scheduled end.
             let mut head_admitted_at: Option<u64> = None;
             for step_s in 1..=12u64 {
                 let now_ms = step_s * 5_000;
 
-                // Finish any tasks ending at or before `now_ms`.
                 let mut ended = Vec::new();
                 running.retain(|&(c, end_ms)| {
                     if end_ms <= now_ms {
@@ -6926,7 +6867,6 @@ fn host_head_is_not_starved_by_container_backfill_stream_with_and_without_runnin
                     }
                 }
 
-                // Submit a new short container task at `now_ms`.
                 let c_conn = ConnId(9 + step_s);
                 let client_mb = if step_s % 2 == 1 { 512 } else { 0 };
                 let mut c_want =
@@ -6957,10 +6897,6 @@ fn host_head_is_not_starved_by_container_backfill_stream_with_and_without_runnin
 
 #[test]
 fn easy_timeline_repays_host_mem_debt_before_predicting_free_memory() {
-    // Base 27648 MB (36 GiB Mac), V = 28672 MB (active host budget = 6144 MB).
-    // H1 holds 15000 MB for 100 s; C1 holds 500 MB + 2048 MB cmem for 10 s.
-    // Debt = 15500 - 6144 = 9356 MB. At t=10 s, C1 ends and only H1 (15000 MB) remains under
-    // base 27648 MB, so predicted free memory at t=10 s must be 12648 MB (not 22004 MB).
     let phys_mb = 36_864;
     let base_budget = crate::engine::types::default_mem_budget_mb(phys_mb, None, None);
 
@@ -7037,7 +6973,6 @@ fn deserialize_checkpoint_from_0_8_22_shape_defaults_new_fields() {
         want_frame_mem(4, 4, PriorityClass::Gate, 2_000),
     );
 
-    // Strip every field introduced after 0.8.22 to produce an exact 0.8.22 checkpoint shape.
     let mut val = serde_json::to_value(&s).unwrap();
     let world = val["world"].as_object_mut().unwrap();
     world.remove("explicit_budget_vm_warned");
@@ -7084,7 +7019,6 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Task 1 is running and holds memory.
         let e1 = request(
             &mut s,
             &mut seq,
@@ -7094,7 +7028,6 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
         );
         assert_eq!(granted_conns(&e1), vec![ConnId(1)], "{sched:?}");
 
-        // Sample 1: running task's scope is under PSI pressure, but host RAM is ample (16G / 32.6G).
         let (ample_backstop, ample_label) =
             linux_mem_pressure_decision(Some(4.5), Some(32.5), 32_600, 16_000, None);
         let tick = send(&mut s, &mut seq, WireKind::Tick);
@@ -7134,7 +7067,6 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
             },
         );
 
-        // Task 2 wants memory and must be granted immediately despite task 1's scope pressure.
         let e2 = request(
             &mut s,
             &mut seq,
@@ -7172,8 +7104,6 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
             "{sched:?}: task 2 must not accrue backstop wait on ample host"
         );
 
-        // Sample 2: same scope pressure, now with scarce host RAM (5G / 32.6G < 20%, still > 2G
-        // requested so raw mem_avail_mb would admit without the backstop).
         let (scarce_backstop, scarce_label) =
             linux_mem_pressure_decision(Some(4.5), Some(32.5), 32_600, 5_000, None);
         let tick = send(&mut s, &mut seq, WireKind::Tick);
@@ -7213,7 +7143,6 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
             },
         );
 
-        // Task 3 must be held by the backstop while task 1 holds memory under scarcity.
         let e3 = request(
             &mut s,
             &mut seq,
@@ -7231,7 +7160,6 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
             "{sched:?}: task 3 must be blocked by backstop"
         );
 
-        // Advance time and finish task 1 -> lone task 3 is admitted and records wait_by.backstop.
         seq += 1;
         let _ = step(
             &mut s,
@@ -7342,7 +7270,6 @@ fn tail_task_short_on_mem_behind_head_accrues_mem_not_reservation() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Holder fills nearly the whole memory budget (10 MB free), leaving plenty of CPUs.
         let mut holder = want_frame_mem(1, 1, PriorityClass::Gate, 9_990);
         if let ClientFrame::Want(w) = &mut holder {
             w.task = "holder".into();
@@ -7355,7 +7282,6 @@ fn tail_task_short_on_mem_behind_head_accrues_mem_not_reservation() {
             "{sched:?}: holder must start"
         );
 
-        // Head waits on memory with a known reservation at t=30s.
         let mut head = want_frame_mem(1, 1, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut head {
             w.task = "head".into();
@@ -7364,7 +7290,6 @@ fn tail_task_short_on_mem_behind_head_accrues_mem_not_reservation() {
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(2), head)).is_empty());
 
-        // Tail also needs 500 MB (cannot fit in 10 MB free) and has longer est than head.
         let mut tail = want_frame_mem(1, 1, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut tail {
             w.task = "tail".into();
@@ -7373,7 +7298,6 @@ fn tail_task_short_on_mem_behind_head_accrues_mem_not_reservation() {
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(3), tail)).is_empty());
 
-        // While queued, tail must be attributed to mem, not reservation.
         assert_eq!(
             s.world.tasks[&TaskId(3)]
                 .last_blocked
@@ -7384,7 +7308,6 @@ fn tail_task_short_on_mem_behind_head_accrues_mem_not_reservation() {
             s.world.tasks[&TaskId(3)].last_blocked
         );
 
-        // Finish holder after 5 s -> both head and tail start.
         let e_rel = finish_task_at(&mut s, &mut seq, 5_100, ConnId(1));
         let granted = granted_conns(&e_rel);
         assert!(
@@ -7418,7 +7341,6 @@ fn tail_task_fitting_now_refused_by_easy_guard_still_accrues_reservation() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Holder takes 3 of 5 CPUs (2 CPUs free, 9500 MB free), finishes at t=10s.
         let mut holder = want_frame_mem(3, 3, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut holder {
             w.task = "holder".into();
@@ -7430,7 +7352,6 @@ fn tail_task_fitting_now_refused_by_easy_guard_still_accrues_reservation() {
             vec![ConnId(1)]
         );
 
-        // Head wants all 5 CPUs -> waits on CPU, reservation at t=10s with 0 spare CPUs.
         let mut head = want_frame_mem(5, 5, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut head {
             w.task = "head".into();
@@ -7439,7 +7360,6 @@ fn tail_task_fitting_now_refused_by_easy_guard_still_accrues_reservation() {
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(2), head)).is_empty());
 
-        // Tail wants 1 CPU / 500 MB (fits now!), but est=20s runs past head's t=10s reservation.
         let mut tail = want_frame_mem(1, 1, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut tail {
             w.task = "tail".into();
@@ -7457,14 +7377,12 @@ fn tail_task_fitting_now_refused_by_easy_guard_still_accrues_reservation() {
             "{sched:?}: tail fitting now but refused by EASY guard must be blocked by reservation"
         );
 
-        // Advance 5 s while holder runs and tail is held for head's reservation.
         let e_rel = finish_task_at(&mut s, &mut seq, 5_100, ConnId(1));
         assert_eq!(
             granted_conns(&e_rel),
             vec![ConnId(2)],
             "{sched:?}: head starts when holder finishes"
         );
-        // Now head occupies all 5 CPUs -> tail can no longer fit in current room -> blocked by cpu.
         assert_eq!(
             s.world.tasks[&TaskId(3)]
                 .last_blocked
@@ -7474,7 +7392,6 @@ fn tail_task_fitting_now_refused_by_easy_guard_still_accrues_reservation() {
             "{sched:?}: once head occupies all CPUs, tail shortfall is cpu"
         );
 
-        // Finish head 1 s later -> tail starts.
         let e_head = finish_task_at(&mut s, &mut seq, 6_100, ConnId(2));
         assert_eq!(granted_conns(&e_head), vec![ConnId(3)]);
 
@@ -7503,7 +7420,6 @@ fn tail_behind_l7_no_backfill_head_charges_shortfall_when_unfit_and_reservation_
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Active root lease holds 2 of 4 CPUs (unknown end -> triggers L7 no-backfill for a 4-CPU head).
         let l_peer = ProcKey {
             pid: 500,
             start_time: 1,
@@ -7517,7 +7433,6 @@ fn tail_behind_l7_no_backfill_head_charges_shortfall_when_unfit_and_reservation_
         );
         drive_fifo_effects(&mut s, &mut seq, e_lease);
 
-        // Running task uses 1 CPU and 9900 MB (leaves 1 CPU and 100 MB free).
         let mut holder = want_frame_mem(1, 1, PriorityClass::Gate, 9_900);
         if let ClientFrame::Want(w) = &mut holder {
             w.task = "holder".into();
@@ -7529,8 +7444,6 @@ fn tail_behind_l7_no_backfill_head_charges_shortfall_when_unfit_and_reservation_
             vec![ConnId(2)]
         );
 
-        // Head wants 4 CPUs, 100 MB -> can be helped (lease can release), cannot fit even after
-        // all tasks end -> enters L7 no-backfill path.
         let mut head = want_frame_mem(4, 4, PriorityClass::Gate, 100);
         if let ClientFrame::Want(w) = &mut head {
             w.task = "head".into();
@@ -7538,7 +7451,6 @@ fn tail_behind_l7_no_backfill_head_charges_shortfall_when_unfit_and_reservation_
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, 30, ConnId(3), head)).is_empty());
 
-        // Tail 1 fits in current room (1 CPU, 50 MB <= 1 CPU, 100 MB free) -> held by no-backfill rule.
         let mut tail_fit = want_frame_mem(1, 1, PriorityClass::Gate, 50);
         if let ClientFrame::Want(w) = &mut tail_fit {
             w.task = "tail_fit".into();
@@ -7546,7 +7458,6 @@ fn tail_behind_l7_no_backfill_head_charges_shortfall_when_unfit_and_reservation_
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, 40, ConnId(4), tail_fit)).is_empty());
 
-        // Tail 2 does NOT fit in current room (needs 500 MB, only 100 MB free) -> own shortfall (mem).
         let mut tail_unfit = want_frame_mem(1, 1, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut tail_unfit {
             w.task = "tail_unfit".into();
@@ -7592,7 +7503,6 @@ fn cpu_pool_shrink_accrues_cpu_feedback_not_backstop() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Task 1 takes 2 CPUs; shrink pool from 8 -> 4 (2 CPUs free in pool, 6 free at nominal).
         let mut t1 = want_frame_mem(2, 2, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut t1 {
             w.task = "holder".into();
@@ -7605,7 +7515,6 @@ fn cpu_pool_shrink_accrues_cpu_feedback_not_backstop() {
         );
         s.world.pool_cpus = 4;
 
-        // Task 2 wants 3 CPUs: fits at nominal (6 free), blocked only because pool shrank to 4.
         let mut t2 = want_frame_mem(3, 3, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut t2 {
             w.task = "shrunk_waiter".into();
@@ -7622,7 +7531,6 @@ fn cpu_pool_shrink_accrues_cpu_feedback_not_backstop() {
             s.world.tasks[&TaskId(2)].last_blocked
         );
 
-        // Regrow pool back to 8 after 5 s -> Task 2 starts on tick.
         s.world.pool_cpus = 8;
         seq += 1;
         let e_tick = step(&mut s, &make_pkt(seq, 5_100, WireKind::Tick));
@@ -7655,7 +7563,6 @@ fn cpu_pool_shrink_with_overbooked_pool_distinguishes_cpu_feedback_from_cpu() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Running task uses 6 of 8 nominal CPUs (2 free at nominal).
         let mut t1 = want_frame_mem(6, 6, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut t1 {
             w.task = "holder".into();
@@ -7666,11 +7573,9 @@ fn cpu_pool_shrink_with_overbooked_pool_distinguishes_cpu_feedback_from_cpu() {
             granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), t1)),
             vec![ConnId(1)]
         );
-        // Pool shrinks to 4 while 6 CPUs are running (free_mc = -2000; nominal free = 2000).
         s.world.pool_cpus = 4;
         s.world.sync_debt_after_involuntary();
 
-        // Task A needs 2 CPUs: WOULD fit at nominal (2 free) -> cpu_feedback.
         let mut ta = want_frame_mem(2, 2, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut ta {
             w.task = "fits_at_nominal".into();
@@ -7678,7 +7583,6 @@ fn cpu_pool_shrink_with_overbooked_pool_distinguishes_cpu_feedback_from_cpu() {
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(2), ta)).is_empty());
 
-        // Task B needs 4 CPUs: would NOT fit even at nominal (only 2 free at nominal) -> cpu.
         let mut tb = want_frame_mem(4, 4, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut tb {
             w.task = "too_wide_for_nominal".into();
@@ -7686,7 +7590,6 @@ fn cpu_pool_shrink_with_overbooked_pool_distinguishes_cpu_feedback_from_cpu() {
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(3), tb)).is_empty());
 
-        // Task C (tail behind Task A) needs 1 CPU: fits at nominal (2 free) -> cpu_feedback, not reservation.
         let mut tc = want_frame_mem(1, 1, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut tc {
             w.task = "tail_fits_at_nominal".into();
@@ -7758,7 +7661,6 @@ fn memory_pressure_backstop_still_accrues_backstop_not_cpu_feedback() {
             "{sched:?}: memory backstop must still report backstop"
         );
 
-        // Clear memory pressure after 5 s -> Task 2 starts.
         s.world.machine.mem_pressure = false;
         seq += 1;
         let e_tick = step(&mut s, &make_pkt(seq, 5_100, WireKind::Tick));
@@ -7784,8 +7686,6 @@ fn memory_pressure_backstop_still_accrues_backstop_not_cpu_feedback() {
 #[test]
 fn mem_cap_drives_admission_snapshot_and_task_event_fields() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
-        // 32-CPU machine with 4,000 MB budget: 2413 + 83*32 = 5,069 MB would not fit at w=32
-        // without the cap, whereas mem_cap=3243 lets w=32 start and books 3,243 MB everywhere.
         let mut cfg = EngineConfig::new(32, 4_000);
         cfg.sched = sched;
         cfg.reserve = 0;
@@ -7803,7 +7703,6 @@ fn mem_cap_drives_admission_snapshot_and_task_event_fields() {
             f
         };
 
-        // 1. Wide grant (w=32 > 2*W=10): fits only because of mem_cap; cap binds.
         let e1 = request_at(&mut s, &mut seq, 0, ConnId(1), make_capped("wide"));
         assert!(
             e1.iter().any(|ef| matches!(
@@ -7842,7 +7741,6 @@ fn mem_cap_drives_admission_snapshot_and_task_event_fields() {
         assert_eq!(rec1_json["mem_cap_mb"], 3243);
         assert_eq!(rec1_json["mem_cap_bound"], true);
 
-        // 2. Narrow grant (w=8 <= 2*W=10 while 24 CPUs are busy): cap does NOT bind.
         let mut holder = want_frame_mem(24, 24, PriorityClass::Gate, 500);
         if let ClientFrame::Want(w) = &mut holder {
             w.task = "holder".into();
@@ -7881,7 +7779,6 @@ fn mem_cap_drives_admission_snapshot_and_task_event_fields() {
             "mem_cap_bound must be omitted when false: {rec3_json}"
         );
 
-        // 3. Uncapped task omits both mem_cap_mb and mem_cap_bound.
         let e2_done = finish_task_at(&mut s, &mut seq, 4_000, ConnId(2));
         let rec2 = task_record_for(&e2_done, "holder");
         let rec2_json = serde_json::to_value(&rec2).unwrap();
@@ -7914,8 +7811,6 @@ fn feed_machine_sample_at(
     )
 }
 
-/// `feed_machine_sample_at` with a Linux CPU PSI reading (`Some(p)` with `p >= 10` opens the
-/// feedback gate regardless of busy cores).
 #[allow(clippy::too_many_arguments)]
 fn feed_machine_sample_psi_at(
     s: &mut EngineState,
@@ -7976,7 +7871,6 @@ fn unmeasured_credit_zero_preserves_measured_feedback_trace_bit_for_bit() {
     let mut ref_outside_ema = 0.0f64;
     let mut seq = 0u64;
 
-    // Admit one measured 4-CPU task.
     let e_m1 = request_at(
         &mut s,
         &mut seq,
@@ -8039,8 +7933,6 @@ fn unmeasured_credit_zero_preserves_measured_feedback_trace_bit_for_bit() {
         }]
     };
 
-    // Phase 1: sustained 9c competing outside load (12.5c non-yielding busy opens the 75% gate)
-    // shrinks the pool from 16 toward its floor.
     for _ in 0..45 {
         step_both(&mut s, &mut seq, &mut t_ms, 13_000, 3_500, 500, m1_root());
     }
@@ -8050,7 +7942,6 @@ fn unmeasured_credit_zero_preserves_measured_feedback_trace_bit_for_bit() {
         s.world.pool_cpus
     );
 
-    // Queue a rigid 8-CPU task while pool is shrunk (4c held by M1 -> only <=7c free -> must wait).
     let e_w1 = request_at(
         &mut s,
         &mut seq,
@@ -8063,7 +7954,6 @@ fn unmeasured_credit_zero_preserves_measured_feedback_trace_bit_for_bit() {
         "W1 must wait while pool is shrunk"
     );
 
-    // Phase 2: competing load disappears -> pool grows back to 16 and admits W1.
     let mut w1_granted = false;
     for _ in 0..150 {
         let effects = step_both(&mut s, &mut seq, &mut t_ms, 3_500, 3_500, 0, m1_root());
@@ -8146,8 +8036,6 @@ fn unmeasured_daemon_cpu_within_booked_cores_does_not_shrink_pool() {
 
 #[test]
 fn booked_unmeasured_daemon_cpu_counts_toward_the_feedback_gate() {
-    // 16 cores, a 4-CPU --unmeasured task whose daemon fills its booking, plus 8.1c of outside
-    // work: 12.1c busy opens the 75% gate even though only 8.1c is credited as competing.
     let mut cfg = EngineConfig::new(16, 16_000);
     cfg.feedback = true;
     let mut s = EngineState::new(cfg, 1_700_000_000_000);
@@ -8186,7 +8074,6 @@ fn booked_unmeasured_daemon_cpu_counts_toward_the_feedback_gate() {
 
 #[test]
 fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
-    // PSI holds the feedback gate open so the credit arithmetic alone decides `competing`.
     let mut cfg = EngineConfig::new(16, 16_000);
     cfg.feedback = true;
     let mut with_unmeasured = EngineState::new(cfg.clone(), 1_700_000_000_000);
@@ -8194,7 +8081,6 @@ fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
     let mut without_credit = EngineState::new(cfg, 1_700_000_000_000);
     let (mut seq_u, mut seq_r, mut seq_m) = (0u64, 0u64, 0u64);
 
-    // 4-CPU --unmeasured task (charge_mc = 4000).
     let mut f_unm = want_frame(4, 4, PriorityClass::Gate, None);
     if let ClientFrame::Want(w) = &mut f_unm {
         w.unmeasured = true;
@@ -8211,7 +8097,6 @@ fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
     );
     let tid_u = *with_unmeasured.world.tasks.keys().next().unwrap();
 
-    // 4-CPU measured task (no unmeasured credit) under identical busy/ours load.
     assert_eq!(
         granted_conns(&request_at(
             &mut without_credit,
@@ -8224,7 +8109,6 @@ fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
     );
     let tid_m = *without_credit.world.tasks.keys().next().unwrap();
 
-    // Machine-wide busy = 10.0c, wrapper = 0.1c -> outside = 9.9c, excess above 4c booking = 6.0c.
     let mut saw_sample_record = false;
     for i in 1..=45u64 {
         let t_ms = i * 1_000;
@@ -8324,7 +8208,6 @@ fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
 
 #[test]
 fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_credit() {
-    // PSI holds the feedback gate open so the credit arithmetic alone decides `competing`.
     let mut cfg = EngineConfig::new(16, 16_000);
     cfg.feedback = true;
     let mut s = EngineState::new(cfg.clone(), 1_700_000_000_000);
@@ -8340,7 +8223,6 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
     );
     let tid = *s.world.tasks.keys().next().unwrap();
 
-    // While running, 4c outside load is fully offset -> pool stays at 16.
     for i in 1..=8u64 {
         feed_machine_sample_psi_at(
             &mut s,
@@ -8362,7 +8244,6 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
     assert_eq!(s.world.pool_cpus, 16);
     assert_eq!(s.world.machine.competing_ema, 0.0);
 
-    // Send DONE (socket still open): credit must drop to 0 immediately on the next sample.
     send_at(
         &mut s,
         &mut seq,
@@ -8379,7 +8260,6 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
         "credit must return to 0 immediately once DONE is received"
     );
 
-    // Close connection: subsequent 4c outside load shrinks pool normally after shrink_dwell.
     send_at(
         &mut s,
         &mut seq,
@@ -8405,8 +8285,6 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
     );
     s.world.check_invariants().unwrap();
 
-    // Out-of-order CPU frame before DONE: final_cpu_ms tail credit added to ours_mc must not be
-    // double-credited in unmeasured_credit_mc.
     let mut s2 = EngineState::new(cfg, 1_700_000_000_000);
     let mut seq2 = 0u64;
     let mut f2 = want_frame(4, 4, PriorityClass::Gate, None);
@@ -8427,8 +8305,6 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
             frame: ClientFrame::Cpu { ms: 600 },
         },
     );
-    // busy=10.0c, sampled ours=0.1c + tail=0.5c -> ours=0.6c; unmeasured credit = 4.0 - 0.6 = 3.4c.
-    // competing = 10.0 - 0.6 - 3.4 = 6.0c (not 5.5c).
     feed_machine_sample_psi_at(
         &mut s2,
         &mut seq2,
@@ -8465,7 +8341,6 @@ fn overrunning_task_allows_short_backfill_without_starving_behind_head() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Running job holds 6 of 8 CPUs with a 20-minute estimate and overruns it.
         let mut overrun = want_frame_mem(6, 6, PriorityClass::Gate, 4_000);
         if let ClientFrame::Want(w) = &mut overrun {
             w.task = "ci-e2e".into();
@@ -8477,10 +8352,8 @@ fn overrunning_task_allows_short_backfill_without_starving_behind_head() {
             vec![ConnId(1)]
         );
 
-        // Advance past its expected end so it is overrunning.
         let now = 1_205_000;
 
-        // Head needs all 8 CPUs -> blocked behind the overrunning job with 0 spare CPUs.
         let mut head = want_frame_mem(8, 8, PriorityClass::Gate, 4_000);
         if let ClientFrame::Want(w) = &mut head {
             w.task = "head".into();
@@ -8489,7 +8362,6 @@ fn overrunning_task_allows_short_backfill_without_starving_behind_head() {
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, now, ConnId(2), head)).is_empty());
 
-        // Short setup task (400 ms, fits in 2 free CPUs) must backfill on time immediately.
         let mut short = want_frame_mem(1, 1, PriorityClass::Gate, 200);
         if let ClientFrame::Want(w) = &mut short {
             w.task = "setup".into();
@@ -8507,7 +8379,6 @@ fn overrunning_task_allows_short_backfill_without_starving_behind_head() {
             .expect("grant context");
         assert_eq!(ctx.backfill_kind, Some(BackfillKind::OnTime), "{sched:?}");
 
-        // Long task exceeding the overrun horizon must NOT backfill when head leaves 0 spare.
         let mut long = want_frame_mem(1, 1, PriorityClass::Gate, 200);
         if let ClientFrame::Want(w) = &mut long {
             w.task = "long".into();
@@ -8519,7 +8390,6 @@ fn overrunning_task_allows_short_backfill_without_starving_behind_head() {
             "{sched:?}: task longer than the overrun horizon must wait behind head"
         );
 
-        // Head status still reports unknown ETA (no fake countdown) while blocked long task explains why.
         let plan = crate::engine::schedule::project_schedule(
             &s.world,
             &crate::engine::world::WorldDelta::default(),
@@ -8543,10 +8413,6 @@ fn overrunning_tasks_do_not_coalesce_to_invent_phantom_spare_capacity() {
     use crate::engine::schedule::OVERRUN_SHADOW_HORIZON_MS;
 
     for sched in [SchedMode::Easy, SchedMode::Group] {
-        // Pool = 5 CPUs: O1 (2 CPUs, overrun) + O2 (2 CPUs, overrun) + 1 free CPU.
-        // Head needs 3 CPUs -> satisfied by O1 alone with 0 spare CPUs.
-        // If O1 and O2 coalesced at `now + OVERRUN_SHADOW_HORIZON_MS`, spare would appear to be
-        // 2 CPUs and long/unknown tasks would wrongly backfill as Spare/Unused!
         let mut cfg = EngineConfig::new(5, 8_000);
         cfg.sched = sched;
         cfg.reserve = 0;
@@ -8583,7 +8449,6 @@ fn overrunning_tasks_do_not_coalesce_to_invent_phantom_spare_capacity() {
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, now, ConnId(3), head)).is_empty());
 
-        // Same-run (older/equal) long task and unknown-duration task must BOTH be blocked.
         let mut long_same_run = want_frame_mem(1, 1, PriorityClass::Gate, 0);
         if let ClientFrame::Want(w) = &mut long_same_run {
             w.task = "long".into();
@@ -8613,7 +8478,6 @@ fn overrunning_tasks_do_not_coalesce_to_invent_phantom_spare_capacity() {
             "{sched:?}: two overrunning tasks must not coalesce to create phantom unused for unknown-duration task"
         );
 
-        // Short task within the overrun horizon still backfills on time.
         let mut short = want_frame_mem(1, 1, PriorityClass::Gate, 0);
         if let ClientFrame::Want(w) = &mut short {
             w.task = "short".into();
@@ -8633,8 +8497,6 @@ fn known_soon_completion_bounds_backfill_ahead_of_overrun_horizon() {
     use crate::engine::schedule::OVERRUN_SHADOW_HORIZON_MS;
 
     for sched in [SchedMode::Easy, SchedMode::Group] {
-        // Pool = 5 CPUs: O (2 CPUs, overrun) + F (2 CPUs, ends in 3s < horizon) + 1 free CPU.
-        // Head needs 3 CPUs -> satisfied by F alone at now + 3s even if O keeps overrunning.
         let mut cfg = EngineConfig::new(5, 8_000);
         cfg.sched = sched;
         cfg.reserve = 0;
@@ -8673,8 +8535,6 @@ fn known_soon_completion_bounds_backfill_ahead_of_overrun_horizon() {
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, now, ConnId(3), head)).is_empty());
 
-        // Candidate longer than F's remaining time (even though <= overrun horizon) must NOT
-        // delay head past F's known completion.
         let mut past_f = want_frame_mem(1, 1, PriorityClass::Gate, 0);
         if let ClientFrame::Want(w) = &mut past_f {
             w.task = "past-f".into();
@@ -8686,7 +8546,6 @@ fn known_soon_completion_bounds_backfill_ahead_of_overrun_horizon() {
             "{sched:?}: backfill must respect F's known earlier completion ahead of overrun horizon"
         );
 
-        // Candidate finishing within F's remaining time backfills on time.
         let mut before_f = want_frame_mem(1, 1, PriorityClass::Gate, 0);
         if let ClientFrame::Want(w) = &mut before_f {
             w.task = "before-f".into();
@@ -8704,8 +8563,6 @@ fn known_soon_completion_bounds_backfill_ahead_of_overrun_horizon() {
 #[test]
 fn overrun_plus_unknown_history_still_blocks_on_time_backfill_when_unknown_is_needed() {
     for sched in [SchedMode::Easy, SchedMode::Group] {
-        // Pool = 4 CPUs: O (1 CPU, overrun) + U (2 CPUs, no history) + 1 free CPU.
-        // Head needs 4 CPUs (requires BOTH O and U) -> shadow remains None; short backfill waits.
         let mut cfg = EngineConfig::new(4, 8_000);
         cfg.sched = sched;
         cfg.reserve = 0;
@@ -8758,11 +8615,6 @@ fn overrun_plus_unknown_history_still_blocks_on_time_backfill_when_unknown_is_ne
 #[test]
 fn done_or_backfilled_task_overrunning_does_not_chain_new_overrun_backfills() {
     for sched in [SchedMode::Easy, SchedMode::Group] {
-        // Pool = 4 CPUs: O (2 CPUs, overrun) + H (4 CPUs, queued).
-        // B1 (1 CPU, est = 5s) backfills on time ahead of H.
-        // O completes; now H waits solely on B1.
-        // Even if B1 overruns its own 5s estimate (or sends DONE awaiting EOF), B2 (2 CPUs,
-        // short) MUST NOT backfill ahead of H and chain another overrun horizon delay.
         let mut cfg = EngineConfig::new(4, 8_000);
         cfg.sched = sched;
         cfg.reserve = 0;
@@ -8789,7 +8641,6 @@ fn done_or_backfilled_task_overrunning_does_not_chain_new_overrun_backfills() {
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, now, ConnId(2), head)).is_empty());
 
-        // B1 backfills on time behind overrunning O.
         let mut b1 = want_frame_mem(1, 1, PriorityClass::Gate, 0);
         if let ClientFrame::Want(w) = &mut b1 {
             w.task = "b1".into();
@@ -8802,12 +8653,8 @@ fn done_or_backfilled_task_overrunning_does_not_chain_new_overrun_backfills() {
             "{sched:?}: B1 should backfill behind overrunning O"
         );
 
-        // O finishes 1s later; 3 CPUs are now free, H waits only on B1 (expected end = 20_000).
         let _ = finish_task_at(&mut s, &mut seq, 16_000, ConnId(1));
 
-        // B1 overruns past 20_000 -> B2 arrives at 21_000 (short, fits in 3 free CPUs).
-        // Because B1 was itself backfilled while H was queued, B1 must NOT open another overrun
-        // horizon for B2!
         let mut b2 = want_frame_mem(2, 2, PriorityClass::Gate, 0);
         if let ClientFrame::Want(w) = &mut b2 {
             w.task = "b2".into();
@@ -8819,7 +8666,6 @@ fn done_or_backfilled_task_overrunning_does_not_chain_new_overrun_backfills() {
             "{sched:?}: overrunning backfill B1 must not chain another overrun backfill B2 ahead of H"
         );
 
-        // When B1 sends DONE (before ConnClosed EOF), B2 STILL must not slip in ahead of H.
         seq += 1;
         let e_done = step(
             &mut s,
@@ -8837,7 +8683,6 @@ fn done_or_backfilled_task_overrunning_does_not_chain_new_overrun_backfills() {
             "{sched:?}: DONE awaiting EOF must not trigger backfill before ConnClosed"
         );
 
-        // Once B1 closes, H starts immediately!
         seq += 1;
         let e_close = step(
             &mut s,
@@ -8854,11 +8699,6 @@ fn done_or_backfilled_task_overrunning_does_not_chain_new_overrun_backfills() {
 #[test]
 fn overrunning_ontime_backfill_does_not_sort_ahead_of_overrunning_task_or_invent_spare() {
     for sched in [SchedMode::Easy, SchedMode::Group] {
-        // Case A: Pool = 4 CPUs. O (2 CPUs, est 10s) starts at t=0.
-        // At t=15s, H (3 CPUs) queues (free = 2); B1 (1 CPU, est 5s) backfills OnTime (free = 1).
-        // At t=21s, both O and B1 are overrunning. B1 must sort after O (eff_order = 2) so O alone
-        // satisfies H (1 + 2 = 3, spare = 0) and a long or unknown-duration task L (1 CPU) cannot
-        // steal the remaining free CPU as phantom spare capacity.
         let mut cfg = EngineConfig::new(4, 8_000);
         cfg.sched = sched;
         cfg.reserve = 0;
@@ -8925,7 +8765,6 @@ fn overrunning_ontime_backfill_does_not_sort_ahead_of_overrunning_task_or_invent
             "{sched:?}: overrunning OnTime backfill B1 must not invent phantom spare capacity for unknown-duration task"
         );
 
-        // When O finishes at 21.1s, free becomes 3 CPUs and H starts immediately.
         let e_finish = finish_task_at(&mut s, &mut seq, 21_100, ConnId(1));
         assert_eq!(
             granted_conns(&e_finish),
@@ -8933,9 +8772,6 @@ fn overrunning_ontime_backfill_does_not_sort_ahead_of_overrunning_task_or_invent
             "{sched:?}: H must start immediately when O exits"
         );
 
-        // Case B: Pool = 4 CPUs. H needs all 4 CPUs (both O and B1). Once both O and B1 overrun,
-        // B1 sorting at eff_order = 2 (at = None) keeps H's reservation at None so a short B2
-        // cannot backfill OnTime while H depends on overrunning backfill B1.
         let mut cfg2 = EngineConfig::new(4, 8_000);
         cfg2.sched = sched;
         cfg2.reserve = 0;
@@ -8985,10 +8821,6 @@ fn overrunning_ontime_backfill_does_not_sort_ahead_of_overrunning_task_or_invent
             "{sched:?}: short B2 must not backfill OnTime when H depends on overrunning backfill B1"
         );
 
-        // Case C: Pool = 7 CPUs. F (3 CPUs, est 30s) and U (2 CPUs, unknown est 0) start at t=0
-        // (free = 2). At t=10s, H (5 CPUs) queues and B (1 CPU, est 5s) backfills OnTime (free=1).
-        // At t=16s, B overruns. B must sort after F (eff_order = 1) but before U (eff_order = 3)
-        // so F + B yields 1 + 3 + 1 = 5 (spare = 0) and long task L (1 CPU, est 300s) is blocked.
         let mut cfg3 = EngineConfig::new(7, 8_000);
         cfg3.sched = sched;
         cfg3.reserve = 0;
@@ -9057,7 +8889,6 @@ fn overrunning_ontime_backfill_does_not_sort_ahead_of_overrunning_task_or_invent
             "{sched:?}: overrunning backfill B must sort before unknown-duration U and not invent phantom spare"
         );
 
-        // Once F and B finish, H starts immediately ahead of L.
         assert!(granted_conns(&finish_task_at(&mut s3, &mut seq3, 17_000, ConnId(1))).is_empty());
         assert_eq!(
             granted_conns(&finish_task_at(&mut s3, &mut seq3, 17_000, ConnId(4))),
@@ -9065,12 +8896,6 @@ fn overrunning_ontime_backfill_does_not_sort_ahead_of_overrunning_task_or_invent
             "{sched:?}: H must start immediately once F and B exit"
         );
 
-        // Case D: Pool = 9 CPUs. F1 (2 CPUs, est 20s) and F2 (3 CPUs, est 1000s) start at t=0
-        // (free = 4). At t=10s, H (6 CPUs) queues, B (2 CPUs, est 10s) backfills OnTime (free=2),
-        // C (4 CPUs, est 980s) and U (1 CPU, est 0) queue behind H. At t=20s, F1 exits on time
-        // while B is 5ms past its estimate (`end <= now`). B must sort ahead of F2 (eff_order=0,
-        // at=None) so neither C (on-time behind F2) nor U (phantom spare from F2) is admitted,
-        // and H starts immediately when B exits 5ms later.
         let mut cfg4 = EngineConfig::new(9, 8_000);
         cfg4.sched = sched;
         cfg4.reserve = 0;
@@ -9136,8 +8961,6 @@ fn overrunning_ontime_backfill_does_not_sort_ahead_of_overrunning_task_or_invent
         }
         assert!(granted_conns(&request_at(&mut s4, &mut seq4, 10_000, ConnId(6), u4)).is_empty());
 
-        // F1 exits at t=20_000 while B is overdue (`end = 20_000 <= 20_000`): neither C nor U
-        // may backfill on F2's 1000s completion or phantom spare.
         assert!(
             granted_conns(&finish_task_at(&mut s4, &mut seq4, 20_000, ConnId(1))).is_empty(),
             "{sched:?}: overdue backfill B must block C and U ahead of long future task F2"
@@ -9148,11 +8971,6 @@ fn overrunning_ontime_backfill_does_not_sort_ahead_of_overrunning_task_or_invent
             "{sched:?}: H must start immediately when B closes 5ms later"
         );
 
-        // Case E: Pool = 6 CPUs. O (2 CPUs, est 10s, runs long) and X (2 CPUs, est 20s) start at
-        // t=0. At t=15s, H (4 CPUs) queues and B1 (2 CPUs, est 5s) backfills OnTime. At t=16s, X
-        // exits (2 CPUs free). At t=21s, B1 overruns while O is still active: O must NOT reopen a
-        // fresh 10s horizon for B2 (2 CPUs, est 5s), so H starts when B1 exits at t=22s instead of
-        // starving behind chained backfills B1 -> B2 -> B3.
         let mut cfg5 = EngineConfig::new(6, 8_000);
         cfg5.sched = sched;
         cfg5.reserve = 0;
@@ -9226,10 +9044,6 @@ fn overrunning_ontime_backfill_does_not_sort_ahead_of_overrunning_task_or_invent
 #[test]
 fn non_backfilled_overrunning_task_sending_done_blocks_on_time_backfill() {
     for sched in [SchedMode::Easy, SchedMode::Group] {
-        // Pool = 4 CPUs: non-backfilled O (2 CPUs, est 10s) overruns while H (4 CPUs) queues.
-        // Once O sends ClientFrame::Done (awaiting ConnClosed EOF), O must no longer project a
-        // 10 s overrun horizon, so a newly arriving short task is blocked until O closes and H
-        // starts immediately.
         let mut cfg = EngineConfig::new(4, 8_000);
         cfg.sched = sched;
         cfg.reserve = 0;
@@ -9255,7 +9069,6 @@ fn non_backfilled_overrunning_task_sending_done_blocks_on_time_backfill() {
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, 15_000, ConnId(2), head)).is_empty());
 
-        // O sends DONE (without ConnClosed yet).
         seq += 1;
         let e_done = step(
             &mut s,
@@ -9270,7 +9083,6 @@ fn non_backfilled_overrunning_task_sending_done_blocks_on_time_backfill() {
         );
         assert!(granted_conns(&e_done).is_empty());
 
-        // A short task arriving while O is DONE-awaiting-EOF must NOT backfill on time.
         let mut short = want_frame_mem(1, 1, PriorityClass::Gate, 0);
         if let ClientFrame::Want(w) = &mut short {
             w.task = "short".into();
@@ -9282,7 +9094,6 @@ fn non_backfilled_overrunning_task_sending_done_blocks_on_time_backfill() {
             "{sched:?}: non-backfilled overrunning task in DONE-awaiting-EOF must not open overrun horizon"
         );
 
-        // Once O's connection closes, H starts immediately ahead of `short`.
         seq += 1;
         let e_close = step(
             &mut s,
@@ -9307,7 +9118,6 @@ fn a_requeued_task_keeps_its_place_only_for_a_recent_arrival_before_the_server_s
         }
         f
     };
-    // (the re-asked task's original arrival, whether it goes ahead of a task that asked first)
     for (arrived, keeps_place) in [
         (Some(START - 60_000), true),
         (Some(START - 30 * 24 * 3_600_000), false),
@@ -9377,7 +9187,6 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
     use crate::engine::schedule::SchedulePlan;
     use crate::engine::wire::RootUsage;
 
-    // Older RootUsage JSON without slice_nonreclaimable_kb deserializes cleanly with None.
     let legacy_root: RootUsage = serde_json::from_str(
         r#"{"id":{"task":1},"cpu_ms":100,"rss_kb":4096,"overlaps_surviving_root":false}"#,
     )
@@ -9433,7 +9242,6 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
         )
     };
 
-    // Start two running tasks: task 1 (booked 2000 MB) and task 2 (booked 1000 MB).
     let mut w1 = want_frame_mem(2, 2, PriorityClass::Gate, 2_000);
     if let ClientFrame::Want(ref mut w) = w1 {
         w.task = "t1".into();
@@ -9449,10 +9257,6 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
     let reserved_before = s.world.reserved_mem_mb();
     assert_eq!(reserved_before, 3_000);
 
-    // Sample 1 (t=1s, emits initial 10s SampleRecord):
-    // Task 1: 300.5 MiB non-reclaimable (307_712 KiB), RSS 50 MiB (simulating in-slice container).
-    // Task 2: 100.5 MiB non-reclaimable (102_912 KiB).
-    // Combined sum in KB: 410_624 KiB >> 10 = 401 MiB (not truncated 300 + 100 = 400).
     let effs1 = send_sample(
         &mut s,
         &mut seq,
@@ -9499,12 +9303,8 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
     let tv1 = snap1.running.iter().find(|t| t.task == "t1").unwrap();
     assert_eq!(tv1.slice_nonreclaimable_current_mb, Some(300));
     assert_eq!(tv1.slice_nonreclaimable_peak_mb, Some(300));
-    // Releasable host memory and booking remain based on grant/RSS/peak, never slice nonreclaimable.
     assert_eq!(s.world.tasks[&TaskId(1)].releasable_host_mem_mb(), 2_000);
 
-    // Sample 2 (t=2s): Task 1 drops to 120 MiB; Task 2's slice disappears (None).
-    // High-water marks must persist for both tasks, and the machine total, now missing a running
-    // task, is omitted rather than undercounted.
     send_sample(
         &mut s,
         &mut seq,
@@ -9536,7 +9336,6 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
     assert_eq!(tv2_2.slice_nonreclaimable_current_mb, None);
     assert_eq!(tv2_2.slice_nonreclaimable_peak_mb, Some(100));
 
-    // Task 1 reports memory.peak = 950 MB (e.g. with page cache) and exits.
     send_at(
         &mut s,
         &mut seq,
@@ -9558,13 +9357,11 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
     let rec2 = task_record_for(&e2_done, "t2");
     assert_eq!(rec2.slice_nonreclaimable_peak_mb, Some(100));
 
-    // Idle: a supported host reports 0 governed slice memory; an unsupported one omits it.
     send_sample(&mut s, &mut seq, 2_800, true, Vec::new());
     assert_eq!(s.world.machine.mem_ours_nonreclaimable_mb, Some(0));
     send_sample(&mut s, &mut seq, 2_900, false, Vec::new());
     assert_eq!(s.world.machine.mem_ours_nonreclaimable_mb, None);
 
-    // Task 3 runs where slice memory.stat is unavailable (macOS / unsliced / no delegation).
     let mut w3 = want_frame_mem(1, 1, PriorityClass::Gate, 512);
     if let ClientFrame::Want(ref mut w) = w3 {
         w.task = "t3".into();
@@ -9623,8 +9420,6 @@ fn feedback_ignores_competing_load_while_underutilized_and_reacts_under_saturati
     let mut seq = 0u64;
     let mut t = 0u64;
 
-    // Sustained competing load while overall host utilization is well below saturation and CPU PSI
-    // is low must not shrink the governed pool.
     for i in 0..40 {
         t += 1_000;
         let psi = if i < 20 { None } else { Some(2.0) };
@@ -9635,8 +9430,6 @@ fn feedback_ignores_competing_load_while_underutilized_and_reacts_under_saturati
         );
     }
 
-    // Once total non-yielding busy cores saturate the host, feedback must not react on the first
-    // sample, then must shrink the pool once sustained past dwell.
     t += 1_000;
     feed_machine_sample_psi_at(&mut s, &mut seq, t, 28_000, 16_000, 0, Vec::new(), None);
     assert_eq!(s.world.pool_cpus, 32, "must respect shrink dwell");
@@ -9656,8 +9449,6 @@ fn feedback_ignores_competing_load_while_underutilized_and_reacts_under_saturati
     let shrunk_pool = s.world.pool_cpus;
     assert!(shrunk_pool < 32);
 
-    // Once host utilization drops back to idle-ish, the pool must respect grow dwell and then
-    // recover back to nominal.
     t += 1_000;
     feed_machine_sample_psi_at(&mut s, &mut seq, t, 4_000, 0, 0, Vec::new(), None);
     assert_eq!(s.world.pool_cpus, shrunk_pool, "must respect grow dwell");
@@ -9686,7 +9477,6 @@ fn feedback_reacts_to_high_cpu_psi_even_when_busy_cores_are_low() {
     let mut seq = 0u64;
     let mut t = 0u64;
 
-    // Only 10/32 cores busy (low utilization), but high Linux CPU PSI indicates real contention.
     for _ in 0..30 {
         t += 1_000;
         feed_machine_sample_psi_at(&mut s, &mut seq, t, 10_000, 0, 0, Vec::new(), Some(25.0));
@@ -9706,7 +9496,6 @@ fn feedback_yielding_background_cpu_does_not_trip_saturation_gate() {
     let mut seq = 0u64;
     let mut t = 0u64;
 
-    // 16/16 cores busy total, but 10 cores are yielding background QoS (only 6 non-yielding).
     for _ in 0..40 {
         t += 1_000;
         feed_machine_sample_psi_at(&mut s, &mut seq, t, 16_000, 2_000, 10_000, Vec::new(), None);
@@ -9727,7 +9516,6 @@ fn v1_peak_charge_decays_after_warmup_frees_room_and_repays_debt() {
     let mut s = EngineState::new(cfg, 1_700_000_000_000);
     let mut seq = 0u64;
 
-    // Task 1 takes the entire 4-core pool with no history (initial charge = 4000 mc).
     assert_eq!(
         granted_conns(&request_at(
             &mut s,
@@ -9742,7 +9530,6 @@ fn v1_peak_charge_decays_after_warmup_frees_room_and_repays_debt() {
     let initial_charge = s.world.tasks[&tid1].charge_mc;
     assert_eq!(initial_charge, 4_000);
 
-    // Task 2 wants 1 core and must wait while Task 1 holds its full grant-time charge.
     assert!(
         granted_conns(&request_at(
             &mut s,
@@ -9773,7 +9560,6 @@ fn v1_peak_charge_decays_after_warmup_frees_room_and_repays_debt() {
         )
     };
 
-    // During warmup, quiet samples must keep the grant-time charge and keep Task 2 queued.
     for sec in 2..=20 {
         let eff = quiet_sample(&mut s, &mut seq, sec * 1_000, tid1);
         assert!(
@@ -9783,8 +9569,6 @@ fn v1_peak_charge_decays_after_warmup_frees_room_and_repays_debt() {
         assert_eq!(s.world.tasks[&tid1].charge_mc, initial_charge);
     }
 
-    // Past warmup, Task 1's charge decays below its grant while remaining strictly positive,
-    // freeing room to admit Task 2.
     let mut admitted_t2 = false;
     for sec in 21..=45 {
         let eff = quiet_sample(&mut s, &mut seq, sec * 1_000, tid1);
@@ -9797,8 +9581,6 @@ fn v1_peak_charge_decays_after_warmup_frees_room_and_repays_debt() {
     let decayed = s.world.tasks[&tid1].charge_mc;
     assert!(decayed > 0 && decayed < initial_charge, "charge={decayed}");
 
-    // Debt repayment: finish Task 2, shrink the pool while Task 3 holds 4000 mc -> creates debt;
-    // once Task 3 crosses warmup quietly, its decay must repay part of the debt.
     finish_task_at(&mut s, &mut seq, 46_000, ConnId(2));
     finish_task_at(&mut s, &mut seq, 46_500, ConnId(1));
     assert_eq!(
@@ -9829,8 +9611,6 @@ fn v1_peak_charge_decays_after_warmup_frees_room_and_repays_debt() {
 
 #[test]
 fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
-    // 1. Under V1Peak: idle tasks settle to a strictly positive floor, moderate tasks retain
-    //    headroom above observed CPU while staying below grant, and bursts never exceed grant.
     let mut cfg = EngineConfig::new(8, 16_000);
     cfg.charge_rule = ChargeRule::V1Peak;
     cfg.feedback = false;
@@ -9898,7 +9678,6 @@ fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
         "steady task should decay below grant with headroom above usage, got {steady_charge}"
     );
 
-    // Oversized burst sample must remain capped at the 2-core grant (2000 mc).
     feed_machine_sample_psi_at(
         &mut s,
         &mut seq,
@@ -9918,7 +9697,6 @@ fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
     assert_eq!(s.world.tasks[&t_zero].charge_mc, 2_000);
     s.world.check_invariants().unwrap();
 
-    // 2. Under V0Whole, live charge never decays below whole-worker grant.
     let mut cfg_w = EngineConfig::new(4, 16_000);
     cfg_w.charge_rule = ChargeRule::V0Whole;
     cfg_w.feedback = false;
@@ -9994,14 +9772,12 @@ fn v1_peak_upward_burst_after_decay_ratchets_immediately_and_holds_across_window
         )
     };
 
-    // Decay down during sustained quiet execution.
     for sec in 1..=40 {
         sample_cpu(&mut s, &mut seq, sec * 1_000, 0);
     }
     let decayed = s.world.tasks[&tid].charge_mc;
     assert!(decayed < 1_000, "should have decayed, got {decayed}");
 
-    // Single burst sample ratchets charge immediately.
     sample_cpu(&mut s, &mut seq, 41_000, 3_000);
     let bursted = s.world.tasks[&tid].charge_mc;
     assert!(
@@ -10009,7 +9785,6 @@ fn v1_peak_upward_burst_after_decay_ratchets_immediately_and_holds_across_window
         "upward burst must ratchet immediately, got {bursted}"
     );
 
-    // Subsequent quiet samples inside the rolling window must not collapse the burst charge.
     for sec in 42..=55 {
         sample_cpu(&mut s, &mut seq, sec * 1_000, 0);
     }
@@ -10018,7 +9793,6 @@ fn v1_peak_upward_burst_after_decay_ratchets_immediately_and_holds_across_window
         "burst should remain protected while inside the rolling window"
     );
 
-    // Once the burst ages out of the rolling window, charge decays back to the quiet floor.
     for sec in 56..=80 {
         sample_cpu(&mut s, &mut seq, sec * 1_000, 0);
     }
@@ -10048,8 +9822,6 @@ fn v1_peak_charge_decay_skips_unmeasured_tasks() {
     let tid = TaskId(1);
     assert_eq!(s.world.tasks[&tid].charge_mc, 4_000);
 
-    // Thin CLI wrapper emits near-zero CPU samples while external daemon does the real work.
-    // Charge must stay pinned to the full stand-in booking past warmup.
     for sec in 1..=45 {
         feed_machine_sample_psi_at(
             &mut s,
@@ -10120,7 +9892,6 @@ fn v1_peak_charge_decay_floors_at_lent_legacy_child_slots_and_preserves_root_pro
     );
     assert_eq!(s.world.tasks[&TaskId(1)].charge_mc, 4_000);
 
-    // Legacy child borrows 2 integer jobserver slots from TaskId(1).
     seq += 1;
     step(
         &mut s,
@@ -10147,10 +9918,8 @@ fn v1_peak_charge_decay_floors_at_lent_legacy_child_slots_and_preserves_root_pro
         ),
     );
     drive_fifo_effects(&mut s, &mut seq, e);
-    assert_eq!(s.world.tasks[&TaskId(1)].legacy_lent_total(), 2);
+    assert_eq!(s.world.tasks[&TaskId(1)].lent_slots_total(), 2);
 
-    // Send >30s of quiet samples for the parent task: charge may decay from 4000 mc down to the
-    // 2000 mc backing the 2 lent slots, but must never undercut legacy_lent_total() * 1000.
     for sec in 1..=45 {
         feed_machine_sample_psi_at(
             &mut s,
@@ -10176,8 +9945,6 @@ fn v1_peak_charge_decay_floors_at_lent_legacy_child_slots_and_preserves_root_pro
     );
     s.world.check_invariants().unwrap();
 
-    // Parent exits while legacy child survives: promoted root lease receives the full 2000 mc
-    // backing its 2 live FIFO tokens.
     seq += 1;
     step(
         &mut s,
@@ -10193,8 +9960,6 @@ fn v1_peak_charge_decay_floors_at_lent_legacy_child_slots_and_preserves_root_pro
 
 #[test]
 fn sample_record_carries_the_unmeasured_credit_applied_and_the_status_competing_value() {
-    // PSI holds the feedback gate open, so the value fed to the controller is
-    // `outside - yielding - credit` and the logged credit must be exactly what was subtracted.
     use crate::engine::effect::build_http_status;
     let mut cfg = EngineConfig::new(16, 16_000);
     cfg.feedback = true;
@@ -10257,7 +10022,6 @@ fn sample_record_carries_the_unmeasured_credit_applied_and_the_status_competing_
         "expected periodic sample records, got {samples}"
     );
 
-    // Once the booking ends, samples report no credit.
     finish_task_at(&mut s, &mut seq, 26_000, ConnId(1));
     let effects = feed_machine_sample_psi_at(
         &mut s,
@@ -10285,8 +10049,6 @@ fn sample_record_carries_the_unmeasured_credit_applied_and_the_status_competing_
 
 #[test]
 fn group_mode_starts_tasks_of_one_run_in_arrival_order() {
-    // A short task that arrived first in a run starts before a longer task from the same run
-    // that arrived after it, once the blocker frees the pool.
     let mut cfg = EngineConfig::new(2, 8_000);
     cfg.sched = SchedMode::Group;
     cfg.reserve = 0;
@@ -10409,7 +10171,6 @@ fn a_running_tasks_kill_handle_is_acknowledged_and_any_other_is_refused_and_clos
         want_frame(2, 2, PriorityClass::Gate, None),
     );
     assert!(task_granted(&granted, ConnId(1)));
-    // A task still queued behind it has no slice yet.
     let queued = request(
         &mut s,
         &mut seq,
@@ -10423,7 +10184,6 @@ fn a_running_tasks_kill_handle_is_acknowledged_and_any_other_is_refused_and_clos
     assert_eq!(kill_handle_reply(&eff, ConnId(2)), Some(false));
     assert!(eff.contains(&Effect::DropKillHandle { conn: ConnId(2) }));
 
-    // A descriptor the edge refused is refused here too; nothing was kept to close.
     let eff = kill_handle(&mut s, &mut seq, ConnId(1), None);
     assert_eq!(kill_handle_reply(&eff, ConnId(1)), Some(false));
     assert!(
@@ -10438,7 +10198,15 @@ fn a_running_tasks_kill_handle_is_acknowledged_and_any_other_is_refused_and_clos
             .any(|e| matches!(e, Effect::DropKillHandle { .. }))
     );
 
-    // Sampling reads the validated slice, not one built from a uid.
+    let eff = kill_handle(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        Some("/sys/fs/cgroup/other.slice"),
+    );
+    assert_eq!(kill_handle_reply(&eff, ConnId(1)), Some(false));
+    assert!(eff.contains(&Effect::DropKillHandle { conn: ConnId(1) }));
+
     let tick = send(&mut s, &mut seq, WireKind::Tick);
     let cgroups = tick.iter().find_map(|e| match e {
         Effect::SampleMachine { task_cgroups, .. } => Some(task_cgroups.clone()),
@@ -10460,7 +10228,6 @@ fn a_running_tasks_kill_handle_is_acknowledged_and_any_other_is_refused_and_clos
 
 #[test]
 fn closing_a_task_with_a_kill_handle_kills_its_slice_and_holds_capacity_until_it_is_empty() {
-    // Clean (DONE first, leftover containers) and unclean closes alike.
     for done_first in [true, false] {
         let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
         let mut seq = 0;
@@ -10514,7 +10281,6 @@ fn closing_a_task_with_a_kill_handle_kills_its_slice_and_holds_capacity_until_it
         assert_eq!(kills.len(), 1, "done_first={done_first}: {closed:?}");
         let (op, target, conn) = kills[0];
         assert_eq!(conn, ConnId(1));
-        // The slice kill replaces the process-group kill.
         assert!(
             !closed.iter().any(|e| matches!(e, Effect::Kill { .. })),
             "done_first={done_first}: {closed:?}"
@@ -10676,7 +10442,6 @@ fn swap_telemetry_flows_to_samples_and_status_without_affecting_pressure_or_sche
             .expect("expected emitted sample record")
     };
 
-    // 1. Startup sample: swap_used_bytes present, rates omitted (never null or fake 0.0).
     let startup_effects = push_sample(&mut state, &mut seq, 1_000, Some(536_870_912), None, None);
     let sample_1 = sample_record_json(&startup_effects);
     let snap_1 =
@@ -10689,7 +10454,6 @@ fn swap_telemetry_flows_to_samples_and_status_without_affecting_pressure_or_sche
         assert!(view.get("swap_out_bytes_per_sec").is_none(), "{view}");
     }
 
-    // 2. Heavy swap usage and I/O rates flow through without tripping backstop or blocking grants.
     let active_effects = push_sample(
         &mut state,
         &mut seq,
@@ -10721,7 +10485,6 @@ fn swap_telemetry_flows_to_samples_and_status_without_affecting_pressure_or_sche
         "swap telemetry must never block scheduling or alter pressure backstop"
     );
 
-    // 3. Unavailable / non-finite / negative swap values clear previous state and omit all keys.
     let cleared_effects = push_sample(
         &mut state,
         &mut seq,
@@ -10752,7 +10515,6 @@ fn docker_build(mem_mb: usize, max_running: usize) -> crate::engine::types::Shar
     }
 }
 
-/// A 1-CPU task booking `mem_fixed` MB that joins `share`.
 fn member(share: &str, mem_fixed: usize) -> ClientFrame {
     let mut f = want_frame_mem(1, 1, PriorityClass::Gate, mem_fixed);
     if let ClientFrame::Want(w) = &mut f {
@@ -10761,7 +10523,6 @@ fn member(share: &str, mem_fixed: usize) -> ClientFrame {
     f
 }
 
-/// Ends `conn`'s task cleanly: DONE, then close.
 fn finish(s: &mut EngineState, seq: &mut u64, conn: ConnId) -> Vec<Effect> {
     let frame = ClientFrame::Done;
     send(s, seq, WireKind::Frame { conn, frame });
@@ -10786,7 +10547,6 @@ fn a_share_books_its_memory_once_and_real_use_inside_it_is_not_counted_again() {
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
-        // Members book only their own client beside the share.
         for conn in [ConnId(1), ConnId(2)] {
             let e = request(&mut s, &mut seq, conn, None, member("docker-build", 200));
             assert_eq!(granted_conns(&e), vec![conn], "{sched:?}");
@@ -10799,8 +10559,6 @@ fn a_share_books_its_memory_once_and_real_use_inside_it_is_not_counted_again() {
             want_frame_mem(1, 1, PriorityClass::Gate, 5_000),
         );
         assert_eq!(granted_conns(&e), vec![ConnId(3)], "{sched:?}");
-        // The share holds its memory whether or not the builds use it: 16000 + 400 + 5000 + 5000
-        // is past the 24000 MB budget, though the machine reports all of it available.
         let e = request(
             &mut s,
             &mut seq,
@@ -10810,9 +10568,6 @@ fn a_share_books_its_memory_once_and_real_use_inside_it_is_not_counted_again() {
         );
         assert!(granted_conns(&e).is_empty(), "{sched:?}: {e:?}");
 
-        // The builds now really use the share's memory, so the machine reports 8000 MB available.
-        // The budget already counted that memory and doesn't count it again: once the 5000 MB
-        // task ends, the waiting 5000 MB task fits under both the budget and available memory.
         sample_mem(&mut s, &mut seq, 8_000, false, vec![]);
         let e = finish(&mut s, &mut seq, ConnId(3));
         assert_eq!(granted_conns(&e), vec![ConnId(4)], "{sched:?}: {e:?}");
@@ -10849,8 +10604,6 @@ fn a_full_share_holds_its_next_member_until_one_ends_without_holding_other_work(
             Some(BlockReason::Share)
         );
 
-        // Work behind the held members runs: a task outside any share, and one naming a share
-        // this server doesn't have, which is an ordinary task.
         let e = request(
             &mut s,
             &mut seq,
@@ -10862,7 +10615,6 @@ fn a_full_share_holds_its_next_member_until_one_ends_without_holding_other_work(
         let e = request(&mut s, &mut seq, ConnId(6), None, member("unknown", 200));
         assert_eq!(granted_conns(&e), vec![ConnId(6)], "{sched:?}");
 
-        // Status names the share its running members joined, and none for the unknown one.
         let snap = crate::engine::effect::build_snapshot(
             &s.world,
             &crate::engine::schedule::SchedulePlan::default(),
@@ -10872,7 +10624,6 @@ fn a_full_share_holds_its_next_member_until_one_ends_without_holding_other_work(
             .collect();
         assert_eq!(named, ["docker-build"; 2], "{sched:?}");
 
-        // So does each task's event.
         let share_name = |e: &[Effect]| {
             e.iter()
                 .find_map(|ef| match ef {
@@ -10887,7 +10638,6 @@ fn a_full_share_holds_its_next_member_until_one_ends_without_holding_other_work(
         let e = finish(&mut s, &mut seq, ConnId(6));
         assert_eq!(share_name(&e), None, "{sched:?}");
 
-        // A freed slot goes to the member that waited longest.
         let e = finish(&mut s, &mut seq, ConnId(1));
         assert_eq!(granted_conns(&e), vec![ConnId(3)], "{sched:?}: {e:?}");
         assert_eq!(share_name(&e).as_deref(), Some("docker-build"), "{sched:?}");

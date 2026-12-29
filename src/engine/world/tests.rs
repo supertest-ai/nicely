@@ -7,21 +7,18 @@ fn ctl_reports_pool_reason_for_nominal_competing_floor_and_band_hold() {
     let mut ctl = Ctl::from_config(&cfg);
     assert_eq!(ctl.classify_reason(8), PoolReason::Nominal);
 
-    // Feed competing load of 3 cores -> target drops to 5 (competing_share).
     for _ in 0..10 {
         let _ = ctl.step(3.0, 8);
     }
     assert!(ctl.target() < 8 && ctl.target() > ctl.floor);
     assert_eq!(ctl.last_reason, PoolReason::CompetingShare);
 
-    // Feed competing load of 10 cores -> hits floor (4).
     for _ in 0..20 {
         let _ = ctl.step(10.0, 8);
     }
     assert_eq!(ctl.target(), ctl.floor);
     assert_eq!(ctl.last_reason, PoolReason::Floor);
 
-    // Single-CPU machine with 1 competing core: binding floor still reports Floor (#45-14).
     let cfg1 = EngineConfig::new(1, 16_000);
     let mut ctl1 = Ctl::from_config(&cfg1);
     for _ in 0..10 {
@@ -118,7 +115,7 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
             wait: WaitSplitMs::default(),
             last_blocked: None,
             past_head: None,
-            legacy_children: BTreeMap::new(),
+            lent_slots_by_lease: BTreeMap::new(),
             local_queue: VecDeque::new(),
             kill_cgroup: None,
             orig_arrival_ms: None,
@@ -127,8 +124,6 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
     let op = w.alloc_op();
     w.pending_ops
         .insert(op, PendingOp::SampleMachine { roots: vec![] });
-    // Sample captures 300 ms in 1 s (total accounted = 400 + 300 = 700 ms).
-    // Uncounted tail = 750 - 700 = 50 ms -> total ours = 350 mc, NOT 300 + 350 = 650 mc!
     let sample = MachineSample {
         dt_ms: 1_000,
         busy_mc: 1_000,
@@ -207,12 +202,10 @@ fn done_immediately_revokes_owner_eligibility_and_pid1_is_matched_by_prockey() {
             task: String::new(),
         },
     );
-    // PID 1 with matching start_time is found!
     assert_eq!(
         w.resolve_owner(None, &[pid1], None),
         Some(OwnerId::Lease(lid))
     );
-    // Recycled PID 1 with different start_time is NOT matched!
     assert_eq!(
         w.resolve_owner(
             None,
@@ -224,7 +217,6 @@ fn done_immediately_revokes_owner_eligibility_and_pid1_is_matched_by_prockey() {
         ),
         None
     );
-    // After DONE (even while socket stays open), PID 1 no longer confers nesting!
     let mut d = WorldDelta::default();
     w.apply_fact(DomainFact::LeaseDone { lease: lid }, &mut d);
     assert_eq!(w.resolve_owner(None, &[pid1], None), None);

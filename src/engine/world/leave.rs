@@ -1,4 +1,3 @@
-//! Settle the result of an attempt to leave.
 use super::*;
 
 impl WorldState {

@@ -1,5 +1,3 @@
-//! Property-based safety invariants (`proptest`) and bounded deterministic progress scenarios
-//! (ADR 0001 §9).
 use std::collections::BTreeMap;
 
 use proptest::prelude::*;
@@ -16,7 +14,6 @@ use crate::engine::world::{ImplicitSlot, LeasePhase, PendingOp, TokenSource};
 use crate::engine::{EngineState, replay, step};
 use crate::pool::{self, ChargeRule, DecideInput, Want};
 
-/// Asserts every step-level safety invariant from ADR 0001 §9 on `state`.
 pub fn assert_safety_invariants(
     state: &EngineState,
     grants_seen: &mut BTreeMap<ConnId, usize>,
@@ -24,7 +21,6 @@ pub fn assert_safety_invariants(
 ) {
     let w = &state.world;
 
-    // 1. Conservation: total root charge <= pool_mc + reserve_mc + debt_mc, and memory <= budget.
     let total_mc = w.total_root_charge_mc();
     let max_allowed_mc = (w.pool_mc().max(0) as u64)
         .saturating_add(w.reserve_mc().max(0) as u64)
@@ -93,8 +89,6 @@ pub fn assert_safety_invariants(
         }
     }
 
-    // 2. Ownership tree integrity: no stranded children, no double-lent implicit slots, no retired
-    //    backing entries.
     for (&lid, l) in &w.leases {
         if let Some(OwnerId::Lease(plid)) = l.owner
             && !l.is_closing()
@@ -128,7 +122,7 @@ pub fn assert_safety_invariants(
             assert!(
                 cl.owner == Some(OwnerId::Lease(lid))
                     && (!cl.is_closing()
-                        || matches!(&cl.phase, LeasePhase::Closing(c) if c.holds_own_implicit)),
+                        || matches!(&cl.phase, LeasePhase::Closing(c) if c.holds_owner_slot)),
                 "lease {lid:?} lends its implicit slot without a live or settling child {child:?}"
             );
             assert!(
@@ -143,7 +137,7 @@ pub fn assert_safety_invariants(
             assert!(
                 cl.owner == Some(OwnerId::Lease(lid))
                     && (!cl.is_closing()
-                        || matches!(&cl.phase, LeasePhase::Closing(c) if c.holds_own_implicit)),
+                        || matches!(&cl.phase, LeasePhase::Closing(c) if c.holds_owner_slot)),
                 "lease {lid:?} lends an explicit token without a live or settling child {ch:?}"
             );
         }
@@ -169,7 +163,6 @@ pub fn assert_safety_invariants(
         }
     }
 
-    // 3. PendingOp accounting targets must never point at retired/missing lease owners.
     for (&op, pending) in &w.pending_ops {
         if let PendingOp::PutTokens {
             source: TokenSource::BorrowedFrom(OwnerId::Lease(plid)),
@@ -185,7 +178,6 @@ pub fn assert_safety_invariants(
         }
     }
 
-    // 4. At-most-once terminal admission/refusal reply per connection across the whole trace.
     for ef in effects {
         if let Effect::Send {
             conn,
@@ -220,8 +212,6 @@ enum Action {
         want: usize,
         class: PriorityClass,
         nest_under_idx: Option<usize>,
-        /// The `nicely run --mem-per-worker` value in MB. The generated lease's `--mem` is half
-        /// this value.
         mem_pw: usize,
     },
     SendDone {
@@ -312,7 +302,6 @@ fn action_strategy() -> impl Strategy<Value = Action> {
     ]
 }
 
-/// 64 cases a run, or `PROPTEST_CASES` (CI sets 200).
 fn cases() -> ProptestConfig {
     let n = std::env::var("PROPTEST_CASES")
         .ok()
@@ -346,7 +335,7 @@ proptest! {
         cfg.alone_grace_s = alone_grace_s;
         cfg.container_vm_probe_enabled = lazy_probe;
         cfg.container_vm_mem_mb = if lazy_probe { None } else { container_vm_mb };
-        cfg.idle_exit_s = 0; // disable idle exit during fuzzing
+        cfg.idle_exit_s = 0;
         let start_wall = 1_700_000_000_000u64;
         let header = ServerStartHeader {
             trace_schema_version: TRACE_SCHEMA_VERSION,
@@ -591,7 +580,6 @@ proptest! {
             }
         }
 
-        // Exact byte-for-byte replay equivalence!
         let (replayed_state, replayed_outputs) = replay(&header, &recorded_packets);
         assert_eq!(replayed_state, state);
         assert_eq!(
@@ -616,9 +604,6 @@ proptest! {
 
 #[test]
 fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_head() {
-    // ADR §3 P1 #3: 3-token parent P lends implicit to C and arms TakeTokens(2, TransferToChild).
-    // Before take settles, a 2-CPU gate queues. On TokensTaken(2), projected subtree total is 3
-    // against target 1, so both taken bytes route to the pool and admit the 2-CPU gate!
     let mut cfg = EngineConfig::new(3, 8_000);
     cfg.sched = SchedMode::Easy;
     cfg.reserve = 0;
@@ -648,7 +633,6 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
         eff
     };
 
-    // P gets 3 tokens (1 implicit + 2 explicit).
     run(
         &mut s,
         WireKind::ConnOpened {
@@ -704,7 +688,6 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
         },
     );
 
-    // C arrives inside P wanting 3 -> borrows P.implicit and arms TakeTokens(2, TransferToChild).
     run(
         &mut s,
         WireKind::ConnOpened {
@@ -760,7 +743,6 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
         },
     );
 
-    // 2-CPU gate task queues while TakeTokens(2) is in flight!
     run(
         &mut s,
         WireKind::ConnOpened {
@@ -816,8 +798,6 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
         }
     )));
 
-    // TakeTokens(2) settles -> queue-first routing sees projected subtree total 3 > target 1,
-    // routes BOTH bytes to the pool, and immediately grants the 2-CPU gate task!
     let e = run(
         &mut s,
         WireKind::TokensTaken {
@@ -847,9 +827,6 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
 
 #[test]
 fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_siblings() {
-    // ADR §3 P1 #2 (rounds 3-5): P(3) lends implicit to C(2) + 1 explicit byte to C.
-    // C lends its implicit to G and funds sibling H from C's explicit byte.
-    // Closing C splices G into P.implicit AND reparents H onto P in one commit!
     let mut cfg = EngineConfig::new(3, 8_000);
     cfg.sched = SchedMode::Easy;
     cfg.reserve = 0;
@@ -887,7 +864,6 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         eff
     };
 
-    // P gets 3 tokens.
     run(
         &mut s,
         WireKind::ConnOpened {
@@ -943,7 +919,6 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         },
     );
 
-    // C wants 2 under P -> borrows P.implicit + transfers 1 explicit byte from P's FIFO.
     run(
         &mut s,
         WireKind::ConnOpened {
@@ -1026,7 +1001,6 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         },
     );
 
-    // G arrives under C -> takes C.implicit.
     run(
         &mut s,
         WireKind::ConnOpened {
@@ -1071,7 +1045,6 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         },
     );
 
-    // Sibling H arrives under C -> funded via FundChildImplicit from C's explicit FIFO byte!
     run(
         &mut s,
         WireKind::ConnOpened {
@@ -1135,7 +1108,6 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         },
     );
 
-    // Close intermediate C -> BOTH G and H reparent onto P in the same commit!
     run(
         &mut s,
         WireKind::Frame {
@@ -1283,8 +1255,6 @@ fn the_granted_width_follows_from_the_record_alone_in_v0_and_v1() {
 
 #[test]
 fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
-    // ADR §2: past_head is retained on a running backfill across temporary displacement by a
-    // higher-class interactive task, and cleared only once the original head leaves the queue.
     let mut cfg = EngineConfig::new(4, 8_000);
     cfg.sched = SchedMode::Easy;
     cfg.reserve = 1;
@@ -1336,7 +1306,6 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
         }))
     };
 
-    // T1 (2 CPUs) runs.
     step(
         &mut s,
         &mk(WireKind::ConnOpened {
@@ -1352,7 +1321,6 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
             frame: w(2, 2, PriorityClass::Gate, 5_000),
         }),
     );
-    // T2 (3 CPUs, Gate) becomes head with 1 spare CPU when T1 ends.
     step(
         &mut s,
         &mk(WireKind::ConnOpened {
@@ -1368,7 +1336,6 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
             frame: w(3, 3, PriorityClass::Gate, 5_000),
         }),
     );
-    // T3 (1 CPU, unknown duration, Gate) backfills into T2's 1 spare -> past_head = Some(Task(2)).
     step(
         &mut s,
         &mk(WireKind::ConnOpened {
@@ -1389,8 +1356,6 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
         Some(QueueId::Task(TaskId(2)))
     );
 
-    // T4 (2 CPUs, Interactive) arrives, temporarily displacing T2 as head (only 1+1=2 CPUs? Wait:
-    // 1 free + 1 reserve = 2 -> T4 fits immediately, or 3 CPUs -> T4 queues ahead of T2!).
     step(
         &mut s,
         &mk(WireKind::ConnOpened {
@@ -1406,20 +1371,17 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
             frame: w(3, 3, PriorityClass::Interactive, 5_000),
         }),
     );
-    // T2 is still queued behind T4 -> T3's past_head MUST remain Some(Task(2))!
     assert_eq!(
         s.world.tasks[&TaskId(3)].past_head,
         Some(QueueId::Task(TaskId(2)))
     );
 
-    // T4 leaves without starting -> T2 is restored as head, and T3's past_head is still intact!
     step(&mut s, &mk(WireKind::ConnClosed { conn: ConnId(4) }));
     assert_eq!(
         s.world.tasks[&TaskId(3)].past_head,
         Some(QueueId::Task(TaskId(2)))
     );
 
-    // T1 ends -> T2 starts -> T3's past_head is cleared!
     step(&mut s, &mk(WireKind::ConnClosed { conn: ConnId(1) }));
     assert!(s.world.tasks[&TaskId(2)].grant.is_some());
     assert_eq!(s.world.tasks[&TaskId(3)].past_head, None);
@@ -1611,11 +1573,6 @@ fn remove_fifo_op(effects: &[Effect], target: LeaseId) -> OpId {
 
 #[test]
 fn closing_spliced_child_lease_is_promoted_when_owning_task_closes() {
-    // Task T1 (4 CPUs) -> Lease L1 (1 token) -> Lease L2 (1 token).
-    // Closing L1 moves L2 directly under T1 with L1's only slot, removing L1 from
-    // T1.legacy_children while L1 still awaits RemoveFifo under T1.
-    // Closing T1 before L1's RemoveFifo settles must promote L1 to a root lease instead of
-    // stranding it under the removed task.
     let mut h = LeaseHarness::new(4);
     let (t1_pk, l1_pk, l2_pk) = (proc_key(101, 1), proc_key(102, 2), proc_key(103, 3));
 
@@ -1623,12 +1580,14 @@ fn closing_spliced_child_lease_is_promoted_when_owning_task_closes() {
     let (l1_conn, l1) = h.open_lease(l1_pk, 1, &[t1_pk]);
     let (l2_conn, l2) = h.open_lease(l2_pk, 1, &[l1_pk]);
 
-    // Close L1 cleanly: L2 moves under T1 and L1 leaves T1.legacy_children while awaiting RemoveFifo.
     let rm1 = h.close_lease_clean(l1_conn, l1);
-    assert!(!h.state.world.tasks[&t1].legacy_children.contains_key(&l1));
+    assert!(
+        !h.state.world.tasks[&t1]
+            .lent_slots_by_lease
+            .contains_key(&l1)
+    );
     assert_eq!(h.state.world.leases[&l2].owner, Some(OwnerId::Task(t1)));
 
-    // T1 disconnects uncleanly before L1's RemoveFifo settles.
     let eff = h.run(WireKind::ConnClosed { conn: t1_conn });
     assert_eq!(h.state.world.leases[&l1].owner, None);
     assert_eq!(h.state.world.leases[&l1].root_charge_mc, 0);
@@ -1647,11 +1606,6 @@ fn closing_spliced_child_lease_is_promoted_when_owning_task_closes() {
 
 #[test]
 fn closing_spliced_child_lease_with_teardown_tokens_is_promoted_when_root_lease_closes_first() {
-    // Root lease P (2 tokens) -> C (2 tokens: 1 implicit slot + 1 FIFO token) -> G (1 token).
-    // Closing C moves G directly under P while C still awaits RemoveFifo with 1 FIFO token
-    // remaining in its FIFO.
-    // When P closes and finalizes before C's RemoveFifo settles, C must be promoted to a root
-    // lease and keep its 1000 mc charge until C's RemoveFifo settles.
     let mut h = LeaseHarness::new(4);
     let (p_pk, c_pk, g_pk) = (proc_key(201, 1), proc_key(202, 2), proc_key(203, 3));
 
@@ -1668,7 +1622,6 @@ fn closing_spliced_child_lease_with_teardown_tokens_is_promoted_when_root_lease_
 
     h.remove_fifo(rm_p, p);
     assert!(!h.state.world.leases.contains_key(&p));
-    // C's 1000 mc must stay charged until C's FIFO is actually removed.
     assert_eq!(h.state.world.total_root_charge_mc(), 2_000);
 
     h.remove_fifo(rm_c, c);
@@ -1678,10 +1631,6 @@ fn closing_spliced_child_lease_with_teardown_tokens_is_promoted_when_root_lease_
 
 #[test]
 fn closing_spliced_child_lease_is_reparented_when_intermediate_lease_closes_first() {
-    // GP (2 tokens) -> P (2 tokens) -> C (2 tokens) -> G (1 token).
-    // Closing C moves G directly under P while C awaits RemoveFifo with 1 FIFO token remaining.
-    // When P then closes and finalizes before C's RemoveFifo settles, C must be reparented onto
-    // GP so settling C's RemoveFifo returns that FIFO token to GP via PutTokens.
     let mut h = LeaseHarness::new(4);
     let (gp_pk, p_pk, c_pk, g_pk) = (
         proc_key(301, 1),
@@ -1703,7 +1652,6 @@ fn closing_spliced_child_lease_is_reparented_when_intermediate_lease_closes_firs
     h.remove_fifo(rm_p, p);
     assert!(!h.state.world.leases.contains_key(&p));
 
-    // Settling C's RemoveFifo must return C's remaining FIFO token to GP (not drop it on missing P).
     let eff = h.remove_fifo(rm_c, c);
     assert!(
         eff.iter().any(|ef| matches!(
@@ -1716,11 +1664,6 @@ fn closing_spliced_child_lease_is_reparented_when_intermediate_lease_closes_firs
 
 #[test]
 fn closing_spliced_child_lease_with_teardown_tokens_reparents_onto_owning_task() {
-    // Task T1 (3 CPUs) -> P (2 tokens) -> C (2 tokens) -> G (1 token).
-    // Closing C moves G directly under P while C awaits RemoveFifo with 1 FIFO token remaining.
-    // When P closes and finalizes before C's RemoveFifo settles, C must be reparented onto T1
-    // with 1 slot in T1.legacy_children, and closing T1 next must promote C to a root lease
-    // with 1000 mc until C's RemoveFifo settles.
     let mut h = LeaseHarness::new(4);
     let (t1_pk, p_pk, c_pk, g_pk) = (
         proc_key(401, 1),
@@ -1737,15 +1680,23 @@ fn closing_spliced_child_lease_with_teardown_tokens_reparents_onto_owning_task()
     let rm_c = h.close_lease_clean(c_conn, c);
     let rm_p = h.close_lease_clean(p_conn, p);
     assert_eq!(h.state.world.leases[&c].owner, Some(OwnerId::Task(t1)));
-    assert_eq!(h.state.world.tasks[&t1].legacy_children.get(&c), Some(&1));
+    assert_eq!(
+        h.state.world.tasks[&t1].lent_slots_by_lease.get(&c),
+        Some(&1)
+    );
     assert_eq!(h.state.world.leases[&g].owner, Some(OwnerId::Task(t1)));
-    assert_eq!(h.state.world.tasks[&t1].legacy_children.get(&g), Some(&1));
+    assert_eq!(
+        h.state.world.tasks[&t1].lent_slots_by_lease.get(&g),
+        Some(&1)
+    );
 
     h.remove_fifo(rm_p, p);
     assert!(!h.state.world.leases.contains_key(&p));
-    assert_eq!(h.state.world.tasks[&t1].legacy_children.get(&c), Some(&1));
+    assert_eq!(
+        h.state.world.tasks[&t1].lent_slots_by_lease.get(&c),
+        Some(&1)
+    );
 
-    // Close T1 cleanly before C's RemoveFifo settles -> C promotes to root with 1000 mc.
     h.close_task_clean(t1_conn);
     assert_eq!(h.state.world.leases[&c].owner, None);
     assert_eq!(h.state.world.leases[&c].root_charge_mc, 1_000);
@@ -1849,9 +1800,6 @@ proptest! {
 
         let sched = [SchedMode::Easy, SchedMode::Group][sched_idx];
         let horizon = OVERRUN_SHADOW_HORIZON_MS;
-        // When `head_needs_both` is false, give F the same width as O so neither O nor F
-        // leaves spare/unused CPUs: every backfill admitted must come strictly from on-time
-        // backfill.
         let future_cpus = opt_future_cpus.map_or(0, |fc| {
             if head_needs_both {
                 fc
@@ -1874,7 +1822,6 @@ proptest! {
         let t_future_end = overrun_est_ms + future_rem_ms;
         let probe_est = (horizon / 10).max(1);
 
-        // Event order at equal timestamps: 0 = Complete, 1 = ArriveHead, 2 = ArriveProbe, 3 = ArriveCand.
         #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
         enum Ev {
             Complete(u64),
@@ -1914,7 +1861,6 @@ proptest! {
             let head_conn = 3u64;
             let probe_conn = 4u64;
 
-            // Start overrunning task O at t = 0.
             push(&mut state, 0, WireKind::ConnOpened { conn: ConnId(1), peer: None, user: None });
             let e_o = push(
                 &mut state,
@@ -1930,7 +1876,6 @@ proptest! {
             )));
             pq.push(Reverse((t_overrun_end, 0, Ev::Complete(1))));
 
-            // Optional concurrent non-overrun task F starting at t = 0.
             if future_cpus > 0 {
                 push(&mut state, 0, WireKind::ConnOpened { conn: ConnId(2), peer: None, user: None });
                 let e_f = push(
@@ -1948,7 +1893,6 @@ proptest! {
                 pq.push(Reverse((t_future_end, 0, Ev::Complete(2))));
             }
 
-            // Head arrives right when O hits overrun.
             pq.push(Reverse((overrun_est_ms, 1, Ev::ArriveHead)));
 
             if include_cands {
@@ -2055,8 +1999,6 @@ proptest! {
         let (head_no_bf, _) = run_sim(false);
         let (head_with_bf, probe_start) = run_sim(true);
 
-        // Invariant 1: backfill admitted under the overrun rule never delays the head by more
-        // than the horizon bound.
         prop_assert!(
             head_with_bf <= head_no_bf.saturating_add(horizon),
             "{:?}: head delayed by {} ms > bound {} ms (no_bf={}, with_bf={})",
@@ -2067,8 +2009,6 @@ proptest! {
             head_with_bf
         );
 
-        // Invariant 1b: when a known soon-finishing task F alone frees enough room for H before
-        // the overrun horizon, backfill must not delay H past F's known completion.
         if opt_future_cpus.is_some()
             && !head_needs_both
             && !mem_blocked
@@ -2084,8 +2024,6 @@ proptest! {
             );
         }
 
-        // Invariant 2: when capacity exists behind an overrunning task (no shorter known blocker),
-        // a short task within the bound starts immediately rather than waiting unboundedly for O.
         if opt_future_cpus.is_none() {
             prop_assert_eq!(
                 probe_start,
@@ -2116,9 +2054,7 @@ proptest! {
         let sched = [SchedMode::Easy, SchedMode::Group][sched_idx];
         let horizon = OVERRUN_SHADOW_HORIZON_MS;
         let pool = o1_cpus + o2_cpus + free_cpus;
-        // O1 sorts first when o1_est <= o2_est (tie-broken by id 1 < 2), else O2 sorts first.
         let first_cpus = if o1_est <= o2_est { o1_cpus } else { o2_cpus };
-        // Head needs free_cpus + first_cpus so the first overrun task alone fits it with 0 spare.
         let head_cpus = first_cpus + free_cpus;
         let cand_cpus = cand_cpus_raw.min(free_cpus);
 
@@ -2213,9 +2149,6 @@ proptest! {
 
 #[test]
 fn a_sliced_tasks_slots_lent_to_its_leases_stay_held_until_its_slice_is_empty() {
-    // T1 (3 CPUs) lends 2 to lease L, run inside T1's slice. T1's wrapper dies: L dies in the
-    // slice kill and settles first, but the slice may still hold processes until it reports
-    // empty, so none of T1's 3 CPUs may go before then (ADR 0002 §4).
     let mut h = LeaseHarness::new(4);
     let (t1_pk, l_pk) = (proc_key(501, 1), proc_key(502, 2));
     let (t1_conn, t1) = h.open_task(t1_pk, 3, 3);
@@ -2238,7 +2171,6 @@ fn a_sliced_tasks_slots_lent_to_its_leases_stay_held_until_its_slice_is_empty() 
             _ => None,
         })
         .expect("a slice kill");
-    // Everything but the slice kill settles: the lease's kill, its FIFO, its tokens.
     let mut effects = closed;
     effects.extend(h.run(WireKind::ConnClosed { conn: l_conn }));
     while !effects.is_empty() {

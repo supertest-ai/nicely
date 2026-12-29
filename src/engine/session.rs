@@ -1,6 +1,3 @@
-//! Layer 1 — Session & Frame projection.
-//! Converts raw Layer 0 `WirePacket`s into strongly typed `DomainFact`s.
-//! Role binding happens once per connection; cross-role frames cannot reach Layer 2.
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +8,6 @@ use crate::engine::wire::{
     WirePacket,
 };
 
-/// Connection role fixed by the first role-binding frame on a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnRole {
     Unbound,
@@ -30,7 +26,6 @@ pub struct ConnEntry {
     pub user: Option<UserId>,
 }
 
-/// Layer 1 carried state: active connections and monotonic entity ID allocators.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionState {
     pub conns: BTreeMap<ConnId, ConnEntry>,
@@ -51,8 +46,6 @@ impl SessionState {
         }
     }
 
-    /// Number of open connections that keep the server from idle-exiting.
-    /// Watchers (`WATCH`) and `SHUTDOWN_IF_IDLE` requesters are exempt (v0.5.0 contract).
     pub fn non_exempt_count(&self) -> usize {
         self.conns
             .values()
@@ -66,8 +59,6 @@ impl SessionState {
     }
 }
 
-/// Strongly typed domain facts emitted by Layer 1 and consumed by Layer 2 (`WorldState`).
-/// Never re-queued onto the outer FIFO.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DomainFact {
     TaskArrived {
@@ -101,15 +92,12 @@ pub enum DomainFact {
         task: TaskId,
         mb: u64,
     },
-    /// Task containers were measured through rootful Docker's root-level slice.
     TaskRootfulTwin {
         task: TaskId,
     },
-    /// Task containers in rootful Docker's root-level slice were still running at command exit.
     TaskContainerLeftRunning {
         task: TaskId,
     },
-    /// Wrapper terminated a stopped child (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`).
     TaskStopped {
         task: TaskId,
         sig: String,
@@ -162,10 +150,9 @@ pub enum DomainFact {
     StatusRequested {
         conn: ConnId,
     },
-    /// `SHUTDOWN_IF_IDLE`, or `RETIRE_WHEN_IDLE` when `when_idle`.
-    ShutdownIfIdleRequested {
+    LeaveRequested {
         conn: ConnId,
-        when_idle: bool,
+        retire: bool,
     },
     ProtocolError {
         conn: ConnId,
@@ -206,7 +193,6 @@ pub enum DomainFact {
         target: OwnerId,
         killed: bool,
     },
-    /// A `KILL_HANDLE` frame, on a task's connection (`task`) or any other (`None`: refused).
     KillHandle {
         conn: ConnId,
         task: Option<TaskId>,
@@ -224,19 +210,19 @@ pub enum DomainFact {
     },
 }
 
-/// Projects one Layer 0 `WirePacket` through Layer 1 (`SessionState`) into 0..N `DomainFact`s.
-/// `SHUTDOWN_IF_IDLE`, or `RETIRE_WHEN_IDLE` when `when_idle`, on a connection that has said
-/// nothing else yet: it becomes a requester, which doesn't keep an idle server up.
 fn leave_requested(
     entry: &mut ConnEntry,
     conn: ConnId,
-    when_idle: bool,
+    retire_when_idle: bool,
     rejected_frames: &mut u64,
     out: &mut Vec<DomainFact>,
 ) {
     if entry.role == ConnRole::Unbound {
         entry.role = ConnRole::ShutdownIfIdle;
-        out.push(DomainFact::ShutdownIfIdleRequested { conn, when_idle });
+        out.push(DomainFact::LeaveRequested {
+            conn,
+            retire: retire_when_idle,
+        });
     } else {
         *rejected_frames += 1;
     }
@@ -282,7 +268,6 @@ pub fn project_wire(
                 return out;
             };
             match frame {
-                // Role-neutral frames (CONTRIBUTING.md + tests/lifecycle.rs:366).
                 ClientFrame::Unknown => {}
                 ClientFrame::Nested { record } => {
                     out.push(DomainFact::NestedReported {
@@ -319,7 +304,6 @@ pub fn project_wire(
                         message: "bad request".into(),
                     });
                 }
-                // Role-binding frames: valid only while Unbound.
                 ClientFrame::Want(want) => {
                     if entry.role == ConnRole::Unbound {
                         let task = TaskId(sessions.next_task_id);
@@ -377,11 +361,10 @@ pub fn project_wire(
                     }
                 }
                 ClientFrame::ShutdownIfIdle | ClientFrame::RetireWhenIdle => {
-                    let when_idle = matches!(frame, ClientFrame::RetireWhenIdle);
+                    let retire_when_idle = matches!(frame, ClientFrame::RetireWhenIdle);
                     let rejected = &mut sessions.rejected_frames;
-                    leave_requested(entry, *conn, when_idle, rejected, &mut out);
+                    leave_requested(entry, *conn, retire_when_idle, rejected, &mut out);
                 }
-                // Role-specific frames: strictly typed by connection role.
                 ClientFrame::Pgid {
                     pgid,
                     leader_start_time,
