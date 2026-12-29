@@ -275,16 +275,16 @@ fn max_workers_for_vm(inp: &DecideInput) -> Option<usize> {
 pub fn fifo_clamped(inp: &DecideInput) -> Option<(Grant, usize, CapReason, usize)> {
     let w = &inp.want;
     let pool_plus_credit = inp.pool.saturating_add(inp.credit);
-    let declared = mem_cpus(w, PolicyBounds::Fifo, inp.nominal, inp.credit, 1);
-    let raw_host_mem = host_mem_for(inp, declared);
+    let min_mem_cpus = mem_cpus(w, PolicyBounds::Fifo, inp.nominal, inp.credit, 1);
+    let raw_host_mem = host_mem_for(inp, min_mem_cpus);
     let over_pool = w.cpu_min > pool_plus_credit;
     let over_mem = raw_host_mem > inp.mem_budget_mb;
     if !over_pool && !over_mem {
         return None;
     }
-    let (grant_mem, cmem_host_mb) = split_host_mem(inp, declared);
+    let (grant_mem, cmem_host_mb) = split_host_mem(inp, min_mem_cpus);
     let grant = Grant {
-        cpus: declared.min(pool_plus_credit).max(1),
+        cpus: min_mem_cpus.min(pool_plus_credit).max(1),
         mem: grant_mem,
     };
     let reason = if over_pool {

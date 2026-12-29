@@ -76,7 +76,7 @@ def compare(what, base, now):
 
 
 def big_files():
-    sizes, test_files = {}, set()
+    sizes, test_paths = {}, set()
     for d, _, names in os.walk(os.path.join(ROOT, "src")):
         for f in names:
             if f.endswith(".rs"):
@@ -85,11 +85,11 @@ def big_files():
                 with open(p, encoding="utf-8") as fh:
                     sizes[rel], mods = count(fh.read())
                 here = os.path.dirname(rel) if f in ("main.rs", "mod.rs") else rel[:-3]
-                test_files |= {os.path.join(here, m if m.endswith(".rs") else m + ".rs") for m in mods}
-                test_files |= {os.path.join(here, m) + os.sep for m in mods}
+                test_paths |= {os.path.join(here, m if m.endswith(".rs") else m + ".rs") for m in mods}
+                test_paths |= {os.path.join(here, m) + os.sep for m in mods}
     return {
         f: [n] for f, n in sizes.items()
-        if n > FILE_LIMIT and f not in test_files and not any(f.startswith(t) for t in test_files)
+        if n > FILE_LIMIT and f not in test_paths and not any(f.startswith(t) for t in test_paths)
     }
 
 

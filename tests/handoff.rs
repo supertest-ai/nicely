@@ -66,7 +66,7 @@ impl Env {
         serde_json::from_str(&fs::read_to_string(self.dir.join("s.identity.json")).ok()?).ok()
     }
 
-    fn pretend_dropping_exe_inode(&self, field: &str, value: &str) {
+    fn set_identity_field_dropping_exe_inode(&self, field: &str, value: &str) {
         let mut id = self.identity().unwrap();
         id[field] = value.into();
         let id = id.as_object_mut().unwrap();
@@ -79,7 +79,7 @@ impl Env {
         .unwrap();
     }
 
-    fn pretend_keeping_exe_inode(&self, field: &str, value: serde_json::Value) {
+    fn set_identity_field_keeping_exe_inode(&self, field: &str, value: serde_json::Value) {
         let mut id = self.identity().unwrap();
         id[field] = value;
         fs::write(self.dir.join("s.identity.json"), id.to_string()).unwrap();
@@ -299,7 +299,7 @@ fn a_wrapper_already_handed_off_never_hands_off_again() {
     let mut e = Env::new("loop");
     let other = e.other.clone();
     e.serve(&other);
-    e.pretend_dropping_exe_inode("exe", "/nonexistent/nicely");
+    e.set_identity_field_dropping_exe_inode("exe", "/nonexistent/nicely");
     let out = show(&e, Path::new(NICELY))
         .env("NICELY_HANDOFF", "1")
         .output()
@@ -393,18 +393,18 @@ fn nicely_run_leaves_no_marker_for_a_server_binary_whose_run_predates_handing_of
     e.serve(&other);
     let fake = e.dir.join("other/fake");
     script(&fake, "#!/bin/sh\necho \"${NICELY_HANDOFF-unset}\"\n");
-    e.pretend_dropping_exe_inode("exe", &fake.display().to_string());
+    e.set_identity_field_dropping_exe_inode("exe", &fake.display().to_string());
     let run = || {
         ok(&e
             .nicely(Path::new(NICELY), &["run", "--", "true"])
             .output()
             .unwrap())
     };
-    e.pretend_dropping_exe_inode("version", "99.0.0");
+    e.set_identity_field_dropping_exe_inode("version", "99.0.0");
     assert_eq!(run(), "99.0.0");
-    e.pretend_dropping_exe_inode("version", "0.1.0");
+    e.set_identity_field_dropping_exe_inode("version", "0.1.0");
     assert_eq!(run(), "unset");
-    e.pretend_dropping_exe_inode("version", "0.10.1");
+    e.set_identity_field_dropping_exe_inode("version", "0.10.1");
     assert_eq!(run(), "unset");
 }
 
@@ -422,7 +422,7 @@ fn an_unusable_server_binary_fails_closed_naming_it_for_a_wrapper_run_and_status
         ("missing", missing.to_string()),
     ] {
         if binary == "missing" {
-            e.pretend_dropping_exe_inode("exe", missing);
+            e.set_identity_field_dropping_exe_inode("exe", missing);
             let out = ok(&e
                 .nicely(Path::new(NICELY), &["status", "--json"])
                 .env("NICELY_HANDOFF", "1")
@@ -430,7 +430,7 @@ fn an_unusable_server_binary_fails_closed_naming_it_for_a_wrapper_run_and_status
                 .unwrap());
             assert!(out.contains("\"schema\""), "{binary}: {out}");
         } else {
-            e.pretend_keeping_exe_inode("exe", exe.clone().into());
+            e.set_identity_field_keeping_exe_inode("exe", exe.clone().into());
         }
         for (cmd, args) in [
             ("wrapper", &["--", "touch", "ran"][..]),
@@ -462,7 +462,7 @@ fn a_newer_wrapper_replaces_an_idle_older_server() {
     let mut e = Env::new("idle");
     let other = e.other.clone();
     e.serve(&other);
-    e.pretend_dropping_exe_inode("version", "0.2.0");
+    e.set_identity_field_dropping_exe_inode("version", "0.2.0");
     let old = e.server.take().unwrap();
     let old_pid = old.id() as i32;
     std::thread::spawn(move || {
@@ -500,7 +500,7 @@ fn a_busy_older_server_is_handed_off_to_not_restarted() {
         .spawn()
         .unwrap();
     until("the holder runs", || e.dir.join("running").exists());
-    e.pretend_dropping_exe_inode("version", "0.2.0");
+    e.set_identity_field_dropping_exe_inode("version", "0.2.0");
     let pid = e.server_pid();
 
     let raw = show(&e, Path::new(NICELY)).output().unwrap();
@@ -562,7 +562,7 @@ fn status_and_top_handoff_respect_version_and_protocol() {
         &fake,
         "#!/bin/sh\nprintf 'server binary:'; printf ' %s' \"$@\" \"${NICELY_HANDOFF-unset}\"; echo\n",
     );
-    e.pretend_dropping_exe_inode("exe", &fake.display().to_string());
+    e.set_identity_field_dropping_exe_inode("exe", &fake.display().to_string());
     let version = e.identity().unwrap()["version"]
         .as_str()
         .unwrap()
@@ -576,7 +576,7 @@ fn status_and_top_handoff_respect_version_and_protocol() {
         assert_eq!(out, format!("server binary: {} {version}", args.join(" ")));
     }
 
-    e.pretend_dropping_exe_inode("version", "0.7.0");
+    e.set_identity_field_dropping_exe_inode("version", "0.7.0");
     let out = ok(&e
         .nicely(Path::new(NICELY), &["top"])
         .env("NICELY_TEST_TOP", "120x24")
@@ -591,7 +591,7 @@ fn status_and_top_handoff_respect_version_and_protocol() {
         "title bar should surface older server version:\n{out}"
     );
 
-    e.pretend_dropping_exe_inode("version", "99.0.0");
+    e.set_identity_field_dropping_exe_inode("version", "99.0.0");
     let out = ok(&e.nicely(Path::new(NICELY), &["top"]).output().unwrap());
     assert_eq!(out, "server binary: top 99.0.0");
 
@@ -608,7 +608,7 @@ fn status_and_top_handoff_respect_version_and_protocol() {
         "title bar should show server version:\n{once_newer}"
     );
 
-    e.pretend_keeping_exe_inode("protocol", serde_json::json!(99));
+    e.set_identity_field_keeping_exe_inode("protocol", serde_json::json!(99));
     let mismatch = e
         .nicely(Path::new(NICELY), &["top", "--once"])
         .output()
@@ -765,7 +765,7 @@ fn install_spy_returning_log(e: &Env) -> PathBuf {
             handoff_log.display()
         ),
     );
-    e.pretend_dropping_exe_inode("exe", &spy.display().to_string());
+    e.set_identity_field_dropping_exe_inode("exe", &spy.display().to_string());
     handoff_log
 }
 

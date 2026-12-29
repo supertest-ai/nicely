@@ -1127,9 +1127,10 @@ mod tests {
         let t0 = 4_000 * MINUTE_MS;
         let mut fold = FoldState::unbounded();
         fold.fold_record(&EventRecord::Sample(base_sample(t0, 1)));
+        let no_arrival_ms = 0;
         let mut legacy = base_task(
             t0 + 50_000,
-            0,
+            no_arrival_ms,
             t0 + 40_000,
             10_000,
             2_048,

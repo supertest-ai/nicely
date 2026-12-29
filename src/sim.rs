@@ -99,7 +99,7 @@ impl Model {
         }
     }
 
-    fn peak(self, w: usize) -> f64 {
+    fn peak_cores(self, w: usize) -> f64 {
         let (wall, cpu, _) = self.at(w);
         match self {
             Model::Amdahl(_, work) if work / w as f64 >= 1.0 => w as f64,
@@ -280,7 +280,7 @@ fn scenario_fed(
                 killed: false,
                 dur_ms: (wall * 1000.0) as u64,
                 cpu_ms: Some((cpu * 1000.0) as u64),
-                peak_mc: Some((spec.model.peak(g.cpus) * 1000.0) as u64),
+                peak_mc: Some((spec.model.peak_cores(g.cpus) * 1000.0) as u64),
                 ..Default::default()
             });
             let h = hist.get_mut(spec.name).unwrap();
@@ -771,7 +771,7 @@ fn widths_over_runs(runs: &[(Model, bool)]) -> Vec<usize> {
                 killed: false,
                 dur_ms: (wall * 1000.0) as u64,
                 cpu_ms: Some((cpu * 1000.0) as u64),
-                peak_mc: Some((model.peak(w) * 1000.0) as u64),
+                peak_mc: Some((model.peak_cores(w) * 1000.0) as u64),
                 ..Default::default()
             });
             let h = hist.get_mut("suite").unwrap();
