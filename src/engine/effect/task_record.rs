@@ -209,9 +209,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         width: t.grant.map(|g| g.cpus),
         mem_mb: t.grant.map(|g| g.mem),
         mem_cap_bound: t.grant.is_some_and(|g| {
-            let mem_cpus = ctx.map_or(g.cpus, |c| {
-                crate::pool::mem_sizing_cpus_for(&c.decision, g.cpus)
-            });
+            let mem_cpus = ctx.map_or(g.cpus, |c| crate::pool::mem_cpus_for(&c.decision, g.cpus));
             crate::pool::mem_cap_bound(&t.want.want, mem_cpus)
         }),
         backfill: ctx.is_some_and(|c| c.backfill),

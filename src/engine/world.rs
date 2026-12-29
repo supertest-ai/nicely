@@ -1891,7 +1891,7 @@ impl WorldState {
                 } else {
                     0
                 };
-                let mem_cpus = crate::pool::mem_sizing_cpus(
+                let mem_cpus = crate::pool::mem_cpus(
                     &t.want.want,
                     policy,
                     self.config.cpus_nominal,
