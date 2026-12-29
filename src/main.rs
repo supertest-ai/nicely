@@ -472,6 +472,26 @@ fn usage() -> ! {
 }
 
 /// `r`'s value, or exits `64` with `nicely serve`'s error.
+/// The cgroup v2 ancestor capping this server's memory, its limit (MB), and the memory available
+/// under it, from `host_avail_mb` (MB).
+fn mem_ceiling(
+    host_avail_mb: usize,
+) -> (Option<runtime::sampler::MemCeiling>, Option<usize>, usize) {
+    if let Some(limit_mb) = runtime::sampler::fixed_mem_ceiling() {
+        return (None, Some(limit_mb), host_avail_mb.min(limit_mb));
+    }
+    match runtime::sampler::discover_mem_ceiling() {
+        Some((ceiling, discovered_limit_mb)) => {
+            let sample = runtime::sampler::sample_mem_ceiling(&ceiling.dir);
+            let (avail_mb, sampled_limit_mb) =
+                runtime::sampler::effective_mem_mb(host_avail_mb, sample);
+            let limit_mb = sampled_limit_mb.unwrap_or(discovered_limit_mb);
+            (Some(ceiling), Some(limit_mb), avail_mb)
+        }
+        None => (None, None, host_avail_mb),
+    }
+}
+
 fn serve_or_exit<T>(r: Result<T, String>) -> T {
     r.unwrap_or_else(|e| {
         eprintln!("nicely serve: {e}");
@@ -564,21 +584,7 @@ fn main() {
                 usage()
             }
             let (phys_mb, host_avail_mb) = mem_mb();
-            let (ceiling, ceiling_limit_mb, avail_mb) =
-                if let Some(limit_mb) = runtime::sampler::fixed_mem_ceiling() {
-                    (None, Some(limit_mb), host_avail_mb.min(limit_mb))
-                } else {
-                    match runtime::sampler::discover_mem_ceiling() {
-                        Some((ceiling, discovered_limit_mb)) => {
-                            let sample = runtime::sampler::sample_mem_ceiling(&ceiling.dir);
-                            let (avail_mb, sampled_limit_mb) =
-                                runtime::sampler::effective_mem_mb(host_avail_mb, sample);
-                            let limit_mb = sampled_limit_mb.unwrap_or(discovered_limit_mb);
-                            (Some(ceiling), Some(limit_mb), avail_mb)
-                        }
-                        None => (None, None, host_avail_mb),
-                    }
-                };
+            let (ceiling, ceiling_limit_mb, avail_mb) = mem_ceiling(host_avail_mb);
             let container_vm = runtime::sampler::ContainerVmProbe::configured();
             let mem_budget = engine::types::default_mem_budget_mb(
                 phys_mb,

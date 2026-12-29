@@ -718,6 +718,7 @@ fn parse_want(
     let mut container_mem_mb = 0usize;
     let mut container_mem_per_worker_mb = 0usize;
     let mut unmeasured = false;
+    let mut share = None;
     let mut unscoped = false;
     let mut arrived_ms = None;
 
@@ -741,6 +742,7 @@ fn parse_want(
             "cmem" => container_mem_mb = v.parse().unwrap_or(0),
             "cmem_pw" => container_mem_per_worker_mb = v.parse().unwrap_or(0),
             "unmeasured" => unmeasured = v == "1",
+            "share" => share = Some(dec_wire(v)),
             "unscoped" => unscoped = v == "1",
             "arrived_ms" => arrived_ms = v.parse().ok(),
             _ => {}
@@ -748,16 +750,8 @@ fn parse_want(
     }
 
     let docker_declared = rest.iter().copied().find_map(parse_docker_key);
-    let share = rest
-        .iter()
-        .find_map(|f| f.strip_prefix("share="))
-        .map(dec_wire);
-    let raw_proto = rest.iter().find_map(|f| f.strip_prefix("proto="));
-    let proto = raw_proto.map_or(Some(1), |v| v.parse::<u32>().ok());
-    if proto != Some(expected_proto) {
-        return ClientFrame::ProtocolMismatch {
-            client_proto: raw_proto.unwrap_or("?").to_string(),
-        };
+    if let Some(mismatch) = want_proto_mismatch(rest, expected_proto) {
+        return mismatch;
     }
 
     match (
@@ -806,6 +800,15 @@ fn parse_want(
         }
         _ => ClientFrame::BadRequest,
     }
+}
+
+/// The mismatch a `WANT` reports when its `proto=` (`1` when absent) isn't the server's.
+fn want_proto_mismatch(rest: &[&str], expected_proto: u32) -> Option<ClientFrame> {
+    let raw_proto = rest.iter().find_map(|f| f.strip_prefix("proto="));
+    let proto = raw_proto.map_or(Some(1), |v| v.parse::<u32>().ok());
+    (proto != Some(expected_proto)).then(|| ClientFrame::ProtocolMismatch {
+        client_proto: raw_proto.unwrap_or("?").to_string(),
+    })
 }
 
 /// `docker=F,P`: the container memory floors a `--docker` task declared.

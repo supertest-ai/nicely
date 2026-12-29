@@ -1732,7 +1732,7 @@ fn docker_task_counts_only_its_label_and_learns_the_next_container_booking() {
     let docker = write_fake_docker(dir.path(), "#!/bin/sh\necho '4294967296 linux'\n");
     let e = Env::new_with_env(
         "engine",
-        &["--pool", "4", "--reserve", "0"],
+        &["--pool", "4", "--reserve", "0", "--share", "builds:64M:1"],
         &[("NICELY_TEST_DOCKER", docker.to_str().unwrap())],
     );
     let socket = e.dir.join("engine");
@@ -1742,6 +1742,8 @@ fn docker_task_counts_only_its_label_and_learns_the_next_container_booking() {
         let mut child = e
             .nicely(&[
                 "--docker",
+                "--share",
+                "builds",
                 "--container-mem",
                 "100M",
                 "--mem",
