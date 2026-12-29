@@ -1600,7 +1600,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_nested_record_keeps_valid_task_id_and_strips_invalid_ones() {
+    fn normalize_nested_record_keeps_a_valid_task_id_and_strips_invalid_ones_and_a_reported_uid() {
         let valid = normalize_nested_record(
             1_700_000_000_000,
             None,
@@ -1608,7 +1608,8 @@ mod tests {
                 fields: serde_json::json!({
                     "task": "child",
                     "parent": "parent",
-                    "task_id": "0123456789abcdef"
+                    "task_id": "0123456789abcdef",
+                    "uid": 0
                 })
                 .as_object()
                 .unwrap()
@@ -1619,6 +1620,7 @@ mod tests {
             valid.fields.get("task_id").and_then(|v| v.as_str()),
             Some("0123456789abcdef")
         );
+        assert!(!valid.fields.contains_key("uid"), "{:?}", valid.fields);
 
         for bad in [serde_json::json!("bad id"), serde_json::json!(12345)] {
             let norm = normalize_nested_record(

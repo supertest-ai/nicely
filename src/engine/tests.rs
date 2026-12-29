@@ -109,7 +109,7 @@ fn lease_granted(effects: &[Effect], to: ConnId) -> bool {
 }
 
 #[test]
-fn a_lease_never_borrows_from_another_users_task() {
+fn a_lease_borrows_only_from_a_running_task_of_its_own_user() {
     let mut cfg = EngineConfig::new(2, 8_000);
     cfg.reserve = 0;
     let mut s = EngineState::new(cfg, 1_700_000_000_000);
@@ -139,6 +139,20 @@ fn a_lease_never_borrows_from_another_users_task() {
     let effects = request_as(&mut s, &mut seq, ConnId(3), Some(alices), alice, req);
     let effects = drive_fifo_effects(&mut s, &mut seq, effects);
     assert!(lease_granted(&effects, ConnId(3)), "{effects:?}");
+
+    let done = WireKind::Frame {
+        conn: ConnId(1),
+        frame: ClientFrame::Done,
+    };
+    send(&mut s, &mut seq, done);
+    let after_done = ProcKey {
+        pid: 13,
+        start_time: 4,
+    };
+    let req = req_frame(1, PriorityClass::Gate, after_done, vec![task]);
+    let effects = request_as(&mut s, &mut seq, ConnId(4), Some(after_done), alice, req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(!lease_granted(&effects, ConnId(4)), "{effects:?}");
 }
 
 #[test]
@@ -218,6 +232,56 @@ fn a_crashed_task_never_cancels_another_users_lease_that_runs_under_it() {
         _ => false,
     });
     assert!(!bob_touched, "{effects:?}");
+}
+
+#[test]
+fn a_lease_cancelled_before_its_pgid_arrives_is_killed_when_it_does() {
+    let mut cfg = EngineConfig::new(4, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let task = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let want = want_frame(2, 2, PriorityClass::Gate, None);
+    request(&mut s, &mut seq, ConnId(1), Some(task), want);
+    let child = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+    let req = req_frame(2, PriorityClass::Gate, child, vec![task]);
+    let effects = request(&mut s, &mut seq, ConnId(2), Some(child), req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(lease_granted(&effects, ConnId(2)), "{effects:?}");
+
+    let effects = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(
+        s.world
+            .leases
+            .values()
+            .any(|l| l.conn == ConnId(2) && l.cancelled)
+    );
+
+    let pgid = ClientFrame::Pgid {
+        pgid: child.pid,
+        leader_start_time: Some(child.start_time),
+    };
+    let effects = send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: pgid,
+        },
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::Kill { pgid, .. } if *pgid == child.pid)),
+        "{effects:?}"
+    );
 }
 
 type RunStarted = (String, Option<UserId>);
@@ -1691,123 +1755,290 @@ fn nested_lease_keeps_pending_tokens_reserved_when_its_owners_finish() {
 
 #[test]
 fn eof_after_fifo_made_before_grant_suppresses_grant_and_holds_through_put_failed_and_remove() {
-    let mut cfg = EngineConfig::new(2, 8_000);
-    cfg.sched = SchedMode::Fifo;
-    let mut s = EngineState::new(cfg, 1_700_000_000_000);
-    step(
-        &mut s,
-        &make_pkt(
-            1,
-            10,
-            WireKind::ConnOpened {
-                conn: ConnId(1),
-                peer: None,
-                user: None,
-            },
-        ),
-    );
-    let e1 = step(
-        &mut s,
-        &make_pkt(
-            2,
-            20,
-            WireKind::Frame {
-                conn: ConnId(1),
-                frame: req_frame(
-                    2,
-                    PriorityClass::Gate,
-                    ProcKey {
-                        pid: 5,
-                        start_time: 1,
-                    },
-                    vec![],
-                ),
-            },
-        ),
-    );
-    let mk_op = e1
+    for remove_fails in [false, true] {
+        let mut cfg = EngineConfig::new(2, 8_000);
+        cfg.sched = SchedMode::Fifo;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        step(
+            &mut s,
+            &make_pkt(
+                1,
+                10,
+                WireKind::ConnOpened {
+                    conn: ConnId(1),
+                    peer: None,
+                    user: None,
+                },
+            ),
+        );
+        let e1 = step(
+            &mut s,
+            &make_pkt(
+                2,
+                20,
+                WireKind::Frame {
+                    conn: ConnId(1),
+                    frame: req_frame(
+                        2,
+                        PriorityClass::Gate,
+                        ProcKey {
+                            pid: 5,
+                            start_time: 1,
+                        },
+                        vec![],
+                    ),
+                },
+            ),
+        );
+        let mk_op = e1
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::MakeFifo { op, .. } => Some(*op),
+                _ => None,
+            })
+            .unwrap();
+        let e2 = step(
+            &mut s,
+            &make_pkt(
+                3,
+                30,
+                WireKind::FifoMade {
+                    op: mk_op,
+                    lease: LeaseId(1),
+                },
+            ),
+        );
+        let put_op = e2
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::PutTokens { op, .. } => Some(*op),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            s.world.leases[&LeaseId(1)].phase,
+            LeasePhase::SetupPut { .. }
+        ));
+
+        let e3 = step(
+            &mut s,
+            &make_pkt(4, 40, WireKind::ConnClosed { conn: ConnId(1) }),
+        );
+        assert!(!e3.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                frame: ServerFrame::GrantLease { .. },
+                ..
+            }
+        )));
+        let rm_op = e3
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::RemoveFifo { op, .. } => Some(*op),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(s.world.total_root_charge_mc(), 2_000);
+
+        let e4 = step(
+            &mut s,
+            &make_pkt(
+                5,
+                50,
+                WireKind::OpFailed {
+                    op: put_op,
+                    error: "EPIPE".into(),
+                },
+            ),
+        );
+        assert!(!e4.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                frame: ServerFrame::GrantLease { .. },
+                ..
+            }
+        )));
+        assert_eq!(s.world.total_root_charge_mc(), 2_000);
+
+        let removed = if remove_fails {
+            WireKind::OpFailed {
+                op: rm_op,
+                error: "ENOENT".into(),
+            }
+        } else {
+            WireKind::FifoRemoved {
+                op: rm_op,
+                lease: LeaseId(1),
+            }
+        };
+        step(&mut s, &make_pkt(6, 60, removed));
+        assert!(s.world.leases.is_empty(), "remove_fails={remove_fails}");
+        assert_eq!(s.world.total_root_charge_mc(), 0);
+    }
+}
+
+#[test]
+fn a_fifo_made_after_its_lease_closed_or_its_op_settled_is_removed() {
+    let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
+    let mut seq = 0;
+    let peer = ProcKey {
+        pid: 5,
+        start_time: 1,
+    };
+    let req = req_frame(2, PriorityClass::Gate, peer, vec![]);
+    let effects = request(&mut s, &mut seq, ConnId(1), Some(peer), req);
+    let mk_op = effects
         .iter()
         .find_map(|ef| match ef {
             Effect::MakeFifo { op, .. } => Some(*op),
             _ => None,
         })
         .unwrap();
-    let e2 = step(
-        &mut s,
-        &make_pkt(
-            3,
-            30,
-            WireKind::FifoMade {
-                op: mk_op,
-                lease: LeaseId(1),
-            },
-        ),
-    );
-    let put_op = e2
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::PutTokens { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    assert!(matches!(
-        s.world.leases[&LeaseId(1)].phase,
-        LeasePhase::SetupPut { .. }
-    ));
+    send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
 
-    let e3 = step(
-        &mut s,
-        &make_pkt(4, 40, WireKind::ConnClosed { conn: ConnId(1) }),
-    );
-    assert!(!e3.iter().any(|ef| matches!(
-        ef,
-        Effect::Send {
-            frame: ServerFrame::GrantLease { .. },
-            ..
-        }
-    )));
-    let rm_op = e3
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::RemoveFifo { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(s.world.total_root_charge_mc(), 2_000);
-
-    let e4 = step(
-        &mut s,
-        &make_pkt(
-            5,
-            50,
-            WireKind::OpFailed {
-                op: put_op,
-                error: "EPIPE".into(),
-            },
-        ),
-    );
-    assert!(!e4.iter().any(|ef| matches!(
-        ef,
-        Effect::Send {
-            frame: ServerFrame::GrantLease { .. },
-            ..
-        }
-    )));
-    assert_eq!(s.world.total_root_charge_mc(), 2_000);
-
-    step(
-        &mut s,
-        &make_pkt(
-            6,
-            60,
-            WireKind::FifoRemoved {
-                op: rm_op,
-                lease: LeaseId(1),
-            },
-        ),
-    );
+    let removes = |effects: &[Effect]| {
+        effects
+            .iter()
+            .filter_map(|ef| match ef {
+                Effect::RemoveFifo { op, lease } => Some((*op, *lease)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let made = WireKind::FifoMade {
+        op: mk_op,
+        lease: LeaseId(1),
+    };
+    let effects = send(&mut s, &mut seq, made.clone());
+    assert!(!lease_granted(&effects, ConnId(1)), "{effects:?}");
+    let [(rm_op, LeaseId(1))] = removes(&effects)[..] else {
+        panic!("{effects:?}");
+    };
+    let removed = WireKind::FifoRemoved {
+        op: rm_op,
+        lease: LeaseId(1),
+    };
+    send(&mut s, &mut seq, removed);
     assert!(s.world.leases.is_empty());
     assert_eq!(s.world.total_root_charge_mc(), 0);
+
+    let effects = send(&mut s, &mut seq, made);
+    assert!(
+        matches!(removes(&effects)[..], [(_, LeaseId(1))]),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn a_pending_retire_leaves_once_at_a_time_and_retries_on_the_next_fact_after_busy() {
+    let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
+    let mut seq = 0;
+    let leaves = |effects: &[Effect]| {
+        effects
+            .iter()
+            .filter_map(|ef| match ef {
+                Effect::Leave { op, .. } => Some(*op),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let effects = request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        None,
+        ClientFrame::RetireWhenIdle,
+    );
+    let [op] = leaves(&effects)[..] else {
+        panic!("{effects:?}");
+    };
+    assert!(leaves(&send(&mut s, &mut seq, WireKind::Tick)).is_empty());
+
+    let busy = WireKind::LeaveResult {
+        op,
+        outcome: crate::engine::wire::LeaveOutcome::Busy,
+    };
+    assert!(leaves(&send(&mut s, &mut seq, busy)).is_empty());
+    assert_eq!(leaves(&send(&mut s, &mut seq, WireKind::Tick)).len(), 1);
+}
+
+#[test]
+fn under_fifo_a_running_lease_does_not_grow_while_the_head_waits() {
+    let mut cfg = EngineConfig::new(4, 8_000);
+    cfg.sched = SchedMode::Fifo;
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let first = want_frame(2, 2, PriorityClass::Gate, None);
+    assert!(task_granted(
+        &request(&mut s, &mut seq, ConnId(1), None, first),
+        ConnId(1)
+    ));
+    let peer = ProcKey {
+        pid: 20,
+        start_time: 1,
+    };
+    let req = req_frame(4, PriorityClass::Gate, peer, vec![]);
+    let effects = request(&mut s, &mut seq, ConnId(2), Some(peer), req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(lease_granted(&effects, ConnId(2)), "{effects:?}");
+    let head = want_frame(3, 3, PriorityClass::Gate, None);
+    assert!(!task_granted(
+        &request(&mut s, &mut seq, ConnId(3), None, head),
+        ConnId(3)
+    ));
+
+    let done = WireKind::Frame {
+        conn: ConnId(1),
+        frame: ClientFrame::Done,
+    };
+    send(&mut s, &mut seq, done);
+    let effects = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    assert!(
+        !effects.iter().any(|e| matches!(
+            e,
+            Effect::PutTokens {
+                lease: LeaseId(1),
+                ..
+            }
+        )),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn a_waiting_low_weight_lease_reclaims_a_token_from_a_heavier_running_lease() {
+    let mut cfg = EngineConfig::new(2, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let (a, b) = (
+        ProcKey {
+            pid: 20,
+            start_time: 1,
+        },
+        ProcKey {
+            pid: 21,
+            start_time: 1,
+        },
+    );
+    let req = req_frame(2, PriorityClass::Interactive, a, vec![]);
+    let effects = request(&mut s, &mut seq, ConnId(1), Some(a), req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(lease_granted(&effects, ConnId(1)), "{effects:?}");
+
+    let req = req_frame(1, PriorityClass::Background, b, vec![]);
+    let effects = request(&mut s, &mut seq, ConnId(2), Some(b), req);
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::TakeTokens {
+                lease: LeaseId(1),
+                ..
+            }
+        )),
+        "{effects:?}"
+    );
 }
 
 #[test]
@@ -9950,6 +10181,15 @@ fn a_running_tasks_kill_handle_is_acknowledged_and_any_other_is_refused_and_clos
         !eff.iter()
             .any(|e| matches!(e, Effect::DropKillHandle { .. }))
     );
+
+    let eff = kill_handle(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        Some("/sys/fs/cgroup/other.slice"),
+    );
+    assert_eq!(kill_handle_reply(&eff, ConnId(1)), Some(false));
+    assert!(eff.contains(&Effect::DropKillHandle { conn: ConnId(1) }));
 
     let tick = send(&mut s, &mut seq, WireKind::Tick);
     let cgroups = tick.iter().find_map(|e| match e {
