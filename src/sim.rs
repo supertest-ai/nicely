@@ -99,6 +99,8 @@ impl Model {
         }
     }
 
+    // Constraint: the sweep these models come from measured averages only, so a tool's peak is
+    // taken as its average, below its real bursts.
     fn peak_cores(self, w: usize) -> f64 {
         let (wall, cpu, _) = self.at(w);
         match self {

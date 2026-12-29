@@ -103,9 +103,8 @@ impl Drop for Env {
     }
 }
 
-/// One copy of nicely shared by every test: only read, never replaced. A copy per test made macOS
-/// verify each new executable on first exec, one at a time, which dominated this suite's time.
-/// Removed when the test binary exits, after every test that runs it, even if it is killed.
+// Constraint: macOS verifies each new executable on its first exec, one at a time, so every test
+// shares one copy.
 fn other_copy() -> &'static Path {
     static OTHER: std::sync::OnceLock<(PathBuf, reap::Reaper)> = std::sync::OnceLock::new();
     &OTHER
