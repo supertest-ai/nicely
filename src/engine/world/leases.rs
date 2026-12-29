@@ -23,6 +23,7 @@ pub struct ClosingState {
     pub awaiting_kill: Option<OpId>,
     pub awaiting_eof: bool,
     pub teardown_tokens: Vec<(TokenSource, usize)>,
+    #[serde(rename = "holds_own_implicit")]
     pub holds_owner_slot: bool,
 }
 
@@ -355,7 +356,7 @@ impl WorldState {
                 let new_source = TokenSource::BorrowedFrom(OwnerId::Task(task_id));
                 if let Some(t) = self.tasks.get_mut(&task_id) {
                     holds_owner_slot = matches!(implicit, ImplicitSlot::SelfHeld);
-                    let reserved = t.ancestry_children.remove(&lease).unwrap_or(0);
+                    let reserved = t.lent_slots_by_lease.remove(&lease).unwrap_or(0);
                     let mut transferred = 0;
                     for &ch in &all_children {
                         if let Some(cl) = self.leases.get_mut(&ch) {
@@ -387,14 +388,14 @@ impl WorldState {
                                 }
                             }
                             if ch_tokens > 0 {
-                                *t.ancestry_children.entry(ch).or_default() += ch_tokens;
+                                *t.lent_slots_by_lease.entry(ch).or_default() += ch_tokens;
                                 transferred += ch_tokens;
                             }
                         }
                     }
                     let retiring = reserved.saturating_sub(transferred);
                     if retiring > 0 {
-                        t.ancestry_children.insert(lease, retiring);
+                        t.lent_slots_by_lease.insert(lease, retiring);
                     }
                     for w in local_queue {
                         t.local_queue.push_back(w);
@@ -664,7 +665,7 @@ impl WorldState {
                     }
                     Some(OwnerId::Task(task_id)) => {
                         if let Some(t) = self.tasks.get_mut(&task_id) {
-                            t.ancestry_children.remove(&lease);
+                            t.lent_slots_by_lease.remove(&lease);
                         }
                     }
                     _ => {}

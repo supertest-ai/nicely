@@ -1234,7 +1234,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         if !pt.is_eligible_owner() {
             continue;
         }
-        let mut remaining_slots = grant.cpus.saturating_sub(pt.ancestry_lent_slots());
+        let mut remaining_slots = grant.cpus.saturating_sub(pt.lent_slots_total());
         let mut simulated_task_charge = pt.charge_mc;
         for &clid in &pt.local_queue {
             if remaining_slots == 0 {
@@ -1561,10 +1561,10 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
             }
             LeaseAdmitKind::BorrowTaskSlots { parent, tokens } => {
                 if let Some(pt) = w.tasks.get_mut(&parent) {
-                    *pt.ancestry_children.entry(ladm.lease).or_default() += tokens;
+                    *pt.lent_slots_by_lease.entry(ladm.lease).or_default() += tokens;
                     pt.local_queue.retain(|&id| id != ladm.lease);
                     if let Some(g) = pt.grant {
-                        let lent = pt.ancestry_lent_slots();
+                        let lent = pt.lent_slots_total();
                         let needed = ((lent as u64) * 1000).min((g.cpus as u64) * 1000);
                         if needed > pt.charge_mc {
                             pt.charge_mc = needed;

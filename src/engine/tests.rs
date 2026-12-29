@@ -9671,7 +9671,7 @@ fn v1_peak_charge_decay_floors_at_lent_legacy_child_slots_and_preserves_root_pro
         ),
     );
     drive_fifo_effects(&mut s, &mut seq, e);
-    assert_eq!(s.world.tasks[&TaskId(1)].ancestry_lent_slots(), 2);
+    assert_eq!(s.world.tasks[&TaskId(1)].lent_slots_total(), 2);
 
     for sec in 1..=45 {
         feed_machine_sample_psi_at(

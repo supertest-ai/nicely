@@ -1179,7 +1179,7 @@ mod tests {
             wait: WaitSplitMs::default(),
             last_blocked: None,
             past_head: None,
-            ancestry_children: BTreeMap::new(),
+            lent_slots_by_lease: BTreeMap::new(),
             local_queue: VecDeque::new(),
             kill_cgroup: None,
             orig_arrival_ms: None,

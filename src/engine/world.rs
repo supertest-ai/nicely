@@ -243,7 +243,8 @@ pub struct TaskState {
     pub wait: WaitSplitMs,
     pub last_blocked: Option<(BlockReason, String)>,
     pub past_head: Option<QueueId>,
-    pub ancestry_children: BTreeMap<LeaseId, usize>,
+    #[serde(rename = "legacy_children")]
+    pub lent_slots_by_lease: BTreeMap<LeaseId, usize>,
     pub local_queue: VecDeque<LeaseId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kill_cgroup: Option<String>,
@@ -283,8 +284,8 @@ impl TaskState {
         })
     }
 
-    pub fn ancestry_lent_slots(&self) -> usize {
-        self.ancestry_children.values().sum()
+    pub fn lent_slots_total(&self) -> usize {
+        self.lent_slots_by_lease.values().sum()
     }
 
     fn decay_charge_target_mc(
@@ -322,7 +323,7 @@ impl TaskState {
         let with_headroom = rolling_peak
             .saturating_mul(CHARGE_DECAY_HEADROOM_NUM)
             .div_ceil(CHARGE_DECAY_HEADROOM_DEN);
-        let lent_floor_mc = (self.ancestry_lent_slots() as u64).saturating_mul(1000);
+        let lent_floor_mc = (self.lent_slots_total() as u64).saturating_mul(1000);
         let floor_mc = CHARGE_DECAY_FLOOR_MC.max(lent_floor_mc);
         let target = ceil50(with_headroom).max(floor_mc).min(max_mc);
         (target < self.charge_mc).then_some(target)
@@ -1014,7 +1015,7 @@ impl WorldState {
                         wait,
                         last_blocked: None,
                         past_head: None,
-                        ancestry_children: BTreeMap::new(),
+                        lent_slots_by_lease: BTreeMap::new(),
                         local_queue: VecDeque::new(),
                         kill_cgroup: None,
                     },
@@ -1601,7 +1602,7 @@ impl WorldState {
         }
         let sliced = t.kill_cgroup.is_some();
         let mut remaining_task_charge = t.charge_mc;
-        for (&clid, &borrowed) in &t.ancestry_children {
+        for (&clid, &borrowed) in &t.lent_slots_by_lease {
             let transfer_mc = if sliced {
                 0
             } else {
@@ -1870,7 +1871,7 @@ impl WorldState {
         }
         for (&tid, t) in &self.tasks {
             if let Some(g) = t.grant {
-                let lent_mc = ((t.ancestry_lent_slots() as u64).saturating_mul(1000))
+                let lent_mc = ((t.lent_slots_total() as u64).saturating_mul(1000))
                     .min((g.cpus as u64).saturating_mul(1000));
                 if t.charge_mc < lent_mc {
                     return Err(format!(
