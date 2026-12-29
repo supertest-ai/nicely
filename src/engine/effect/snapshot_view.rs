@@ -1,7 +1,5 @@
-//! The status snapshot `top`, `status` and WATCH read, projected from the world and the plan.
 use super::*;
 
-/// Granted tasks, first started first.
 fn running_in_start_order(w: &WorldState) -> Vec<TaskId> {
     let mut ids: Vec<TaskId> = w
         .tasks
@@ -13,7 +11,6 @@ fn running_in_start_order(w: &WorldState) -> Vec<TaskId> {
     ids
 }
 
-/// Projects the current `WorldState` and ephemeral `SchedulePlan` into `snapshot::Snapshot`.
 pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
     let now = w.now_mono_ms;
     let queue_tasks: Vec<TaskId> = plan
@@ -260,7 +257,6 @@ fn build_run_views(w: &WorldState, now: u64, head: Option<&Head>) -> Vec<RunView
         .collect()
 }
 
-/// Projects the current `WorldState` into the compact read-only HTTP `/v1/status` payload.
 pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
     let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
     let mut running = 0usize;
@@ -337,8 +333,6 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
     }
 }
 
-/// Returns the root leases that hold tokens, oldest first. `top` and the `sample` event record show
-/// these leases.
 pub(crate) fn lease_views(w: &WorldState) -> Vec<crate::snapshot::LeaseView> {
     let mut ls: Vec<_> = w
         .leases
@@ -362,7 +356,6 @@ pub(crate) fn lease_views(w: &WorldState) -> Vec<crate::snapshot::LeaseView> {
         .collect()
 }
 
-/// Returns the container VM's budget, reservation and size while a probed VM is up.
 pub(super) fn container_status_fields(
     w: &WorldState,
 ) -> (Option<usize>, Option<usize>, Option<usize>) {

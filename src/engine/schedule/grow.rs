@@ -1,14 +1,10 @@
-//! Lease growth. This module sizes the tokens a root lease may start with or add, in CPUs and
-//! memory.
 use super::*;
 
-/// Tokens lease `l` can start with in `mc` millicores and `mem` MB.
 pub(super) fn lease_room(l: &LeaseState, mc: i64, mem: usize) -> usize {
     ((mc.max(0) / 1000) as usize).min(l.tokens_fitting_mem(0, mem))
 }
 
 impl Guard {
-    /// Takes a backfilled lease's CPUs and memory from what this guard point leaves.
     pub(super) fn debit(&mut self, mc: u64, mem: usize) {
         self.spare_mc = self.spare_mc.saturating_sub(mc);
         self.unused_mc = self.unused_mc.saturating_sub(mc);
@@ -17,17 +13,11 @@ impl Guard {
     }
 }
 
-/// Returns the CPUs and memory the head's reservation leaves unused at every guard point. Lease
-/// growth may take that capacity.
 pub(super) fn unused(guards: &[Guard]) -> (u64, usize) {
     let mc = guards.iter().map(|gd| gd.unused_mc).min().unwrap_or(0);
     (mc, guards.iter().map(|gd| gd.unused_mem).min().unwrap_or(0))
 }
 
-/// Grows already-running root leases after the queue walk. Growth stays within `cap`, the CPUs and
-/// memory the head leaves. Growth also stays within the room left. Each lease grows first to its
-/// fair target, and then beyond that target up to `want`. A lease grows only by tokens whose memory
-/// fits too (`nicely run --mem-per-worker`).
 pub(super) fn plan_grow(
     w: &WorldState,
     targets: &BTreeMap<LeaseId, usize>,
@@ -49,8 +39,6 @@ pub(super) fn plan_grow(
         .collect();
     active_roots.sort_unstable();
 
-    // Pass 1 brings active root leases up to their fair target. Pass 2 grows those leases beyond
-    // their fair target, up to `want`.
     for beyond_share in [false, true] {
         if grow_tokens == 0 {
             break;
