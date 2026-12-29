@@ -14,12 +14,12 @@ pub(super) fn refusal(w: &WorldState, q: QueueId, policy: PolicyBounds) -> Optio
                 return None;
             }
             let booking = lowest_booking(w, &w.tasks[&tid], policy);
-            let container = booking.asked_cmem_vm_mb;
+            let asked_vm_mb = booking.asked_cmem_vm_mb;
             if let Some(budget) = vm
-                && container > budget
+                && asked_vm_mb > budget
             {
                 return Some(format!(
-                    "needs {container} MB at lowest width, exceeds the Docker VM budget of {budget} MB"
+                    "needs {asked_vm_mb} MB at lowest width, exceeds the Docker VM budget of {budget} MB"
                 ));
             }
             let ceiling = ceiling?;

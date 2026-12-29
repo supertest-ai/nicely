@@ -508,7 +508,7 @@ fn enc_wait(s: &str) -> String {
 
 pub fn format_status_text(w: &WorldState) -> String {
     let free_cpus = w.free_mc() / 1000;
-    let granted_leases: usize = w
+    let leased_cpus: usize = w
         .leases
         .values()
         .filter(|l| l.owner.is_none())
@@ -536,7 +536,7 @@ pub fn format_status_text(w: &WorldState) -> String {
         w.pool_cpus,
         w.config.cpus_nominal,
         free_cpus,
-        granted_leases,
+        leased_cpus,
         active_tasks,
         waiting_tasks,
         w.reserved_mem_mb(),
@@ -1179,7 +1179,7 @@ mod tests {
             wait: WaitSplitMs::default(),
             last_blocked: None,
             past_head: None,
-            legacy_children: BTreeMap::new(),
+            ancestry_children: BTreeMap::new(),
             local_queue: VecDeque::new(),
             kill_cgroup: None,
             orig_arrival_ms: None,

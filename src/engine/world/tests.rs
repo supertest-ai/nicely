@@ -115,7 +115,7 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
             wait: WaitSplitMs::default(),
             last_blocked: None,
             past_head: None,
-            legacy_children: BTreeMap::new(),
+            ancestry_children: BTreeMap::new(),
             local_queue: VecDeque::new(),
             kill_cgroup: None,
             orig_arrival_ms: None,

@@ -21,8 +21,8 @@ pub(super) fn leave_effects(
     delta: &WorldDelta,
     effects: &mut Vec<Effect>,
 ) {
-    for &(conn, when_idle) in &delta.leave_requests {
-        let frame = if when_idle {
+    for &(conn, retire_when_idle) in &delta.leave_requests {
+        let frame = if retire_when_idle {
             w.retire_requested_ms.get_or_insert(w.now_wall_ms);
             ServerFrame::Retiring
         } else if w.config.supervised {

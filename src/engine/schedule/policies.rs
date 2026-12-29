@@ -428,17 +428,17 @@ pub(super) fn plan_easy_walk(
             (points, pick, at)
         };
 
-        let (honoured, real) = (build_timeline(true), build_timeline(false));
-        let sooner = match (honoured.2, real.2) {
+        let (honoured, projected) = (build_timeline(true), build_timeline(false));
+        let sooner = match (honoured.2, projected.2) {
             (None, Some(_)) => true,
             (Some(None), Some(Some(_))) => true,
             (Some(Some(h)), Some(Some(r))) => r < h,
             _ => false,
         };
         let (shown, other) = if sooner {
-            (real, honoured)
+            (projected, honoured)
         } else {
-            (honoured, real)
+            (honoured, projected)
         };
 
         let (Some((k, need_cpus, need_host_mem, need_mc, _need_cmem_vm, need_out)), Some(_)) =

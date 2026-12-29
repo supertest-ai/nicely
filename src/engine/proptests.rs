@@ -122,7 +122,7 @@ pub fn assert_safety_invariants(
             assert!(
                 cl.owner == Some(OwnerId::Lease(lid))
                     && (!cl.is_closing()
-                        || matches!(&cl.phase, LeasePhase::Closing(c) if c.holds_own_implicit)),
+                        || matches!(&cl.phase, LeasePhase::Closing(c) if c.holds_owner_slot)),
                 "lease {lid:?} lends its implicit slot without a live or settling child {child:?}"
             );
             assert!(
@@ -137,7 +137,7 @@ pub fn assert_safety_invariants(
             assert!(
                 cl.owner == Some(OwnerId::Lease(lid))
                     && (!cl.is_closing()
-                        || matches!(&cl.phase, LeasePhase::Closing(c) if c.holds_own_implicit)),
+                        || matches!(&cl.phase, LeasePhase::Closing(c) if c.holds_owner_slot)),
                 "lease {lid:?} lends an explicit token without a live or settling child {ch:?}"
             );
         }
@@ -1581,7 +1581,7 @@ fn closing_spliced_child_lease_is_promoted_when_owning_task_closes() {
     let (l2_conn, l2) = h.open_lease(l2_pk, 1, &[l1_pk]);
 
     let rm1 = h.close_lease_clean(l1_conn, l1);
-    assert!(!h.state.world.tasks[&t1].legacy_children.contains_key(&l1));
+    assert!(!h.state.world.tasks[&t1].ancestry_children.contains_key(&l1));
     assert_eq!(h.state.world.leases[&l2].owner, Some(OwnerId::Task(t1)));
 
     let eff = h.run(WireKind::ConnClosed { conn: t1_conn });
@@ -1676,13 +1676,13 @@ fn closing_spliced_child_lease_with_teardown_tokens_reparents_onto_owning_task()
     let rm_c = h.close_lease_clean(c_conn, c);
     let rm_p = h.close_lease_clean(p_conn, p);
     assert_eq!(h.state.world.leases[&c].owner, Some(OwnerId::Task(t1)));
-    assert_eq!(h.state.world.tasks[&t1].legacy_children.get(&c), Some(&1));
+    assert_eq!(h.state.world.tasks[&t1].ancestry_children.get(&c), Some(&1));
     assert_eq!(h.state.world.leases[&g].owner, Some(OwnerId::Task(t1)));
-    assert_eq!(h.state.world.tasks[&t1].legacy_children.get(&g), Some(&1));
+    assert_eq!(h.state.world.tasks[&t1].ancestry_children.get(&g), Some(&1));
 
     h.remove_fifo(rm_p, p);
     assert!(!h.state.world.leases.contains_key(&p));
-    assert_eq!(h.state.world.tasks[&t1].legacy_children.get(&c), Some(&1));
+    assert_eq!(h.state.world.tasks[&t1].ancestry_children.get(&c), Some(&1));
 
     h.close_task_clean(t1_conn);
     assert_eq!(h.state.world.leases[&c].owner, None);

@@ -170,7 +170,7 @@ impl WorldState {
                     && let Some(slots) = self
                         .tasks
                         .get_mut(&task)
-                        .and_then(|t| t.legacy_children.get_mut(&target))
+                        .and_then(|t| t.ancestry_children.get_mut(&target))
                 {
                     *slots = slots.saturating_sub(unwritten);
                 }
@@ -210,7 +210,7 @@ impl WorldState {
                     if let Some(slots) = self
                         .tasks
                         .get_mut(&task)
-                        .and_then(|t| t.legacy_children.get_mut(&lease))
+                        .and_then(|t| t.ancestry_children.get_mut(&lease))
                     {
                         *slots = slots.saturating_sub(n);
                     }

@@ -243,7 +243,7 @@ pub struct TaskState {
     pub wait: WaitSplitMs,
     pub last_blocked: Option<(BlockReason, String)>,
     pub past_head: Option<QueueId>,
-    pub legacy_children: BTreeMap<LeaseId, usize>,
+    pub ancestry_children: BTreeMap<LeaseId, usize>,
     pub local_queue: VecDeque<LeaseId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kill_cgroup: Option<String>,
@@ -283,8 +283,8 @@ impl TaskState {
         })
     }
 
-    pub fn legacy_lent_total(&self) -> usize {
-        self.legacy_children.values().sum()
+    pub fn ancestry_lent_slots(&self) -> usize {
+        self.ancestry_children.values().sum()
     }
 
     fn decay_charge_target_mc(
@@ -322,7 +322,7 @@ impl TaskState {
         let with_headroom = rolling_peak
             .saturating_mul(CHARGE_DECAY_HEADROOM_NUM)
             .div_ceil(CHARGE_DECAY_HEADROOM_DEN);
-        let lent_floor_mc = (self.legacy_lent_total() as u64).saturating_mul(1000);
+        let lent_floor_mc = (self.ancestry_lent_slots() as u64).saturating_mul(1000);
         let floor_mc = CHARGE_DECAY_FLOOR_MC.max(lent_floor_mc);
         let target = ceil50(with_headroom).max(floor_mc).min(max_mc);
         (target < self.charge_mc).then_some(target)
@@ -911,8 +911,8 @@ impl WorldState {
             DomainFact::NestedReported { user, record } => {
                 delta.nested_records.push((self.now_wall_ms, user, record));
             }
-            DomainFact::ShutdownIfIdleRequested { conn, when_idle } => {
-                delta.leave_requests.push((conn, when_idle));
+            DomainFact::LeaveRequested { conn, retire } => {
+                delta.leave_requests.push((conn, retire));
             }
             DomainFact::Signal => {
                 self.lifecycle = ServerLifecycle::Exited;
@@ -1014,7 +1014,7 @@ impl WorldState {
                         wait,
                         last_blocked: None,
                         past_head: None,
-                        legacy_children: BTreeMap::new(),
+                        ancestry_children: BTreeMap::new(),
                         local_queue: VecDeque::new(),
                         kill_cgroup: None,
                     },
@@ -1540,12 +1540,12 @@ impl WorldState {
         delta.accepted_sample = true;
 
         let live_runs: BTreeSet<RunId> = self.tasks.values().map(TaskState::run_id).collect();
-        let gone_map: BTreeMap<RunId, bool> = sample.run_liveness.into_iter().collect();
+        let alive_by_run: BTreeMap<RunId, bool> = sample.run_liveness.into_iter().collect();
         self.runs.retain(|rid, r| {
             if live_runs.contains(rid) {
                 return true;
             }
-            let owner_gone = gone_map.get(rid).copied().is_some_and(|alive| !alive);
+            let owner_gone = alive_by_run.get(rid).copied().is_some_and(|alive| !alive);
             let idle_10m = self.now_mono_ms.saturating_sub(r.last_seen_mono_ms) >= 600_000;
             if owner_gone || idle_10m {
                 delta.finished_runs.push(r.clone());
@@ -1601,7 +1601,7 @@ impl WorldState {
         }
         let sliced = t.kill_cgroup.is_some();
         let mut remaining_task_charge = t.charge_mc;
-        for (&clid, &borrowed) in &t.legacy_children {
+        for (&clid, &borrowed) in &t.ancestry_children {
             let transfer_mc = if sliced {
                 0
             } else {
@@ -1870,7 +1870,7 @@ impl WorldState {
         }
         for (&tid, t) in &self.tasks {
             if let Some(g) = t.grant {
-                let lent_mc = ((t.legacy_lent_total() as u64).saturating_mul(1000))
+                let lent_mc = ((t.ancestry_lent_slots() as u64).saturating_mul(1000))
                     .min((g.cpus as u64).saturating_mul(1000));
                 if t.charge_mc < lent_mc {
                     return Err(format!(

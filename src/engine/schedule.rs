@@ -644,12 +644,12 @@ pub(crate) fn compute_lease_targets(w: &WorldState, queue: &[QueueId]) -> BTreeM
         if wsum == 0 {
             break;
         }
-        let capped: Vec<LeaseId> = open
+        let fits_share: Vec<LeaseId> = open
             .iter()
             .filter(|&&(_, need, wt)| (need as u64) * wsum <= (remaining as u64) * (wt as u64))
             .map(|&(lid, _, _)| lid)
             .collect();
-        if capped.is_empty() {
+        if fits_share.is_empty() {
             let mut left = remaining;
             for &(lid, need, wt) in &open {
                 let add = ((remaining as u64 * wt as u64 / wsum) as usize).min(need);
@@ -669,7 +669,7 @@ pub(crate) fn compute_lease_targets(w: &WorldState, queue: &[QueueId]) -> BTreeM
             }
             break;
         }
-        for lid in capped {
+        for lid in fits_share {
             if let Some(pos) = open.iter().position(|x| x.0 == lid) {
                 let (_, need, _) = open.remove(pos);
                 *targets.get_mut(&lid).unwrap() += need;
@@ -1234,7 +1234,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         if !pt.is_eligible_owner() {
             continue;
         }
-        let mut remaining_slots = grant.cpus.saturating_sub(pt.legacy_lent_total());
+        let mut remaining_slots = grant.cpus.saturating_sub(pt.ancestry_lent_slots());
         let mut simulated_task_charge = pt.charge_mc;
         for &clid in &pt.local_queue {
             if remaining_slots == 0 {
@@ -1561,10 +1561,10 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
             }
             LeaseAdmitKind::BorrowTaskSlots { parent, tokens } => {
                 if let Some(pt) = w.tasks.get_mut(&parent) {
-                    *pt.legacy_children.entry(ladm.lease).or_default() += tokens;
+                    *pt.ancestry_children.entry(ladm.lease).or_default() += tokens;
                     pt.local_queue.retain(|&id| id != ladm.lease);
                     if let Some(g) = pt.grant {
-                        let lent = pt.legacy_lent_total();
+                        let lent = pt.ancestry_lent_slots();
                         let needed = ((lent as u64) * 1000).min((g.cpus as u64) * 1000);
                         if needed > pt.charge_mc {
                             pt.charge_mc = needed;

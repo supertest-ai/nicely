@@ -23,7 +23,7 @@ pub struct ClosingState {
     pub awaiting_kill: Option<OpId>,
     pub awaiting_eof: bool,
     pub teardown_tokens: Vec<(TokenSource, usize)>,
-    pub holds_own_implicit: bool,
+    pub holds_owner_slot: bool,
 }
 
 impl ClosingState {
@@ -264,7 +264,7 @@ impl WorldState {
             }
         }
 
-        let mut holds_own_implicit = false;
+        let mut holds_owner_slot = false;
         match owner {
             Some(OwnerId::Lease(parent_id)) => {
                 let parent_held_implicit = self
@@ -278,7 +278,7 @@ impl WorldState {
 
                 match implicit {
                     ImplicitSlot::SelfHeld => {
-                        holds_own_implicit = parent_held_implicit || parent_funded_explicit;
+                        holds_owner_slot = parent_held_implicit || parent_funded_explicit;
                     }
                     ImplicitSlot::LentTo(g) => {
                         if let Some(p) = self.leases.get_mut(&parent_id) {
@@ -315,7 +315,7 @@ impl WorldState {
                         p.lent_implicit_from_explicit.insert(ch);
                     }
                     p.lent_bytes.remove(&lease);
-                    if !holds_own_implicit {
+                    if !holds_owner_slot {
                         p.lent_implicit_from_explicit.remove(&lease);
                     }
                     for w in local_queue {
@@ -354,8 +354,8 @@ impl WorldState {
                 let old_source = TokenSource::BorrowedFrom(OwnerId::Lease(lease));
                 let new_source = TokenSource::BorrowedFrom(OwnerId::Task(task_id));
                 if let Some(t) = self.tasks.get_mut(&task_id) {
-                    holds_own_implicit = matches!(implicit, ImplicitSlot::SelfHeld);
-                    let reserved = t.legacy_children.remove(&lease).unwrap_or(0);
+                    holds_owner_slot = matches!(implicit, ImplicitSlot::SelfHeld);
+                    let reserved = t.ancestry_children.remove(&lease).unwrap_or(0);
                     let mut transferred = 0;
                     for &ch in &all_children {
                         if let Some(cl) = self.leases.get_mut(&ch) {
@@ -387,14 +387,14 @@ impl WorldState {
                                 }
                             }
                             if ch_tokens > 0 {
-                                *t.legacy_children.entry(ch).or_default() += ch_tokens;
+                                *t.ancestry_children.entry(ch).or_default() += ch_tokens;
                                 transferred += ch_tokens;
                             }
                         }
                     }
                     let retiring = reserved.saturating_sub(transferred);
                     if retiring > 0 {
-                        t.legacy_children.insert(lease, retiring);
+                        t.ancestry_children.insert(lease, retiring);
                     }
                     for w in local_queue {
                         t.local_queue.push_back(w);
@@ -496,7 +496,7 @@ impl WorldState {
             awaiting_kill: None,
             awaiting_eof: false,
             teardown_tokens: Vec::new(),
-            holds_own_implicit,
+            holds_owner_slot,
         };
 
         if issued_explicit > 0 {
@@ -638,7 +638,7 @@ impl WorldState {
                     }
                 }
                 match closed.owner {
-                    Some(OwnerId::Lease(parent_id)) if cs.holds_own_implicit => {
+                    Some(OwnerId::Lease(parent_id)) if cs.holds_owner_slot => {
                         let parent_held_implicit = self
                             .leases
                             .get(&parent_id)
@@ -664,7 +664,7 @@ impl WorldState {
                     }
                     Some(OwnerId::Task(task_id)) => {
                         if let Some(t) = self.tasks.get_mut(&task_id) {
-                            t.legacy_children.remove(&lease);
+                            t.ancestry_children.remove(&lease);
                         }
                     }
                     _ => {}

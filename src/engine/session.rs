@@ -150,9 +150,9 @@ pub enum DomainFact {
     StatusRequested {
         conn: ConnId,
     },
-    ShutdownIfIdleRequested {
+    LeaveRequested {
         conn: ConnId,
-        when_idle: bool,
+        retire: bool,
     },
     ProtocolError {
         conn: ConnId,
@@ -213,13 +213,16 @@ pub enum DomainFact {
 fn leave_requested(
     entry: &mut ConnEntry,
     conn: ConnId,
-    when_idle: bool,
+    retire_when_idle: bool,
     rejected_frames: &mut u64,
     out: &mut Vec<DomainFact>,
 ) {
     if entry.role == ConnRole::Unbound {
         entry.role = ConnRole::ShutdownIfIdle;
-        out.push(DomainFact::ShutdownIfIdleRequested { conn, when_idle });
+        out.push(DomainFact::LeaveRequested {
+            conn,
+            retire: retire_when_idle,
+        });
     } else {
         *rejected_frames += 1;
     }
@@ -358,9 +361,9 @@ pub fn project_wire(
                     }
                 }
                 ClientFrame::ShutdownIfIdle | ClientFrame::RetireWhenIdle => {
-                    let when_idle = matches!(frame, ClientFrame::RetireWhenIdle);
+                    let retire_when_idle = matches!(frame, ClientFrame::RetireWhenIdle);
                     let rejected = &mut sessions.rejected_frames;
-                    leave_requested(entry, *conn, when_idle, rejected, &mut out);
+                    leave_requested(entry, *conn, retire_when_idle, rejected, &mut out);
                 }
                 ClientFrame::Pgid {
                     pgid,
