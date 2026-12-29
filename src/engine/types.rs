@@ -516,6 +516,12 @@ impl EngineConfig {
         self.shares = shares;
         Ok(())
     }
+
+    /// The share a task asking to join `name` is a member of: none when it names a share this
+    /// server wasn't started with, which makes it an ordinary task.
+    pub fn joined_share<'a>(&self, name: Option<&'a str>) -> Option<&'a str> {
+        name.filter(|n| self.shares.iter().any(|s| s.name == *n))
+    }
 }
 
 /// Startup header used by legacy traces and the historical events converter.

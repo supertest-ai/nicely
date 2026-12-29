@@ -93,7 +93,6 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         let current_mb = t.grant.and(t.current_rss_mb);
         let slice_nonreclaimable_current_mb = t.grant.and(t.slice_nonreclaimable_mb);
         let slice_nonreclaimable_peak_mb = t.grant.and(t.slice_nonreclaimable_peak_mb);
-        let unmeasured = t.want.unmeasured.then_some(true);
         let daemon_peak_mb = (t.grant.is_some() && t.want.unmeasured)
             .then_some(t.daemon_peak_mb)
             .flatten();
@@ -142,7 +141,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
                 .map(|(ms, st)| ms as f64 / now.saturating_sub(st).max(1) as f64),
             cores_now,
             cores_peak,
-            unmeasured,
+            unmeasured: t.want.unmeasured.then_some(true),
             unscoped: t.want.unscoped.then_some(true),
             daemon_current_mb,
             daemon_peak_mb,
@@ -162,6 +161,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             hist_cores: t.want.hist_cores,
             thread: t.want.thread.clone(),
             task_id: t.want.task_id.clone(),
+            share_name: (w.config.joined_share(t.want.share.as_deref())).map(str::to_string),
         }
     };
 

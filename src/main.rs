@@ -542,6 +542,29 @@ fn top_handoff(my_ver: &str, server: &identity::Identity, once: bool) -> TopHand
     }
 }
 
+/// `nicely status [--json|--brief]`.
+fn status(flag: Option<&str>) {
+    // `nicely status | head -1` ends quietly when the reader goes, as `cat` does, instead of
+    // panicking on EPIPE (Rust ignores SIGPIPE).
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    match flag {
+        Some("--json") => {
+            let mut snap = serde_json::to_value(watch_snapshot()).unwrap();
+            snap["governing"] = config::report().0;
+            println!("{}", serde_json::to_string_pretty(&snap).unwrap());
+        }
+        Some("--brief") => print!("{}", snapshot::brief(&watch_snapshot())),
+        _ => {
+            let mut s = connect();
+            writeln!(s, "STATUS").unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            print!("{out}");
+            println!("{}", config::report().1);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let nproc = thread::available_parallelism().map_or(1, |n| n.get());
@@ -738,26 +761,11 @@ fn main() {
             }
             exit(top::main(once));
         }
-        Some("status") if args.get(1).map(String::as_str) == Some("--json") => {
-            let mut snap = serde_json::to_value(watch_snapshot()).unwrap();
-            snap["governing"] = config::report().0;
-            println!("{}", serde_json::to_string_pretty(&snap).unwrap())
-        }
-        Some("status") if args.get(1).map(String::as_str) == Some("--brief") => {
-            print!("{}", snapshot::brief(&watch_snapshot()))
-        }
         // For a supervisor: never hands off, whatever serves the socket, and whether or not
         // this user governs; a server must be there for the status endpoint either way.
         Some("ensure") if args.len() == 1 => exit(wrapper::ensure(&sock_path())),
         Some("retire") => exit(retire::main(&args[1..], &sock_path())),
-        Some("status") => {
-            let mut s = connect();
-            writeln!(s, "STATUS").unwrap();
-            let mut out = String::new();
-            s.read_to_string(&mut out).unwrap();
-            print!("{out}");
-            println!("{}", config::report().1);
-        }
+        Some("status") => status(args.get(1).map(String::as_str)),
         Some("--version") => {
             if args.len() != 1 {
                 usage();

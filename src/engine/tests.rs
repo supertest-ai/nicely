@@ -10862,9 +10862,35 @@ fn a_full_share_holds_its_next_member_until_one_ends_without_holding_other_work(
         let e = request(&mut s, &mut seq, ConnId(6), None, member("unknown", 200));
         assert_eq!(granted_conns(&e), vec![ConnId(6)], "{sched:?}");
 
+        // Status names the share its running members joined, and none for the unknown one.
+        let snap = crate::engine::effect::build_snapshot(
+            &s.world,
+            &crate::engine::schedule::SchedulePlan::default(),
+        );
+        let named: Vec<_> = (snap.running.iter())
+            .filter_map(|v| v.share_name.as_deref())
+            .collect();
+        assert_eq!(named, ["docker-build"; 2], "{sched:?}");
+
+        // So does each task's event.
+        let share_name = |e: &[Effect]| {
+            e.iter()
+                .find_map(|ef| match ef {
+                    Effect::Record { record } => match record.as_ref() {
+                        EventRecord::Task(t) => Some(t.share_name.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("a task event")
+        };
+        let e = finish(&mut s, &mut seq, ConnId(6));
+        assert_eq!(share_name(&e), None, "{sched:?}");
+
         // A freed slot goes to the member that waited longest.
         let e = finish(&mut s, &mut seq, ConnId(1));
         assert_eq!(granted_conns(&e), vec![ConnId(3)], "{sched:?}: {e:?}");
+        assert_eq!(share_name(&e).as_deref(), Some("docker-build"), "{sched:?}");
         s.world.check_invariants().unwrap();
     }
 }
