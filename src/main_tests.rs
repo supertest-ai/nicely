@@ -21,7 +21,6 @@ use crate::runtime::{Door, LeaveAttempt, exit_cleanup, try_leave_atomic};
 
 pub(crate) static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Pure in-memory engine harness (zero sockets, zero host clocks).
 struct Harness {
     state: EngineState,
     seq: u64,
@@ -281,8 +280,6 @@ fn why(snap: &snapshot::Snapshot, id: u64) -> (String, String) {
     )
 }
 
-// ---------------- Controller & Feedback tests ----------------
-
 fn drive(c: &mut Ctl, pool: &mut usize, ambient: f64, n: usize) -> Vec<(usize, usize)> {
     let mut changes = vec![];
     for i in 0..n {
@@ -371,8 +368,6 @@ fn outside_work_that_yields_never_shrinks_the_pool() {
     for (yielding, want) in [(6.0, 14), (2.0, 10), (0.0, 8)] {
         let mut h = Harness::new(SchedMode::Group, 14, 0, 16_000);
         h.state.world.config.feedback = true;
-        // 7 cores of governed work keep non-yielding utilization saturated whenever competing work
-        // is present (7 + 4 = 11 >= 75% of 14), while 6 cores of pure yielding work never shrink.
         for _ in 0..120 {
             h.feed_sample(13.0, 7.0, yielding);
         }
@@ -453,14 +448,8 @@ fn a_background_qos_process_counts_as_yielding() {
     );
 }
 
-// ---------------- Lease & Unified Queue tests ----------------
-
 #[test]
 fn issue_34_younger_lease_never_overtakes_queued_four_cpu_head_in_easy_and_group() {
-    // Exact reproduction of issue #34 in BOTH --sched easy AND --sched group:
-    // fixed 4-CPU pool, reserve 0, 4-CPU task running, 4-CPU task queued as head,
-    // later background lease (want 1) arrives -> must NOT start before release,
-    // and after holder exits, the 4-CPU head MUST start ahead of the lease!
     for sched in [SchedMode::Easy, SchedMode::Group] {
         let mut h = Harness::new(sched, 4, 0, 16_000);
         h.add_task(1, PriorityClass::Gate, rigid(4, 0), 30, "run-a");
@@ -483,7 +472,6 @@ fn issue_34_younger_lease_never_overtakes_queued_four_cpu_head_in_easy_and_group
             "{sched:?}: lease must wait until 4-CPU head frees capacity"
         );
         h.end_task(2, true);
-        // Settle FIFO creation for the now-admitted lease.
         let _ = h.step_and_settle_fifos(WireKind::Tick);
         assert!(
             h.state.world.leases[&lid].is_active(),
@@ -499,7 +487,6 @@ fn interactive_borrows_within_reserve_and_releases_repay_first() {
         h.add_lease(1, PriorityClass::Background, 4);
         assert_eq!(h.state.world.leases[&LeaseId(1)].root_charge_mc, 4000);
         assert_eq!(h.state.world.free_mc(), 0);
-        // Client workers acquire all 3 explicit tokens from lease 1's FIFO.
         *h.fifo_tokens.get_mut(&LeaseId(1)).unwrap() = 0;
 
         h.add_lease(2, PriorityClass::Interactive, 2);
@@ -517,8 +504,6 @@ fn interactive_borrows_within_reserve_and_releases_repay_first() {
         );
         assert_eq!(h.state.world.free_mc(), -((reserve as i64) * 1000));
 
-        // Lease 1 returns 1 token to its FIFO; armed taker collects it -> repays debt, then
-        // lease 3 can borrow within reserve!
         let armed_op = h.state.world.leases[&LeaseId(1)].taker_armed.unwrap();
         h.step_and_settle_fifos(WireKind::TokensTaken {
             op: armed_op,
@@ -536,14 +521,12 @@ fn shrinking_takes_back_only_free_tokens_and_counts_the_rest_as_debt() {
     let mut h = Harness::new(SchedMode::Fifo, 8, 0, 16_000);
     h.add_lease(1, PriorityClass::Gate, 8);
     assert_eq!(h.fifo_tokens[&LeaseId(1)], 7);
-    // 5 explicit tokens busy with workers, 2 free in FIFO.
     *h.fifo_tokens.get_mut(&LeaseId(1)).unwrap() = 2;
     h.state.world.pool_cpus = 4;
     h.state.world.sync_debt_after_involuntary();
     h.step_and_settle_fifos(WireKind::Tick);
     assert_eq!(h.state.world.leases[&LeaseId(1)].root_charge_mc, 6000);
     assert_eq!(h.state.world.free_mc(), -2000);
-    // 2 more tokens released back into FIFO -> armed taker reclaims them -> debt 0.
     let op = h.state.world.leases[&LeaseId(1)].taker_armed.unwrap();
     h.step_and_settle_fifos(WireKind::TokensTaken {
         op,
@@ -553,8 +536,6 @@ fn shrinking_takes_back_only_free_tokens_and_counts_the_rest_as_debt() {
     assert_eq!(h.state.world.leases[&LeaseId(1)].root_charge_mc, 4000);
     assert_eq!(h.state.world.free_mc(), 0);
 }
-
-// ---------------- Memory pressure & Policy tests ----------------
 
 #[test]
 fn under_memory_pressure_new_grants_get_no_memory() {
@@ -604,7 +585,6 @@ fn easy_does_not_starve_a_whole_machine_task_under_a_stream_of_small_ones() {
 #[test]
 fn easy_respects_priority_classes() {
     let mut h = Harness::new(SchedMode::Easy, 4, 0, 10_000);
-    // Submit in same batch so interactive wins over background!
     h.step(WireKind::ConnOpened {
         conn: ConnId(1),
         peer: None,
@@ -703,7 +683,6 @@ fn easy_clamps_an_oversized_request_so_it_can_run_alone() {
 
 #[test]
 fn fifo_clamps_minimums_and_interactive_reserve() {
-    // Wider than pool waits until machine empty, then clamps to pool.
     let mut h = Harness::new(SchedMode::Fifo, 4, 0, 16_000);
     h.add_task(1, PriorityClass::Gate, rigid(1, 0), 30, "");
     h.add_task(
@@ -723,7 +702,6 @@ fn fifo_clamps_minimums_and_interactive_reserve() {
     h.end_task(1, true);
     assert_eq!(h.task_grant(2), Some(pool::Grant { cpus: 4, mem: 0 }));
 
-    // Memory clamp to budget.
     let mut h = Harness::new(SchedMode::Fifo, 8, 0, 1000);
     h.add_task(
         1,
@@ -740,7 +718,6 @@ fn fifo_clamps_minimums_and_interactive_reserve() {
     );
     assert_eq!(h.task_grant(1), Some(pool::Grant { cpus: 2, mem: 1000 }));
 
-    // Interactive reserve used before clamping.
     let mut h = Harness::new(SchedMode::Fifo, 8, 2, 16_000);
     h.add_task(
         1,
@@ -782,10 +759,10 @@ fn fifo_clamps_minimums_and_interactive_reserve() {
 #[test]
 fn group_ordering_and_backfill_protect_oldest_run() {
     let mut h = Harness::new(SchedMode::Group, 8, 0, 10_000);
-    h.add_task(1, PriorityClass::Gate, rigid(4, 0), 10, "A"); // TaskId(1)
-    h.add_task(2, PriorityClass::Gate, rigid(8, 0), 60, "A"); // TaskId(2): A's big task
+    h.add_task(1, PriorityClass::Gate, rigid(4, 0), 10, "A");
+    h.add_task(2, PriorityClass::Gate, rigid(8, 0), 60, "A");
     for id in 3..7 {
-        h.add_task(id, PriorityClass::Gate, rigid(1, 0), 30, "B"); // TaskId(3..7)
+        h.add_task(id, PriorityClass::Gate, rigid(1, 0), 30, "B");
     }
     assert!((2..7).all(|id| !h.running(id)));
     h.end_task(1, true);
@@ -814,7 +791,7 @@ fn under_sustained_outside_load_the_oldest_runs_big_task_starts_at_half_the_core
 }
 
 #[test]
-fn the_snapshot_reports_outside_load_and_the_governed_share() {
+fn the_snapshot_reports_outside_and_competing_load_and_the_governed_share() {
     let mut h = Harness::new(SchedMode::Group, 14, 0, 16_000);
     h.state.world.config.feedback = true;
     for _ in 0..120 {
@@ -823,11 +800,8 @@ fn the_snapshot_reports_outside_load_and_the_governed_share() {
     let snap = h.snapshot();
     assert_eq!(snap.pool, 7);
     assert!((snap.outside - 14.0).abs() < 0.5, "{}", snap.outside);
-    assert!(
-        (snap.competing() - 11.0).abs() < 0.5,
-        "{}",
-        snap.competing()
-    );
+    let competing = snap.competing.expect("feedback measures competing load");
+    assert!((competing - 11.0).abs() < 0.5, "{competing}");
     let b = snapshot::brief(&snap);
     assert!(
         b.contains("competing load 11 cores, governed share 7"),
@@ -994,7 +968,6 @@ fn runs_are_recorded_when_they_start_and_when_they_finish() {
         Effect::Record { record } if matches!(record.as_ref(), EventRecord::RunStart(r) if r.group == "4242")
     )));
     h.end_task(1, true);
-    // Report PID 4242 dead in sample liveness -> run finishes!
     h.advance_ms(1000);
     let op = h.state.world.alloc_op();
     h.state
@@ -1058,7 +1031,6 @@ fn a_supervised_server_never_idle_exits_whatever_its_idle_time() {
     }
 }
 
-/// Asks an idle server to shut down: what it sends back, and whether it starts to leave.
 fn ask_to_shut_down(h: &mut Harness) -> (Vec<ServerFrame>, bool) {
     let conn = ConnId(77);
     h.step(WireKind::ConnOpened {
@@ -1100,7 +1072,6 @@ fn an_idle_supervised_server_refuses_shutdown_if_idle_without_saying_bye() {
         ServerFrame::Busy,
         "an idle server isn't busy: the requester must be able to tell why it stays"
     );
-    // It still serves.
     h.add_task(1, PriorityClass::Background, rigid(1, 0), 10, "g");
     assert!(h.running(1));
 }
@@ -1127,7 +1098,6 @@ fn a_supervised_server_says_so_in_its_status() {
     }
 }
 
-/// Asks the server to retire when idle on its own connection: its replies, and whether it leaves.
 fn ask_to_retire(h: &mut Harness) -> (Vec<ServerFrame>, bool) {
     let conn = ConnId(78);
     h.step(WireKind::ConnOpened {
@@ -1170,7 +1140,6 @@ fn a_supervised_server_asked_to_retire_leaves_exactly_when_its_work_drains() {
         "status says a retire is pending"
     );
 
-    // The server keeps governing: the waiter runs, and work arriving meanwhile is admitted.
     for _ in 0..3 {
         h.advance_ms(10_000);
         assert!(!leaves(&h.step(WireKind::Tick)), "left on a timer");
@@ -1190,7 +1159,6 @@ fn a_supervised_server_asked_to_retire_leaves_exactly_when_its_work_drains() {
         "work arriving while a retire is pending still runs"
     );
 
-    // A client that connected but hasn't asked yet would be dropped: wait for it too.
     let arriving = ConnId(90);
     h.step(WireKind::ConnOpened {
         conn: arriving,
@@ -1199,7 +1167,6 @@ fn a_supervised_server_asked_to_retire_leaves_exactly_when_its_work_drains() {
     });
     assert!(!leaves(&h.end_task(3, true)), "left with a client arriving");
 
-    // The last client gone: the server leaves in that very step.
     assert!(
         leaves(&h.step(WireKind::ConnClosed { conn: arriving })),
         "stayed once idle"
@@ -1230,8 +1197,6 @@ fn a_retire_that_finds_a_client_arriving_tries_again_on_the_next_fact_not_in_a_l
     h.advance_ms(1000);
     assert!(leaves(&h.step(WireKind::Tick)), "never tried again");
 }
-
-// ---------------- Signal & Wire Model tests ----------------
 
 static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1316,8 +1281,6 @@ fn a_model_line_is_read_strictly() {
     );
 }
 
-// ---------------- Runtime Door / Leave tests ----------------
-
 fn door_dir(tag: &str) -> PathBuf {
     let d = PathBuf::from("/tmp").join(format!("nd-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -1393,8 +1356,6 @@ fn leaving_keeps_the_socket_for_a_late_client_and_otherwise_holds_off_new_server
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// #259: a wrapper that gets `<sock>.start` and finds no socket starts a replacement, which
-/// exits 75 if the old server still holds `<sock>.lock`; nothing then starts another.
 #[test]
 fn a_starter_that_gets_the_start_lock_never_finds_the_socket_gone_and_the_server_lock_held() {
     let d = door_dir("exit");
@@ -1419,7 +1380,6 @@ fn a_starter_that_gets_the_start_lock_never_finds_the_socket_gone_and_the_server
         (t, rx)
     };
 
-    // Stopped by a signal: a starter already holds the start lock.
     let starter = locked("start", libc::LOCK_EX).unwrap();
     let (t, done) = exit(false);
     assert!(
@@ -1430,7 +1390,6 @@ fn a_starter_that_gets_the_start_lock_never_finds_the_socket_gone_and_the_server
     drop(starter);
     t.join().unwrap();
 
-    // Its socket already gone: a starter holding the start lock may be waiting on this server.
     let starter = locked("start", libc::LOCK_EX).unwrap();
     let (t, done) = exit(true);
     assert!(
@@ -1484,8 +1443,6 @@ fn water_fill_matches_fair_shares() {
     assert_eq!(t.iter().sum::<usize>(), 14);
 }
 
-// ---------------- #41 client unit tests ----------------
-
 #[test]
 fn a_lease_grant_is_its_tokens_alone() {
     assert_eq!(parse_grant_line("GRANT 4\n"), Some(4));
@@ -1521,24 +1478,23 @@ fn a_token_fifo_that_cannot_be_filled_is_removed() {
 
 #[test]
 fn a_task_is_served_only_while_its_wrapper_is_an_ancestor() {
-    // pid -> (ppid, pgid)
     let table: HashMap<i32, (i32, i32)> = [
         (1, (0, 1)),
-        (10, (1, 10)),  // grandparent wrapper
-        (20, (10, 20)), // parent / pgrp leader
-        (30, (20, 20)), // caller inside tree
-        (40, (1, 20)),  // double-forked orphan reparented to 1, still in pgrp 20
-        (50, (1, 50)),  // unrelated process
-        (99, (99, 99)), // cycle
+        (10, (1, 10)),
+        (20, (10, 20)),
+        (30, (20, 20)),
+        (40, (1, 20)),
+        (50, (1, 50)),
+        (99, (99, 99)),
     ]
     .into();
     assert!(is_served_by_parent(30, 20, &table));
     assert!(is_served_by_parent(30, 10, &table));
     assert!(is_served_by_parent(30, 1, &table));
-    assert!(is_served_by_parent(40, 10, &table)); // via pgrp leader 20 whose ppid is 10
-    assert!(!is_served_by_parent(30, 30, &table)); // self
-    assert!(!is_served_by_parent(30, 50, &table)); // unrelated
-    assert!(!is_served_by_parent(99, 10, &table)); // cycle terminates
+    assert!(is_served_by_parent(40, 10, &table));
+    assert!(!is_served_by_parent(30, 30, &table));
+    assert!(!is_served_by_parent(30, 50, &table));
+    assert!(!is_served_by_parent(99, 10, &table));
     assert_eq!(parent_socket_pid(Path::new("/tmp/n42.sock")), Some(42));
     assert_eq!(parent_socket_pid(Path::new("/tmp/not-a-pid.sock")), None);
 }
@@ -1547,32 +1503,60 @@ fn a_task_is_served_only_while_its_wrapper_is_an_ancestor() {
 fn done_is_said_only_once_the_command_has_really_exited() {
     let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
     let mut calls = 0;
-    let mut saw_done = false;
+    let mut reaped_at_done = None;
+    let cmd_pid = std::cell::Cell::new(0);
     let res = supervise_with_waiter(
         {
             let mut c = Command::new("sh");
             c.args(["-c", "sleep 0.05; exit 7"]);
             c
         },
-        |_, _| {},
+        |pid, _| cmd_pid.set(pid),
         |line| {
             if line == "DONE" {
-                saw_done = true;
+                let gone = unsafe { libc::kill(cmd_pid.get(), 0) } == -1
+                    && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                reaped_at_done = Some(gone);
             }
         },
         |_pid| {
             calls += 1;
             if calls == 1 {
-                Err(libc::EINTR) // retried
+                Err(libc::EINTR)
             } else {
-                Err(libc::EINVAL) // falls back to child.wait() before DONE
+                Err(libc::EINVAL)
             }
         },
     );
     assert_eq!(calls, 2);
-    assert!(saw_done);
+    assert_eq!(reaped_at_done, Some(true));
     let res = res.expect("CMD starts");
     assert_eq!((res.rc, res.cancelled), (7, false));
+}
+
+#[test]
+fn cmd_does_not_inherit_the_no_job_control_marker() {
+    let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+    let out = std::env::temp_dir().join(format!("nicely-njc-{}", std::process::id()));
+    let res = supervise(
+        {
+            let mut c = Command::new("sh");
+            c.args([
+                "-c",
+                r#"printf %s "${NICELY_NO_JOB_CONTROL-unset}" > "$1""#,
+                "sh",
+            ])
+            .arg(&out)
+            .env("NICELY_NO_JOB_CONTROL", "1");
+            c
+        },
+        |_, _| {},
+        |_| {},
+    );
+    let seen = std::fs::read_to_string(&out).unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(res.expect("CMD starts").rc, 0);
+    assert_eq!(seen, "unset");
 }
 
 #[test]
@@ -1580,7 +1564,6 @@ fn a_cancelled_commands_group_is_signalled_before_its_leader_is_reaped() {
     let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
     let flag = std::env::temp_dir().join(format!("nicely-cancel-{}", std::process::id()));
     let _ = std::fs::remove_file(&flag);
-    // Leader spawns a background sleeper in the same pgrp, touches flag, then sleeps until SIGKILL.
     let script = format!("sleep 30 & touch {}; sleep 30", flag.display());
     let flag_for_thread = flag.clone();
     let leader_pid = Arc::new(AtomicI32::new(0));
@@ -1606,7 +1589,6 @@ fn a_cancelled_commands_group_is_signalled_before_its_leader_is_reaped() {
         |line| {
             let lp = leader_pid.load(Ordering::Relaxed);
             if line == "DONE" && lp > 0 {
-                // Leader must still exist as an unreaped zombie when DONE is sent!
                 alive_at_done = unsafe { libc::kill(lp, 0) } == 0;
             }
         },
@@ -1651,7 +1633,6 @@ fn top_handoff_stays_in_newer_binary_on_same_protocol() {
         &server("0.7.0", identity::PROTOCOL + 1)
     ));
 
-    // Interactive `top` matches `should_handoff_top`.
     assert_eq!(
         top_handoff("0.9.3", &server("0.7.0", identity::PROTOCOL), false),
         TopHandoff::Stay
@@ -1669,7 +1650,6 @@ fn top_handoff_stays_in_newer_binary_on_same_protocol() {
         TopHandoff::Handoff
     );
 
-    // `--once` stays in this binary whenever the protocol matches, and flags a mismatch otherwise.
     assert_eq!(
         top_handoff("0.9.3", &server("0.7.0", identity::PROTOCOL), true),
         TopHandoff::Stay

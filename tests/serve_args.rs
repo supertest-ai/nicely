@@ -1,7 +1,3 @@
-//! End-to-end contract for host-owned server arguments, built-in `--sched group --feedback`
-//! defaults, `--no-feedback`, `server_start` / `status` / `top` `args_source`, and once-per-start
-//! ignored-env warning across all four start paths (`first_start`, `idle_exit`, `crash_restart`,
-//! `handoff_older_idle_server`) and `nicely ensure`.
 #[path = "support/scrubbed.rs"]
 mod scrubbed;
 use std::fs;
@@ -148,9 +144,6 @@ impl Harness {
         out
     }
 
-    /// The last `nicely: serving` line in serve.log, once there is one. A server prints it once
-    /// its listeners accept connections. Stderr is unbuffered, so only a line with its newline is
-    /// complete.
     fn serving_line(&self) -> String {
         let mut line = None;
         until("a server's serving line in serve.log", || {
@@ -251,23 +244,18 @@ const ALL_CASES: [SourceCase; 5] = [
     SourceCase::Neither,
 ];
 
-/// What a server started under `case` must run with, and what `nicely` must print.
 struct CaseSpec {
-    /// The `serve = ...` line for `config.toml`, empty when config has none.
     serve_toml: String,
     env_var: Option<String>,
     exp_sched: &'static str,
     exp_feedback: bool,
     exp_idle: u64,
-    /// The arguments the server must run with, whitespace normalised; `None` for the built-ins.
     exp_args: Option<&'static str>,
     exp_http: bool,
     exp_src: &'static str,
     exp_warn: usize,
 }
 
-/// The servers bind status port `127.0.0.1:0` themselves: a port picked here and released could
-/// be taken before a server binds it. A test reads the bound address from the serving line.
 fn spec(case: SourceCase) -> CaseSpec {
     const CFG_ARGS: &str = "--sched easy --no-feedback --idle-exit 0 --status-http 127.0.0.1:0";
     let serve_cfg = format!("serve = \"{CFG_ARGS}\"\n");
@@ -314,7 +302,6 @@ fn spec(case: SourceCase) -> CaseSpec {
     }
 }
 
-/// The status address in a serving line.
 fn served_status_addr(serving: &str) -> SocketAddr {
     let url = serving
         .split_once("status http http://")
@@ -323,7 +310,6 @@ fn served_status_addr(serving: &str) -> SocketAddr {
     url.split_once('/').unwrap().0.parse().unwrap()
 }
 
-/// A process's environment as text: `/proc` on Linux, `ps -E` (own processes) on macOS.
 fn server_env(pid: i32) -> String {
     if cfg!(target_os = "linux") {
         return String::from_utf8_lossy(&fs::read(format!("/proc/{pid}/environ")).unwrap()).into();
@@ -406,7 +392,6 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
                 !h.server_start_events().is_empty()
             });
             prev_starts = h.server_start_events().len();
-            // Reap the older server in the background once it retires so `kill(old_pid, 0)` sees it gone.
             let old_child = h.children.pop().unwrap();
             std::thread::spawn(move || {
                 let mut old_child = old_child;
@@ -418,7 +403,6 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
 
     h.write_config(&config_toml);
 
-    // Wrapper call #1: triggers server start (or retires older idle server and starts replacement).
     let mut c1 = h.cmd(&["--cpus", "1..4", "--", "sh", "-c", "echo ok"]);
     c1.env("SESSION_TOKEN", "starter-secret");
     if let Some(v) = env_var {
@@ -449,7 +433,6 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
         assert_ne!(h.server_pid(), Some(old_pid), "{path:?}/{case:?}");
     }
 
-    // Assert recorded server_start event matches effective config and source.
     until("new server_start event recorded", || {
         h.server_start_events().len() > prev_starts
     });
@@ -459,8 +442,6 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
     assert_eq!(s["feedback"], exp_feedback, "{path:?}/{case:?}: {s}");
     assert_eq!(s["idle_exit_s"], exp_idle, "{path:?}/{case:?}: {s}");
     assert_eq!(s["args_source"], exp_src, "{path:?}/{case:?}: {s}");
-    // The autostarted server outlives its starter, the client process that started it. So the
-    // server must not inherit the starter's secrets, but it must still inherit the starter's HOME.
     let env = server_env(h.server_pid().unwrap());
     let names: Vec<_> = env
         .split([' ', '\0'])
@@ -472,8 +453,6 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
         "{path:?}/{case:?}: server environment names {names:?}"
     );
 
-    // The new server names its args and their source in one stderr line (serve.log). The
-    // predecessors here log elsewhere, so the line is the new server's.
     let serving = h.serving_line();
     assert!(
         serving.contains(&format!("sched {exp_sched},"))
@@ -487,12 +466,10 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
         );
     }
 
-    // Assert live status --json agrees on sched and args_source.
     let snap = h.status_json();
     assert_eq!(snap["sched"], exp_sched, "{path:?}/{case:?}: {snap}");
     assert_eq!(snap["args_source"], exp_src, "{path:?}/{case:?}: {snap}");
 
-    // Assert status-http binding matches effective config.
     if exp_http {
         let http = get_http_status(served_status_addr(&serving));
         assert_eq!(http["sched"], exp_sched, "{path:?}/{case:?}: {http}");
@@ -504,7 +481,6 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
         );
     }
 
-    // Wrapper call #2: server is already up; MUST NOT print any ignored-env warning.
     let mut c2 = h.cmd(&["--cpus", "1..4", "--", "sh", "-c", "echo ok2"]);
     if let Some(v) = env_var {
         c2.env("NICELY_SERVE_ARGS", v);
@@ -526,8 +502,6 @@ fn first_start_matrix() {
     }
 }
 
-/// Precedence itself is pinned in `config.rs`; each restart path need only show it resolves the
-/// args afresh, so it runs the case where config and env differ (config wins, one warning).
 #[test]
 fn every_restart_path_resolves_serve_args_afresh() {
     for path in [
@@ -583,7 +557,6 @@ fn ensure_precedence_and_once_per_start_warning() {
             assert_eq!(get_http_status(addr)["args_source"], exp_src);
         }
 
-        // Second `nicely ensure`: server already answers, zero warnings.
         let mut c2 = h.cmd(&["ensure"]);
         if let Some(v) = env_var {
             c2.env("NICELY_SERVE_ARGS", v);
@@ -640,7 +613,6 @@ fn direct_serve_defaults_to_group_feedback_and_records_explicit_argv() {
 fn feedback_toggle_and_dependent_flags_contract() {
     let h = Harness::new("fb-flags");
 
-    // Dependent flags fail when --no-feedback is active (including overriding an earlier --feedback).
     for bad in [
         &["serve", "--no-feedback", "--queue-aware-growth"][..],
         &[
@@ -660,7 +632,6 @@ fn feedback_toggle_and_dependent_flags_contract() {
         );
     }
 
-    // Dependent flags succeed by default (without --feedback) and when --feedback overrides --no-feedback.
     for (tag, args, exp_fb, exp_qag, exp_base) in [
         (
             "qag-default",

@@ -1,4 +1,3 @@
-//! `nicely report`: offline utilisation report folded over `events-*.jsonl`.
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
@@ -38,7 +37,6 @@ fn report_usage() -> ! {
     std::process::exit(64)
 }
 
-/// Fold one or more `events-*.jsonl` files into a [`FoldState`].
 pub fn fold_files(paths: &[PathBuf], config: FoldConfig) -> Result<FoldState, String> {
     let mut state = FoldState::new(config);
     for path in paths {
@@ -152,7 +150,6 @@ fn write_bucket(out: &mut String, host: &str, name: &str, b: &BucketSummary) {
     );
 }
 
-/// Render the human-readable utilisation summary table.
 pub fn format_human(report: &FoldReport) -> String {
     let mut out = String::new();
     let host = &report.host;
@@ -222,9 +219,7 @@ pub fn format_human(report: &FoldReport) -> String {
     out
 }
 
-/// Escape a CSV field per RFC 4180 while stripping control characters (`\r`, `\n`, etc.) so
-/// each minute stays a single physical line, and neutralizing spreadsheet formula prefixes
-/// (`=`, `+`, `-`, `@`). Plain cause strings such as `cpu=0.50;mem=0.50` remain unquoted.
+// Constraint: spreadsheets run a field that starts with `=`, `+`, `-` or `@` as a formula.
 fn csv_escape_field(raw: &str) -> String {
     let mut sanitized: String = raw.chars().filter(|&c| !c.is_control()).collect();
     if sanitized.trim_start().starts_with(['=', '+', '-', '@']) {
@@ -246,7 +241,6 @@ fn csv_escape_field(raw: &str) -> String {
     }
 }
 
-/// Render the per-minute series as CSV.
 pub fn format_csv(report: &FoldReport) -> String {
     let mut out = String::from(
         "minute_utc,queued,running,ntasks,cpu_granted,cpu_ours,cpu_busy,cpu_runmean,mem_booked,mem_inslice,mem_real,mem_avail_mb,daemon_mem_mb,cause\n",
@@ -321,7 +315,6 @@ pub fn main(args: &[String]) -> i32 {
     };
 
     let paths = if options.paths.is_empty() {
-        // The running server's events, wherever it keeps them: a shared server's aren't ours.
         let server_state = crate::identity::live(&crate::sock_path()).and_then(|id| id.state);
         match discover_event_files(&server_state.map_or_else(crate::state_dir, PathBuf::from)) {
             Ok(p) => p,

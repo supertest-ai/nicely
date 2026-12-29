@@ -1,11 +1,3 @@
-//! nicely: a per-user CPU and memory governor for parallel tasks.
-//!
-//! `nicely serve` runs a pure-step, event-sourced server engine (`src/engine/`) inside a thin
-//! imperative runtime (`src/runtime/`). Leaf tasks (`nicely --cpus A..B ... -- CMD`) and
-//! jobserver leases (`nicely run -n N ... -- CMD`) share one unified scheduling queue and one
-//! conserved millicore pool. See `docs/adr/0001-pure-step-engine.md`.
-//!
-//! The per-user config file supplies governing and autostart defaults.
 mod agent;
 mod bench;
 mod bench_cli;
@@ -48,10 +40,8 @@ use crate::engine::types::{EngineConfig, SchedMode};
 use crate::pool::ChargeRule;
 use crate::runtime::ServeError;
 
-/// (physical, available now) memory in MB.
 #[allow(deprecated)]
 pub(crate) fn mem_mb() -> (usize, usize) {
-    // A test's fixed machine: its RAM is what's available.
     if let Some(m) = machine::fixed() {
         return (m.mem_avail, m.mem_avail);
     }
@@ -79,7 +69,6 @@ pub(crate) fn mem_mb() -> (usize, usize) {
             )
         };
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
-        // Free plus what the kernel can drop without writing anything out.
         let avail = (vm.free_count + vm.inactive_count + vm.purgeable_count + vm.speculative_count)
             as u64
             * page;
@@ -103,11 +92,8 @@ pub(crate) fn mem_mb() -> (usize, usize) {
     }
 }
 
-/// (pid, start time in mach ticks) -> cumulative CPU seconds the process ran at background or maintenance QoS.
-/// Keyed by start time too, so a reused pid can't look like a jump.
 pub(crate) type Yields = HashMap<(i32, u64), f64>;
 
-/// Background-QoS CPU of the processes in `table` outside `skip` (our own trees). macOS only.
 #[allow(deprecated)]
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 fn yield_counters(table: &HashMap<i32, (i32, f64, u64, i32)>, skip: &HashSet<i32>) -> Yields {
@@ -151,14 +137,11 @@ fn yielding_rate(prev: &Yields, cur: &Yields, dt: f64) -> f64 {
         / dt
 }
 
-/// pid -> (ppid, own + reaped children CPU seconds, memory KB, process group), for this user's
-/// processes.
 pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32)> {
     let table = runtime::sampler::full_proc_table();
     runtime::sampler::process_usage(&table)
 }
 
-/// Request fields are space-separated: whitespace, `%` and control bytes in a label are %XX.
 pub(crate) fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -170,7 +153,6 @@ pub(crate) fn enc(s: &str) -> String {
 
 pub(crate) use engine::wire::dec_wire as dec;
 
-/// A process's parent and short name (the executable's name as it was run).
 pub(crate) fn parent_and_name(pid: i32) -> Option<(i32, String)> {
     #[cfg(target_os = "macos")]
     {
@@ -208,7 +190,8 @@ fn machine_busy() -> f64 {
                 &mut count,
             )
         };
-        let t = info.cpu_ticks; // user, system, idle, nice
+        // Constraint: Mach orders cpu_ticks user, system, idle, nice.
+        let t = info.cpu_ticks;
         (t[0] + t[1] + t[3]) as f64 / 100.0
     }
     #[cfg(target_os = "linux")]
@@ -231,19 +214,14 @@ fn machine_busy() -> f64 {
     }
 }
 
-/// Memory (KB) and CPU time (s) of a task: the `ppid` tree under `root`, plus anything still in
-/// its process group when `own_pgrp` is true (so a descendant reparented away from the tree is
-/// still counted). When `own_pgrp` is false (Case 4: CMD shares the caller's foreground process
-/// group), walks only the `ppid` tree rooted at `root` so siblings in the caller's group are
-/// never sampled or killed.
-pub(crate) fn task_usage(root: i32, own_pgrp: bool) -> (u64, f64, Vec<i32>) {
+pub(crate) fn task_usage(root: i32, cmd_owns_its_pgrp: bool) -> (u64, f64, Vec<i32>) {
     let table = proc_table();
     let mut kids: HashMap<i32, Vec<i32>> = HashMap::new();
     for (&pid, &(ppid, ..)) in &table {
         kids.entry(ppid).or_default().push(pid);
     }
     let mut seen = HashSet::new();
-    let mut stack: Vec<i32> = if own_pgrp {
+    let mut stack: Vec<i32> = if cmd_owns_its_pgrp {
         table
             .iter()
             .filter(|(_, e)| e.3 == root)
@@ -263,7 +241,6 @@ pub(crate) fn task_usage(root: i32, own_pgrp: bool) -> (u64, f64, Vec<i32>) {
     (kb, cpu, seen.into_iter().collect())
 }
 
-/// Linux PSI `cpu some avg10` (percent), logged next to the count. None elsewhere.
 fn psi_some10() -> Option<f64> {
     let s = std::fs::read_to_string("/proc/pressure/cpu").ok()?;
     s.lines()
@@ -283,7 +260,6 @@ fn runtime_dir() -> PathBuf {
     PathBuf::from(base).join(format!("nicely-{}", uid()))
 }
 
-/// $XDG_STATE_HOME/nicely (default ~/.local/state/nicely): history, the event record, serve.log.
 pub(crate) fn state_dir() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .map_or_else(
@@ -293,12 +269,10 @@ pub(crate) fn state_dir() -> PathBuf {
         .join("nicely")
 }
 
-/// The server's socket: NICELY_SOCK, else the per-user default.
 pub(crate) fn sock_path() -> PathBuf {
     std::env::var_os("NICELY_SOCK").map_or_else(|| runtime_dir().join("nicely.sock"), PathBuf::from)
 }
 
-/// (admission rank, weight) of a priority class.
 fn class(c: &str) -> Option<(u8, u32)> {
     match c {
         "interactive" => Some((0, 4)),
@@ -315,8 +289,6 @@ pub(crate) fn now_ms() -> u128 {
         .as_millis()
 }
 
-// ---------------------------------------------------------------- client
-
 fn connect() -> UnixStream {
     UnixStream::connect(sock_path()).unwrap_or_else(|e| {
         eprintln!(
@@ -327,7 +299,6 @@ fn connect() -> UnixStream {
     })
 }
 
-/// The server's current snapshot: the first line a `WATCH`er gets. Exits 70 on any other reply.
 fn watch_snapshot() -> snapshot::Snapshot {
     let mut s = connect();
     writeln!(s, "WATCH").unwrap();
@@ -342,7 +313,6 @@ fn watch_snapshot() -> snapshot::Snapshot {
     }
 }
 
-/// Parses a lease's `GRANT <tokens>`.
 pub(crate) fn parse_grant_line(line: &str) -> Option<usize> {
     let g = line
         .trim_end_matches(['\r', '\n'])
@@ -352,8 +322,6 @@ pub(crate) fn parse_grant_line(line: &str) -> Option<usize> {
     (g > 0).then_some(g)
 }
 
-/// This user's private runtime directory (`0700`), made if missing: no other user's process may
-/// reach what is in it.
 pub(crate) fn private_runtime_dir() -> io::Result<PathBuf> {
     let dir = runtime_dir();
     std::fs::create_dir_all(&dir)?;
@@ -361,8 +329,6 @@ pub(crate) fn private_runtime_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Creates a private jobserver FIFO at `path`, pre-filled with `tokens` bytes.
-/// Unlinks `path` on any failure (including partial write when `tokens` exceeds pipe capacity).
 pub(crate) fn token_fifo(path: &Path, tokens: usize) -> io::Result<File> {
     let _ = std::fs::remove_file(path);
     let cpath = CString::new(path.to_string_lossy().as_bytes())
@@ -404,15 +370,13 @@ pub(crate) fn token_fifo(path: &Path, tokens: usize) -> io::Result<File> {
     }
 }
 
-/// Opens two blocking O_RDWR descriptors on a jobserver FIFO for `--jobserver-fds=R,W`.
 pub(crate) fn open_jobserver_fds(path: &Path) -> io::Result<(File, File)> {
     let r = OpenOptions::new().read(true).write(true).open(path)?;
     let w = OpenOptions::new().read(true).write(true).open(path)?;
     Ok((r, w))
 }
 
-/// Builds dual jobserver flags (`--jobserver-fds=R,W` + `--jobserver-auth=...`).
-/// Under a path containing whitespace, uses descriptor-only auth so GNU Make can parse it.
+// Constraint: GNU Make can't parse a `fifo:` path containing whitespace.
 pub(crate) fn jobserver_flags(r_fd: i32, w_fd: i32, path: &Path) -> String {
     let p = path.to_string_lossy();
     if p.chars().any(char::is_whitespace) {
@@ -422,16 +386,12 @@ pub(crate) fn jobserver_flags(r_fd: i32, w_fd: i32, path: &Path) -> String {
     }
 }
 
-/// Extracts `<pid>` from a `NICELY_PARENT` socket path named `n<pid>.sock`.
 pub(crate) fn parent_socket_pid(path: &Path) -> Option<i32> {
     let name = path.file_name()?.to_str()?;
     let pid_str = name.strip_prefix('n')?.strip_suffix(".sock")?;
     pid_str.parse::<i32>().ok().filter(|&p| p > 0)
 }
 
-/// Pure ancestry check over a `pid -> (ppid, pgid)` table: true iff `parent_pid` is a strict
-/// ancestor of `my_pid` (including PID 1) OR `my_pid`'s process-group leader is a child of
-/// `parent_pid` (recognising double-forked reparented children still in the task's process group).
 pub(crate) fn is_served_by_parent(
     my_pid: i32,
     parent_pid: i32,
@@ -440,7 +400,6 @@ pub(crate) fn is_served_by_parent(
     if my_pid <= 0 || parent_pid <= 0 || my_pid == parent_pid {
         return false;
     }
-    // Check strict ancestor chain (cycle-guarded, through PID 1).
     let mut cur = my_pid;
     let mut seen = HashSet::new();
     seen.insert(cur);
@@ -453,7 +412,6 @@ pub(crate) fn is_served_by_parent(
         }
         cur = ppid;
     }
-    // Check whether our process-group leader is a direct child of `parent_pid`.
     if let Some(&(_, pgid)) = table.get(&my_pid)
         && pgid > 0
         && let Some(&(leader_ppid, _)) = table.get(&pgid)
@@ -471,9 +429,6 @@ fn usage() -> ! {
     exit(64)
 }
 
-/// `r`'s value, or exits `64` with `nicely serve`'s error.
-/// The cgroup v2 ancestor capping this server's memory, its limit (MB), and the memory available
-/// under it, from `host_avail_mb` (MB).
 fn mem_ceiling(
     host_avail_mb: usize,
 ) -> (Option<runtime::sampler::MemCeiling>, Option<usize>, usize) {
@@ -527,6 +482,13 @@ enum TopHandoff {
     ProtocolMismatch,
 }
 
+fn other_server_not_yet_handed_to() -> Option<identity::Identity> {
+    if std::env::var_os("NICELY_HANDOFF").is_some() {
+        return None;
+    }
+    wrapper::other_server(&sock_path())
+}
+
 fn top_handoff(my_ver: &str, server: &identity::Identity, once: bool) -> TopHandoff {
     if !should_handoff_top(my_ver, server) {
         return TopHandoff::Stay;
@@ -542,10 +504,8 @@ fn top_handoff(my_ver: &str, server: &identity::Identity, once: bool) -> TopHand
     }
 }
 
-/// `nicely status [--json|--brief]`.
 fn status(flag: Option<&str>) {
-    // `nicely status | head -1` ends quietly when the reader goes, as `cat` does, instead of
-    // panicking on EPIPE (Rust ignores SIGPIPE).
+    // Constraint: Rust ignores SIGPIPE, so without this `nicely status | head -1` panics on EPIPE.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     match flag {
         Some("--json") => {
@@ -677,7 +637,6 @@ fn main() {
                 )
             };
             let mut served = serve(cfg.clone());
-            // A supervised server replaces one a wrapper or `nicely ensure` started, once it's idle.
             if options.supervised
                 && matches!(served, Err(ServeError::AlreadyRunning(_)))
                 && wrapper::took_over(&sock_path())
@@ -713,15 +672,7 @@ fn main() {
             }
             exit(lease::run(n, &options, machine_cpus))
         }
-        // The server's own binary reads its state: it speaks that server's protocol.
-        // For `top`, stay in the newer binary when the server speaks the same protocol so UI
-        // improvements work even while an older server is still busy. With `--once`, never hand
-        // off to another binary (older binaries don't know `--once`): stay when the protocol
-        // matches and fail clearly on a protocol mismatch.
-        Some("status")
-            if std::env::var_os("NICELY_HANDOFF").is_none()
-                && let Some(id) = wrapper::other_server(&sock_path()) =>
-        {
+        Some("status") if let Some(id) = other_server_not_yet_handed_to() => {
             exit(wrapper::exec_server_binary(&id))
         }
         Some("top") => {
@@ -741,9 +692,8 @@ fn main() {
                     }
                 },
             };
-            if std::env::var_os("NICELY_HANDOFF").is_none()
-                && let Some(id) = wrapper::other_server(&sock_path())
-            {
+            if let Some(id) = other_server_not_yet_handed_to() {
+                // Constraint: older nicely binaries don't know `top --once`, so it is never handed off.
                 match top_handoff(&identity::current_version(), &id, once.is_some()) {
                     TopHandoff::Stay => {}
                     TopHandoff::Handoff => exit(wrapper::exec_server_binary(&id)),
@@ -761,8 +711,6 @@ fn main() {
             }
             exit(top::main(once));
         }
-        // For a supervisor: never hands off, whatever serves the socket, and whether or not
-        // this user governs; a server must be there for the status endpoint either way.
         Some("ensure") if args.len() == 1 => exit(wrapper::ensure(&sock_path())),
         Some("retire") => exit(retire::main(&args[1..], &sock_path())),
         Some("status") => status(args.get(1).map(String::as_str)),
@@ -779,7 +727,6 @@ fn main() {
     }
 }
 
-/// `nicely replay PATH [--events] [--charge-rule whole|peak]`.
 fn replay(args: &[String]) -> ! {
     let Some(path) = args.first() else {
         usage();
@@ -812,7 +759,6 @@ fn replay(args: &[String]) -> ! {
     exit(0)
 }
 
-/// `nicely replay-export --out DIR [PATH...]`.
 fn replay_export(args: &[String]) -> ! {
     let options = cli::ReplayExportOptions::try_parse_from(args).unwrap_or_else(|_| usage());
     match runtime::replay::export::export_segments(&state_dir(), &options.out, &options.paths) {

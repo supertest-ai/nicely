@@ -1,5 +1,3 @@
-//! A jobserver lease asked for as `nicely run` asks: the client makes its own FIFO and sends its
-//! descriptor with `REQ` over `SCM_RIGHTS` (ADR 0002 §4).
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read};
@@ -9,7 +7,6 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-/// A FIFO of the test's own at `path`, open read-write and non-blocking.
 pub fn own_fifo(path: &Path) -> File {
     let _ = std::fs::remove_file(path);
     let c = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
@@ -22,7 +19,6 @@ pub fn own_fifo(path: &Path) -> File {
         .unwrap()
 }
 
-/// Sends `line` (with a newline added) and `fd`, if any, in one message.
 pub fn send(s: &UnixStream, line: &str, fd: Option<RawFd>) {
     let bytes = format!("{line}\n");
     let mut iov = libc::iovec {
@@ -49,7 +45,6 @@ pub fn send(s: &UnixStream, line: &str, fd: Option<RawFd>) {
     assert_eq!(n, bytes.len() as isize, "{}", io::Error::last_os_error());
 }
 
-/// Connects to `sock`, sends `REQ want gate proto=P` with `fd` and returns the first reply line.
 pub fn ask(sock: &Path, want: usize, proto: u64, fd: Option<RawFd>) -> (UnixStream, String) {
     let s = UnixStream::connect(sock).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
@@ -59,7 +54,6 @@ pub fn ask(sock: &Path, want: usize, proto: u64, fd: Option<RawFd>) -> (UnixStre
     (s, line.trim_end().to_string())
 }
 
-/// Tokens waiting in `fifo` now.
 #[allow(dead_code)]
 pub fn tokens_in(fifo: &mut File) -> usize {
     let mut buf = [0u8; 256];

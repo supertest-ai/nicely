@@ -1,4 +1,3 @@
-//! End-to-end tests of `nicely serve --status-http <loopback-addr>` (`GET /v1/status`).
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -17,10 +16,6 @@ const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 const MACHINE: &str = "cpus=8,mem_avail=16000";
 const GUARD: Duration = Duration::from_secs(30);
 
-/// The status address the server on `stderr` bound, from its `nicely: serving` line, printed once
-/// its listeners accept connections. Servers here bind `127.0.0.1:0` themselves: a port picked
-/// by the test and released could be taken before the server binds it. Stderr is unbuffered, so
-/// only a line with its newline is complete.
 fn served_status_addr(stderr: &std::path::Path) -> SocketAddr {
     let mut line = None;
     until("the server serves", || {
@@ -132,7 +127,6 @@ impl Env {
         self.spawn(&args, group, thread_id);
     }
 
-    /// `nicely ARGS` against this server, from `group` and `thread_id`.
     fn spawn(&mut self, args: &[&str], group: &str, thread_id: &str) {
         let child = self
             .reaper
@@ -180,7 +174,6 @@ impl Drop for Env {
 fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
     let mut env = Env::new("live", &["--charge-rule", "whole"]);
 
-    // Idle baseline.
     let idle = get_status(env.addr);
     assert_eq!(idle["schema_version"], 2);
     assert_eq!(idle["version"], env!("CARGO_PKG_VERSION"));
@@ -195,7 +188,6 @@ fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
     assert!(idle["ts_ms"].as_u64().unwrap() > 0);
     assert!(!idle["host"].as_str().unwrap().is_empty());
 
-    // Read-only method / route checks.
     let post = http_raw(
         env.addr,
         "POST /v1/status HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
@@ -209,7 +201,6 @@ fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
     let other = http_raw(env.addr, "GET /other HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(other.starts_with("HTTP/1.1 404 Not Found\r\n"), "{other}");
 
-    // Fill all 8 CPUs with 2 running tasks (same thread duplicated) + 1 queued task (second thread).
     env.spawn_held("g1", "t1", "4", "thread:beta");
     env.spawn_held("g2", "t2", "4", "thread:beta");
     until("2 running tasks on status http", || {
@@ -217,7 +208,6 @@ fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
         s["running"] == 2 && s["cpus_used"] == 8
     });
 
-    // A `nicely run` lease waiting for CPUs is queued demand, and its wait ages the queue.
     env.spawn(&["run", "-n", "2", "--", "true"], "g4", "thread:alpha");
     until("the waiting lease counts as queued and ages", || {
         let s = get_status(env.addr);
@@ -236,7 +226,6 @@ fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
         },
     );
 
-    // Release tasks -> returns to idle with empty active_threads.
     env.release_all();
     until("returns to idle", || {
         let s = get_status(env.addr);
@@ -246,7 +235,6 @@ fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
             && s["active_threads"] == serde_json::json!([])
     });
 
-    // Normal --status-http start omits status_http_error from server_start.
     let starts = server_start_records(&env.dir);
     assert_eq!(starts.len(), 1, "expected one server_start: {starts:?}");
     assert!(
@@ -256,7 +244,6 @@ fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
     );
 }
 
-/// Every key in `v`, at any depth.
 fn keys(v: &serde_json::Value, out: &mut Vec<String>) {
     match v {
         serde_json::Value::Object(m) => {
@@ -321,27 +308,22 @@ fn a_tasks_uid_is_in_local_status_and_its_events_but_never_in_v1_status() {
 
 #[test]
 fn shutdown_if_idle_releases_status_http_port_before_bye() {
-    // No request goes to the port first: on macOS a just-closed request socket's teardown can make
-    // a bind fail for a moment after the listener has gone. The server's serving line says it
-    // bound the port.
+    // Constraint: on macOS a just-closed request socket can make a bind fail for a moment, so no
+    // request goes to the port first.
     let mut env = Env::new("leave", &[]);
     let addr = env.addr;
 
-    // Send SHUTDOWN_IF_IDLE over the Unix socket and read BYE.
     let mut sock = UnixStream::connect(env.dir.join("s")).expect("connect unix sock");
     sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     writeln!(sock, "SHUTDOWN_IF_IDLE").unwrap();
     let mut line = String::new();
     BufReader::new(sock).read_line(&mut line).unwrap();
     assert_eq!(line.trim(), "BYE");
-    // The address is free once BYE is read, while the server may still be exiting, so a
-    // replacement server can bind it.
     let freed = TcpListener::bind(addr);
     let _ = env.server.wait();
     assert!(freed.is_ok(), "{addr} still held after BYE: {freed:?}");
 }
 
-/// Read all `server_start` records from `$XDG_STATE_HOME/nicely/events-*.jsonl`.
 fn server_start_records(state_home: &std::path::Path) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(state_home.join("nicely")) else {
@@ -364,7 +346,6 @@ fn server_start_records(state_home: &std::path::Path) -> Vec<serde_json::Value> 
     out
 }
 
-/// `nicely serve --status-http <addr>` on an isolated socket, with stderr kept in `dir`.
 fn serve_on_taken_port(dir: &std::path::Path, addr: &str, extra: &[&str]) -> Command {
     let mut c = scrubbed::command(NICELY);
     c.args(["serve", "--pool", "8", "--status-http", addr])
@@ -380,7 +361,6 @@ fn serve_on_taken_port(dir: &std::path::Path, addr: &str, extra: &[&str]) -> Com
 
 #[test]
 fn http_status_reports_container_budget_only_after_first_container_mem_task() {
-    // Off: container_* fields omitted.
     let plain = Env::new("cbudget-off", &[]);
     let off = get_status(plain.addr);
     assert!(off.get("container_budget_mb").is_none(), "{off}");
@@ -388,7 +368,6 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
     assert!(off.get("container_vm_mem_mb").is_none(), "{off}");
     drop(plain);
 
-    // Fake docker present: before any --container-mem task, probe does not run and fields stay omitted.
     let script_dir = tempfile::tempdir().unwrap();
     let probe_marker = script_dir.path().join("probe-ran");
     let fake_docker = script_dir.path().join("fake-docker");
@@ -401,8 +380,8 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
         ),
     )
     .unwrap();
-    // Installed by another process: an exec of a file this process wrote could find a write
-    // descriptor that another test's forked child inherited still open (ETXTBSY, Linux).
+    // Constraint: copy with a child process, not fs::copy: a write descriptor this process holds
+    // leaks into other tests' forks, and exec of the copy then fails with ETXTBSY (Linux).
     assert!(
         scrubbed::command("install")
             .args(["-m", "755"])
@@ -412,8 +391,8 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
             .unwrap()
             .success()
     );
-    // macOS assesses a new executable on its first exec, one at a time across the host, which
-    // under load takes tens of seconds. Pay it now, untimed; the warm run touches nothing.
+    // Constraint: macOS assesses each new executable on its first exec, one at a time across the
+    // host, which under load takes tens of seconds; run it once, untimed, before any deadline.
     assert!(
         scrubbed::command(&fake_docker)
             .env("FAKE_DOCKER_WARM", "1")
@@ -434,7 +413,6 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
         .env("XDG_STATE_HOME", &dir)
         .env("NICELY_TEST_MACHINE", MACHINE)
         .env("NICELY_TEST_DOCKER", &fake_docker)
-        // The fake answers; a slow start under load mustn't read as docker timing out.
         .env("NICELY_TEST_DOCKER_TIMEOUT_MS", "3600000")
         .stderr(fs::File::create(dir.join("server.stderr")).unwrap())
         .spawn()
@@ -451,8 +429,6 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
         "docker probe must not run before any --container-mem task"
     );
 
-    // First --container-mem task triggers the probe; while running, default host budget switches
-    // to floor(0.75 * (16000 - 8192)) = 5856 MB, then returns to 12000 MB after completion.
     let mut task = reaper
         .adopt(&mut scrubbed::command(NICELY))
         .args([
@@ -492,7 +468,6 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
     fs::write(dir.join("go"), "").unwrap();
     assert!(task.wait().unwrap().success());
 
-    // Wait for the server to process the finished task's disconnect and refresh the HTTP snapshot.
     until("first cmem task completes on server", || {
         let s = get_status(addr);
         s["running"] == 0 && s["queued"] == 0

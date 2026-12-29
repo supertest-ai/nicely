@@ -1,12 +1,11 @@
-//! End-to-end tests of `nicely --cpus ... -- cmd` against a real `nicely serve`.
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-/// The wire protocol the server on `sock` says it speaks, from its identity beside the socket.
 fn proto(sock: &Path) -> u64 {
     let id = fs::read_to_string(format!("{}.identity.json", sock.display())).unwrap();
     serde_json::from_str::<serde_json::Value>(&id).unwrap()["protocol"]
@@ -20,10 +19,7 @@ mod reap;
 mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
-/// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
-/// How long a test waits for a condition or a process before calling it hung. Only a hang guard:
-/// no test depends on anything happening within a given time, so a loaded machine is just slower.
 const GUARD: Duration = Duration::from_secs(30);
 
 struct Env {
@@ -34,7 +30,7 @@ struct Env {
 }
 
 impl Env {
-    /// A server with its own socket and runtime dir. Short paths: macOS sockets max out at 104 bytes.
+    // Constraint: a macOS socket path holds at most 104 bytes.
     fn new(tag: &str, serve_args: &[&str]) -> Env {
         Self::with_machine(tag, serve_args, MACHINE)
     }
@@ -43,7 +39,6 @@ impl Env {
         Self::serving_from(Path::new(NICELY), tag, serve_args, machine)
     }
 
-    /// A server run from the executable at `exe`.
     fn serving_from(exe: &Path, tag: &str, serve_args: &[&str], machine: &'static str) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("lw-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -55,7 +50,7 @@ impl Env {
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
-            .env("XDG_STATE_HOME", &dir) // the event record per test, not the user's
+            .env("XDG_STATE_HOME", &dir)
             .env("NICELY_LOG", dir.join("server.jsonl"))
             .env("NICELY_TEST_MACHINE", machine)
             .stderr(Stdio::null())
@@ -70,7 +65,6 @@ impl Env {
         wait_for(&e.dir.join("s"));
         fs::write(
             e.dir.join("hold"),
-            // Runs until FILE exists in the test's dir, or the dir is gone (the test ended).
             "#!/bin/sh\nd=$(dirname \"$0\")\nwhile [ ! -e \"$d/${1:-go}\" ]; do [ -e \"$d/hold\" ] || exit 1; sleep 0.02; done\n",
         )
         .unwrap();
@@ -82,12 +76,10 @@ impl Env {
         e
     }
 
-    /// `hold [FILE]`: a command that runs until `go(FILE)` (default "go"); its task label is "hold".
     fn hold(&self) -> String {
         self.dir.join("hold").display().to_string()
     }
 
-    /// The pid a command wrote to `f` (`echo $$ > f`), once the write is complete.
     fn pid(&self, f: &str) -> i32 {
         until(&format!("a pid in {f}"), || self.read(f).parse().ok())
     }
@@ -100,12 +92,12 @@ impl Env {
         let mut c = scrubbed::command(NICELY);
         c.args(args)
             .env("NICELY", "1")
-            .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+            .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("NICELY_CGROUP", "0")
             .env("XDG_STATE_HOME", &self.dir)
-            .env("NICELY_TEST_MACHINE", self.machine) // a server it starts, if any
+            .env("NICELY_TEST_MACHINE", self.machine)
             .current_dir(&self.dir);
         self.reaper.adopt(&mut c);
         c
@@ -127,7 +119,6 @@ impl Drop for Env {
     }
 }
 
-/// Polls `f` until it returns something; panics (hang guard) after GUARD.
 fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     let t = Instant::now();
     loop {
@@ -143,7 +134,6 @@ fn wait_for(p: &Path) {
     until(&format!("saw {}", p.display()), || p.exists().then_some(()));
 }
 
-/// Waits for `c` to exit (killing it if the hang guard fires).
 fn finish(mut c: Child) -> std::process::ExitStatus {
     let t = Instant::now();
     loop {
@@ -158,8 +148,6 @@ fn finish(mut c: Child) -> std::process::ExitStatus {
     }
 }
 
-/// Waits until the server lists a task labelled `task` in `list` ("running" or "queue"), and
-/// returns that task as the server shows it.
 fn until_listed(e: &Env, list: &str, task: &str) -> serde_json::Value {
     until(&format!("{task} in {list}"), || {
         status_json(e)[list]
@@ -188,7 +176,6 @@ fn blocks_until_its_minimum_fits_and_substitutes_the_grant() {
         .spawn()
         .unwrap();
     wait_for(&e.dir.join("a"));
-    // Only 1 CPU is free: a task needing 2..4 waits for `a`, then gets all 4.
     let b = e
         .nicely(&[
             "--cpus",
@@ -269,11 +256,9 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
         .spawn()
         .unwrap();
     until_listed(&e, "queue", "b");
-    a.kill().unwrap(); // SIGKILL: no DONE, no cleanup in the wrapper
+    a.kill().unwrap();
     a.wait().unwrap();
-    // The command waits indefinitely unless the server reclaims its grant and stops it.
     assert!(finish(b).success());
-    // The orphaned command was stopped too.
     let pid = e.pid("pid");
     until("orphaned command stopped", || {
         (unsafe { libc::kill(pid, 0) } != 0).then_some(())
@@ -281,21 +266,14 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
     wait_for(&e.dir.join("worker-stopped"));
 }
 
-// The only test where a nested wrapper's pool must start at its parent's real grant (one 2 CPUs
-// too big fails it; one 1 CPU too big does not: issue #272), where NICELY_PARENT is exported, and
-// where the nested server accepts its children.
 #[test]
 fn nested_wrappers_subdivide_the_parent_grant_without_deadlock() {
     let e = Env::new("nest", &["--pool", "4", "--mem-budget", "4000"]);
-    // Each nested task appends "S <cpus> <outer>" once granted and "E <cpus> <outer>" before it
-    // ends: appends are ordered, so the log's order is the order of events (no clocks needed).
     fs::write(
         e.dir.join("t.sh"),
         "echo \"S $NICELY_CPUS $OUTER\" >> log; sleep 0.3; echo \"E $NICELY_CPUS $OUTER\" >> log\n",
     )
     .unwrap();
-    // Outer 1 (2 CPUs) runs three nested tasks wanting 2 each at once; outer 2 (2 CPUs) runs one
-    // wanting 1..2 and one wanting 3, more than its parent has (clamped, not a deadlock).
     let o1 = e
         .nicely(&[
             "--cpus",
@@ -343,7 +321,6 @@ fn nested_wrappers_subdivide_the_parent_grant_without_deadlock() {
         "{log}"
     );
     for outer in ["1", "2"] {
-        // CPUs held at once by one outer's nested tasks never exceed its own grant of 2.
         let ev: Vec<i64> = log
             .lines()
             .map(|l| l.split_whitespace().collect::<Vec<_>>())
@@ -393,7 +370,6 @@ fn interactive_goes_ahead_of_earlier_background_waiters() {
     until_listed(&e, "queue", "background");
     let ia = waiter("interactive");
     until_listed(&e, "queue", "interactive");
-    // Both wait, the background task first; then `a` ends.
     e.go("go");
     assert!(finish(a).success() && finish(ia).success() && finish(bg).success());
     assert_eq!(e.read("order"), "interactive\nbackground");
@@ -410,7 +386,6 @@ fn interactive_starts_at_once_on_credit_within_the_reserve() {
         .spawn()
         .unwrap();
     wait_for(&e.dir.join("a"));
-    // `a` holds the whole pool until told to go: ia can only finish first on credit.
     let ia = e
         .nicely(&[
             "--cpus",
@@ -430,7 +405,6 @@ fn interactive_starts_at_once_on_credit_within_the_reserve() {
     assert!(finish(a).success());
 }
 
-/// Off (NICELY unset or not 1): the command runs at its declared width, silently, touching nothing.
 #[test]
 fn when_off_it_runs_the_command_at_its_ceiling_silently_without_a_server_or_history() {
     for setting in [None, Some("0"), Some("")] {
@@ -467,7 +441,6 @@ fn when_off_it_runs_the_command_at_its_ceiling_silently_without_a_server_or_hist
             "",
             "{setting:?}: no output"
         );
-        // The server never heard of it, and no memory history was written.
         let log = e.read("server.jsonl");
         assert!(
             !log.contains("\"want\""),
@@ -480,7 +453,6 @@ fn when_off_it_runs_the_command_at_its_ceiling_silently_without_a_server_or_hist
     }
 }
 
-/// Off with --off-cpus: the command runs at that width (capped at the machine), not the ceiling.
 #[test]
 fn when_off_it_runs_at_the_off_width_instead_of_the_ceiling() {
     let e = Env::new("offw", &["--pool", "4"]);
@@ -523,7 +495,6 @@ fn when_off_it_runs_at_the_off_width_instead_of_the_ceiling() {
     );
 }
 
-/// Governed, --off-cpus changes nothing: the grant follows --cpus.
 #[test]
 fn when_governed_the_off_width_is_ignored() {
     let e = Env::new("offg", &["--pool", "4", "--reserve", "0"]);
@@ -548,7 +519,6 @@ fn when_governed_the_off_width_is_ignored() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2");
 }
 
-/// A python one-liner that keeps MB megabytes resident (touched), then holds them for SECS.
 fn hog(mb: u32, secs: f32) -> String {
     format!(
         "import time; b = bytearray({mb} << 20); b[::4096] = b'x' * len(b[::4096]); time.sleep({secs})"
@@ -558,16 +528,12 @@ fn hog(mb: u32, secs: f32) -> String {
 #[test]
 fn a_task_over_its_memory_grant_is_killed_reported_and_fails() {
     let hog600 = format!("exec python3 -c \"{}\"", hog(600, 10.0));
-    // The hog is double-forked: its parent exits, so it leaves the tree, but not the process group.
-    // It holds past GUARD and off the test's pipes, so only a kill ends it before the check below.
     let orphan = format!(
         "(python3 -c \"{}\" </dev/null >/dev/null 2>&1 & echo $! > pid) ; sleep 10",
         hog(600, 60.0)
     );
-    // (row, wrapper env, CMD). Every row is granted 100 MB (cap max(1.5x, +256 MB) = 356 MB).
     #[allow(unused_mut)]
     let mut rows = vec![
-        // No cgroup (macOS, or NICELY_CGROUP=0): the wrapper polls the task's tree.
         ("watchdog", vec![("NICELY_CGROUP", "0")], hog600),
         (
             "watchdog, reparented hog",
@@ -579,7 +545,6 @@ fn a_task_over_its_memory_grant_is_killed_reported_and_fails() {
     rows.extend([
         (
             "oom in the scope",
-            // A caller that hid the session bus (to keep Chromium in its cgroup) must still get a scope.
             vec![
                 ("NICELY_CGROUP", "1"),
                 ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent"),
@@ -611,10 +576,6 @@ fn a_task_over_its_memory_grant_is_killed_reported_and_fails() {
             "{row}: {err}"
         );
         if row.starts_with("watchdog") {
-            // The wrapper reports `peak.max(cap)` to the server. The sampler kills the task before
-            // the sampler records that sample's peak. The reported peak can therefore equal the
-            // cap. The server writes the oom event when the report arrives. That can happen after
-            // the wrapper exits.
             let oom = until("an oom event in the server's log", || {
                 e.read("server.jsonl")
                     .lines()
@@ -626,7 +587,6 @@ fn a_task_over_its_memory_grant_is_killed_reported_and_fails() {
                 oom["peak_mb"].as_u64().is_some_and(|p| p >= 356),
                 "{row}: {oom}"
             );
-            // And the history records a killed run, so the next run asks for more.
             let h = history(&e, "oom");
             assert!(
                 h.len() == 1 && h[0].ends_with(" killed"),
@@ -642,10 +602,6 @@ fn a_task_over_its_memory_grant_is_killed_reported_and_fails() {
     }
 }
 
-/// Runs `nicely --cpus 1 --mem-per-worker DECLARED --key KEY -- sh -c 'echo {mem} >> m-KEY; <hog MB>'`
-/// RUNS times; returns each run's grant and whether it succeeded. The hog holds its memory until
-/// the file go-KEY exists (or it's killed). With `release`, each run is let go once the server
-/// shows its peak; without, it holds until the watchdog kills it.
 fn history_runs(
     e: &Env,
     key: &str,
@@ -677,8 +633,6 @@ fn history_runs(
             .spawn()
             .unwrap();
         if release {
-            // A process that exits between two samples isn't measured on macOS (the footprint
-            // peak is read from live processes), so wait until the server shows the peak.
             until(&format!("{key}'s peak in status"), || {
                 let t = until_listed(e, "running", key);
                 (t["peak_mb"].as_u64()? >= u64::from(mb) * 9 / 10).then_some(())
@@ -699,12 +653,9 @@ fn history_runs(
 #[test]
 fn memory_history_raises_the_declaration_but_never_lowers_it() {
     let e = Env::new("hist", &["--pool", "4", "--mem-budget", "8000"]);
-    // Over-declared (1 GB per worker, really ~200 MB): the declaration stands, run after run.
     let r = history_runs(&e, "over", "1G", 200, 3, true);
     assert!(r.iter().all(|x| x.1), "{r:?}");
     assert!(r.iter().all(|x| x.0 == 1024), "{r:?}");
-    // Under-declared (50 MB, really ~600 MB, over the 306 MB cap): killed once (it holds its
-    // memory until the watchdog sees it), then it fits and converges on the measured peak.
     let mut r = history_runs(&e, "under", "50M", 600, 1, false);
     r.extend(history_runs(&e, "under", "50M", 600, 3, true));
     assert_eq!((r[0].0, r[0].1), (50, false), "{r:?}");
@@ -715,14 +666,11 @@ fn memory_history_raises_the_declaration_but_never_lowers_it() {
     );
 }
 
-// Only this runs real enforcement (watchdog or MemoryMax) on an undeclared task over its history and checks it isn't killed.
 #[test]
 fn a_task_that_declared_no_memory_is_charged_from_history_but_never_killed_for_it() {
-    // A `docker build` measures only the client: its history may say a few MB while the build it
-    // asked for uses gigabytes. Without a declaration, history is a charge, not a limit.
     let e = Env::new("nodecl", &["--pool", "2", "--mem-budget", "4000"]);
     let cgroups: &[&str] = if cfg!(target_os = "linux") {
-        &["0", "1"] // the watchdog, then the scope or slice
+        &["0", "1"]
     } else {
         &["0"]
     };
@@ -743,9 +691,7 @@ fn a_task_that_declared_no_memory_is_charged_from_history_but_never_killed_for_i
             .output()
             .unwrap()
         };
-        // A small first run: history now sizes the task at a few tens of MB.
         assert!(run(&hog(30, 0.5)).status.success());
-        // Then it uses far more than any cap on that grant would allow.
         let out = run(&hog(600, 0.5));
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "NICELY_CGROUP={cgroup}: {err}");
@@ -766,8 +712,6 @@ fn a_task_that_declared_no_memory_is_charged_from_history_but_never_killed_for_i
 
 #[test]
 fn an_unmeasured_task_is_granted_what_it_declared_whatever_its_history_says() {
-    // Its real work runs elsewhere (a `docker build`, in the daemon): what nicely measured of it
-    // neither sizes nor narrows it, and doesn't size the task's measured runs either.
     let e = Env::new(
         "unmeas",
         &["--pool", "8", "--mem-budget", "4000", "--sched", "group"],
@@ -793,18 +737,13 @@ fn an_unmeasured_task_is_granted_what_it_declared_whatever_its_history_says() {
             .collect();
         (got[0], got[1])
     };
-    // A measured run that declared no memory (so no cap): 300 MB, next to no CPU at 8 workers.
     assert_eq!(run(&[], 300, "a").0, 8);
-    // Unmeasured: its whole declared width and memory, though history says 2 CPUs and more memory.
     assert_eq!(run(&["--mem", "1G", "--unmeasured"], 900, "b"), (8, 1024));
-    // A measured run again: sized by the measured run alone (2 CPUs, the 300 MB), not the
-    // unmeasured one's 900 MB.
     let (cpus, mem) = run(&[], 300, "c");
     assert_eq!(cpus, 2);
     assert!((300..900).contains(&mem), "{mem} MB");
 }
 
-/// The history file path the wrapper keeps for `key` under the test's state dir.
 fn history_file(e: &Env, key: &str) -> PathBuf {
     let dir = e.dir.join("nicely/mem");
     fs::read_dir(&dir)
@@ -819,7 +758,6 @@ fn history_file(e: &Env, key: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("no history for {key} in {}", dir.display()))
 }
 
-/// The lines of the memory/duration history the wrapper keeps for `key` under the test's state dir.
 fn history(e: &Env, key: &str) -> Vec<String> {
     fs::read_to_string(history_file(e, key))
         .unwrap()
@@ -830,13 +768,7 @@ fn history(e: &Env, key: &str) -> Vec<String> {
 
 #[test]
 fn a_class_orders_admission_but_never_changes_process_priority() {
-    // Classes act in the server's queue only (interactive_goes_ahead_of_earlier_background_waiters),
-    // never as OS priority or QoS: a clamp ranks governed work below ungoverned work, and macOS's
-    // background clamp starves a task outright on a saturated machine. Each class's task is read
-    // from outside (ps) and compared with a plain child of the test, so the caller's own priority
-    // (31 in a login session, 20 under a CI runner) doesn't matter.
     let e = Env::new("qos", &["--pool", "4", "--mem-budget", "4000"]);
-    // Holds until NAME.go exists; exits if the test's directory is gone.
     let hold = |name: &str| {
         format!(
             "echo $$ > {name}.pid; while [ ! -e {name}.go ]; do [ -e {name}.pid ] || exit 1; sleep 0.02; done"
@@ -867,8 +799,7 @@ fn a_class_orders_admission_but_never_changes_process_priority() {
             .spawn()
             .unwrap();
         let task = pid(cls);
-        // macOS lowers a busy timeshare thread's priority for a moment under load, so wait for a
-        // reading where both agree; a clamp (background 4, utility 20) never gets there.
+        // Constraint: macOS lowers a busy timeshare thread's priority for a moment under load.
         let t = Instant::now();
         let (mut got, mut want);
         loop {
@@ -889,7 +820,6 @@ fn a_class_orders_admission_but_never_changes_process_priority() {
     let _ = plain.wait();
 }
 
-/// The peak MB history recorded for `key` (the last run).
 fn recorded_peak(e: &Env, key: &str) -> u64 {
     let f = fs::read_dir(e.dir.join("nicely/mem"))
         .unwrap()
@@ -914,8 +844,6 @@ fn recorded_peak(e: &Env, key: &str) -> u64 {
 
 #[test]
 fn history_records_a_peak_between_two_samples() {
-    // The task touches 300 MB, frees it at once and lingers: the 200 ms sampler sees almost none of
-    // it, but the recorded peak must, or the next request under-asks and gets killed at its cap.
     let e = Env::new("short", &["--pool", "2", "--mem-budget", "4000"]);
     let c = e
         .nicely(&[
@@ -939,14 +867,11 @@ fn history_records_a_peak_between_two_samples() {
 
 #[test]
 fn history_never_counts_what_ran_before_the_wrapper() {
-    // A caller that ran something big, then exec'd nicely (a shim, `sh -c '...; exec nicely ...'`):
-    // the kernel's record of reaped children survives exec on Linux, but it isn't this task's.
     let e = Env::new("before", &["--pool", "2", "--mem-budget", "4000"]);
     let script = format!(
         "python3 -c \"b = bytearray(600 << 20); b[::4096] = b'x' * len(b[::4096])\"; \
          exec {NICELY} --cpus 1 --mem 100M --key before -- true"
     );
-    // The same environment the suite's wrappers get, on a shell that then execs one.
     let env = e.nicely(&[]);
     let c = scrubbed::command("sh")
         .args(["-c", &script])
@@ -962,8 +887,6 @@ fn history_never_counts_what_ran_before_the_wrapper() {
 #[cfg(target_os = "macos")]
 #[test]
 fn history_never_counts_a_mapped_files_pages_on_macos() {
-    // macOS measures phys_footprint, which leaves out clean file pages: a task that maps and reads a
-    // 300 MB file costs little RAM, and its next request mustn't ask for 300 MB.
     let e = Env::new("mapped", &["--pool", "2", "--mem-budget", "4000"]);
     fs::write(e.dir.join("big"), vec![1u8; 300 << 20]).unwrap();
     let c = e
@@ -989,9 +912,6 @@ fn history_never_counts_a_mapped_files_pages_on_macos() {
 #[cfg(target_os = "linux")]
 #[test]
 fn history_in_a_scope_never_counts_file_pages_charged_elsewhere() {
-    // In a scope the peak is the scope's memory.peak: what was charged to it. A file already in the
-    // page cache (charged to this test's cgroup) costs the task nothing new when it maps and reads it,
-    // so its next request mustn't ask for 300 MB, though its resident size does count those pages.
     let e = Env::new("mapped-scope", &["--pool", "2", "--mem-budget", "4000"]);
     fs::write(e.dir.join("big"), vec![1u8; 300 << 20]).unwrap();
     let _ = fs::read(e.dir.join("big")).unwrap();
@@ -1031,7 +951,6 @@ fn history_in_a_scope_records_the_scopes_cpu_time() {
         .spawn()
         .unwrap();
     assert!(finish(c).success());
-    // `times`: the shell's and its children's user and system time, "XmY.ZZs" each.
     let shell: f64 = e
         .read("times")
         .split_whitespace()
@@ -1080,8 +999,6 @@ fn requests_carry_the_expected_duration_from_history() {
         })
         .collect();
     assert_eq!(est[0], 0, "unknown on the first run: {est:?}");
-    // The second request carries the first run's duration as its history recorded it: at least the
-    // 0.5 s it slept, at most the whole first run as the test saw it.
     let recorded: u64 = history(&e, "d")[0]
         .split_whitespace()
         .nth(2)
@@ -1123,8 +1040,6 @@ fn easy_mode_waits_for_a_minimum_that_does_not_fit_and_still_reclaims_after_a_cr
         .spawn()
         .unwrap();
     wait_for(&e.dir.join("pid"));
-    // 2..4 can't start on the 1 free CPU: it waits for its minimum, reserved for all 4 when `a`
-    // gives its 3 back.
     let b = e
         .nicely(&[
             "--cpus",
@@ -1167,7 +1082,6 @@ fn group_mode_starts_a_range_at_what_is_free_and_a_single_width_waits_for_all_of
         .spawn()
         .unwrap();
     until_listed(&e, "running", "a");
-    // 2 of the 4 are free: a range from 2 starts on them rather than wait for its top.
     let b = e
         .nicely(&[
             "--cpus",
@@ -1183,7 +1097,6 @@ fn group_mode_starts_a_range_at_what_is_free_and_a_single_width_waits_for_all_of
         .unwrap();
     assert!(finish(b).success());
     assert_eq!(e.read("b"), "2");
-    // A single width waits for all of it.
     let c = e
         .nicely(&[
             "--cpus",
@@ -1228,8 +1141,6 @@ fn a_grant_is_capped_at_the_cores_the_task_has_used() {
         assert!(finish(c).success());
         e.read(f)
     };
-    // The first run gets the whole range; it sleeps, using next to no CPU, so the next run is
-    // capped at the bottom of its range.
     assert_eq!(run("first"), "8");
     assert_eq!(run("second"), "2");
 }
@@ -1237,8 +1148,6 @@ fn a_grant_is_capped_at_the_cores_the_task_has_used() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_nested_task_stays_in_its_parents_cgroup() {
-    // Otherwise its memory escapes the parent's measurement and its MemoryMax (seen: a nested
-    // `moon run` learned 37 MB while its children used 1.9 GB in scopes of their own).
     let e = Env::new("cg", &["--pool", "4", "--mem-budget", "4000"]);
     let path = format!(
         "{}:{}",
@@ -1265,7 +1174,6 @@ fn a_nested_task_stays_in_its_parents_cgroup() {
     assert_eq!(e.read("inner"), e.read("outer"));
 }
 
-/// The group of each request the server saw, in order.
 fn groups(e: &Env) -> Vec<String> {
     e.read("server.jsonl")
         .lines()
@@ -1307,11 +1215,9 @@ fn nicely_group_is_inherited_through_nested_wrappers() {
 #[test]
 fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
     let e = Env::new("moon", &["--pool", "4", "--mem-budget", "4000"]);
-    // A process named `moon`: our own binary under that name (macOS reports a symlink by its
-    // target's name and kills a copied system binary), running the task through `nicely run`.
     let moon = e.dir.join("moon");
-    // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other tests' children
-    // forked meanwhile, and exec of the copy fails with ETXTBSY (Linux) until they exec.
+    // Constraint: copy with a child process, not fs::copy: a write descriptor this process holds
+    // leaks into other tests' forks, and exec of the copy then fails with ETXTBSY (Linux).
     assert!(
         scrubbed::command("cp")
             .arg(NICELY)
@@ -1332,14 +1238,12 @@ fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
             &format!("{inner}; true"),
         ])
         .env("NICELY", "1")
-        .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+        .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("NICELY_SOCK", e.dir.join("s"))
         .env("XDG_RUNTIME_DIR", &e.dir)
         .env("NICELY_CGROUP", "0")
         .env("XDG_STATE_HOME", &e.dir)
         .env("NICELY_TEST_MACHINE", MACHINE)
-        // A real moon is no nicely: this one must stay itself, not hand `run` off to the server's
-        // binary (on Linux the hand-off replaces this process, and its name, in place).
         .env("NICELY_HANDOFF", "1")
         .current_dir(&e.dir)
         .spawn()
@@ -1350,7 +1254,6 @@ fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
     assert_eq!(groups(&e), vec![pid]);
 }
 
-/// `nicely status --json`, parsed.
 fn status_json(e: &Env) -> serde_json::Value {
     let out = scrubbed::command(NICELY)
         .args(["status", "--json"])
@@ -1374,7 +1277,6 @@ fn status_json_shows_each_task_with_its_run_and_task_labels() {
         "sj",
         &["--pool", "4", "--mem-budget", "4000", "--sched", "group"],
     );
-    // A checkout on a branch.
     let repo = e.dir.join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
     fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/top-demo\n").unwrap();
@@ -1397,7 +1299,6 @@ fn status_json_shows_each_task_with_its_run_and_task_labels() {
             .is_some_and(|r| r.len() == 2)
             .then_some(s)
     });
-    // The schema agents read: stable names, units in the name.
     for k in [
         "schema",
         "t_ms",
@@ -1512,15 +1413,11 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
         "wait",
         &["--pool", "2", "--mem-budget", "4000", "--sched", "easy"],
     );
-    // A history for the holder (1 CPU of 2, leaving 1 CPU free so app:b would fit now and is
-    // genuinely held by app:a's EASY reservation rather than a CPU shortfall).
     let c = e
         .nicely(&["--cpus", "1", "--key", "h", "--", "sleep", "1"])
         .spawn()
         .unwrap();
     assert!(finish(c).success());
-    // As if it took ten minutes: it won't overrun while the waiters report (an overrun task's end
-    // is unknown, and so is the start of whatever waits on it).
     let mem = e.dir.join("nicely/mem");
     let f = fs::read_dir(&mem)
         .unwrap()
@@ -1539,7 +1436,7 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
             Instant::now(),
             e.nicely(&["--cpus", cpus, "--", "true"])
                 .env("MOON_TARGET", target)
-                .env("NICELY_WAIT_EVERY", "2") // seconds between lines; 15 by default
+                .env("NICELY_WAIT_EVERY", "2")
                 .stderr(err)
                 .spawn()
                 .unwrap(),
@@ -1556,9 +1453,6 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
     until_listed(&e, "queue", "app:a");
     let (tb, b) = waiter("app:b", "1");
     until_listed(&e, "queue", "app:b");
-    // Both have said where they stand before the holder ends, and `a` has waited long enough
-    // (6 s, 3 intervals: at most 4 lines throttled, about 6 not) for throttling to show: the
-    // server tells it where it stands each second.
     until("a wait line from each", || {
         (ta.elapsed() >= Duration::from_secs(6)
             && !lines("app:a", "nicely: waiting").is_empty()
@@ -1577,9 +1471,7 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
     let first = &wa[0];
     assert!(first.starts_with("nicely: waiting for 2 cpu"), "{first}");
     assert!(first.contains("position 1, blocked by cpu"), "{first}");
-    // ~Ns until the holder's expected end.
     assert!(first.contains("expected start ~"), "{first}");
-    // Throttled: at most one line per NICELY_WAIT_EVERY of waiting (the server says once a second).
     assert!(
         wa.len() as u64 <= wall_a.as_secs() / 2 + 1,
         "{} lines in {wall_a:?}: {wa:?}",
@@ -1706,8 +1598,6 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
             "--",
             "sh",
             "-c",
-            // Inside a task, `nicely run` accepts memory flags. The flags change nothing because
-            // the task already booked its memory.
             r#""$1" run -n 2 -- python3 "$2" && "$1" run -n 8 --mem-per-worker 900M -- python3 "$2""#,
             "sh",
             NICELY,
@@ -1722,12 +1612,16 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
 #[test]
 fn a_top_level_nicely_run_unlinks_its_fifo_when_its_command_cannot_start() {
     let e = Env::new("run-miss", &["--pool", "4", "--mem-budget", "4000"]);
+    let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    fs::create_dir_all(&rt).unwrap();
+    fs::set_permissions(&rt, fs::Permissions::from_mode(0o755)).unwrap();
     let out = e
         .nicely(&["run", "-n", "2", "--", "./missing"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(127), "{out:?}");
-    let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    let mode = fs::metadata(&rt).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "runtime dir mode {mode:o}");
     let leftover: Vec<_> = fs::read_dir(&rt)
         .into_iter()
         .flatten()
@@ -1747,7 +1641,7 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
             "--",
             "sh",
             "-c",
-            r#"unset NICELY_CPUS; "$1" run -n 1048576 -- ./missing"#,
+            r#"unset NICELY_CPUS; "$1" run -n 1048576 -- ./missing; rc=$?; ls "$NICELY_PARENT"-r*.fifo; exit $rc"#,
             "sh",
             NICELY,
         ])
@@ -1756,7 +1650,10 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
     assert_eq!(out.status.code(), Some(127), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("./missing"), "{stderr}");
-    // No leftover private fifos in runtime dir.
+    assert!(
+        out.stdout.is_empty(),
+        "fifo left while the task runs: {out:?}"
+    );
     let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
     let leftover: Vec<_> = fs::read_dir(&rt)
         .into_iter()
@@ -1784,7 +1681,6 @@ fn nicely_run_books_its_memory_with_the_server() {
         .nicely(&[&run[..], &["--", "sh", "-c", hold]].concat())
         .spawn()
         .unwrap();
-    // Two tokens book 300 + 2 × 100 MB.
     let status = until("the lease holding both tokens", || {
         let s = status_json(&e);
         let held = s["leases"].as_array()?.first()?["tokens"] == 2;
@@ -1823,7 +1719,6 @@ fn nicely_run_with_an_untrusted_parent_leases_from_the_server_and_says_so() {
             "4|unset",
         ),
         (
-            // Wrappers older than 0.6.0 export no NICELY_PARENT_START; such a parent is not trusted.
             "parent without start time",
             &[
                 "--cpus",
@@ -1850,7 +1745,6 @@ fn nicely_run_with_an_untrusted_parent_leases_from_the_server_and_says_so() {
         assert!(out.status.success(), "{row}: {out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains(&said), "{row}: stderr: {stderr}");
-        // The leased command never sees the untrusted parent.
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
             printed,
@@ -1955,7 +1849,6 @@ fn issue_34_younger_lease_never_overtakes_queued_head_e2e_in_easy_and_group() {
             !e.dir.join("lease_started").exists(),
             "{mode}: younger lease started while 4-CPU holder ran"
         );
-        // Release holder: 4-CPU head MUST start ahead of the younger lease!
         e.go("go");
         assert!(finish(holder).success());
         until("head started", || {
@@ -1975,7 +1868,6 @@ fn issue_34_younger_lease_never_overtakes_queued_head_e2e_in_easy_and_group() {
 #[test]
 fn a_task_killed_by_sigkill_stops_its_group_while_sigpipe_leaves_helpers() {
     let e = Env::new("sig-cancel", &["--pool", "2", "--mem-budget", "4000"]);
-    // 1. SIGKILL to command leader -> wrapper cancels the rest of the process group.
     let kill_script = "sleep 30 & echo $! > helper.pid; echo $$ > leader.pid; sleep 30";
     let child = e
         .nicely(&["--cpus", "1", "--", "sh", "-c", kill_script])
@@ -1990,7 +1882,6 @@ fn a_task_killed_by_sigkill_stops_its_group_while_sigpipe_leaves_helpers() {
         (unsafe { libc::kill(hpid, 0) != 0 }).then_some(())
     });
 
-    // 2. SIGPIPE to command leader -> NOT cancellation, helper stays alive until we stop it.
     let pipe_script = "sleep 30 & echo $! > pipe_helper.pid; kill -PIPE $$";
     let child2 = e
         .nicely(&["--cpus", "1", "--", "sh", "-c", pipe_script])
@@ -2009,7 +1900,6 @@ fn a_task_killed_by_sigkill_stops_its_group_while_sigpipe_leaves_helpers() {
 
 #[test]
 fn open_ended_cpu_ranges_scale_to_machine_and_govern_cleanly() {
-    // 1. Idle 8-core machine: both 1.. and 1..all get all 8 CPUs, and share room under contention.
     let e = Env::new("open-idle", &["--mem-budget", "16000", "--reserve", "0"]);
     for (i, spec) in ["1..", "1..all"].into_iter().enumerate() {
         let key = format!("open-idle-{i}");
@@ -2060,7 +1950,6 @@ fn open_ended_cpu_ranges_scale_to_machine_and_govern_cleanly() {
     e.go("go");
     assert!(finish(holder).success());
 
-    // 2. Memory bounds workers with --mem-per-worker (and fixed --mem).
     let em = Env::new("open-mem", &["--pool", "8", "--mem-budget", "1000"]);
     let out = em
         .nicely(&[
@@ -2100,7 +1989,6 @@ fn open_ended_cpu_ranges_scale_to_machine_and_govern_cleanly() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3 3 1000");
 
-    // 3. Edge case: A > machine_cpus (4.. and 4..all on a 2-core machine match 4..4).
     let small = Env::with_machine(
         "open-small",
         &["--mem-budget", "4000", "--reserve", "0"],
@@ -2131,8 +2019,6 @@ fn open_ended_cpu_ranges_scale_to_machine_and_govern_cleanly() {
         );
     }
 
-    // 4. Nested wrappers with open-ended ranges subdivide the parent's grant without deadlocking.
-    // Put the inner invocations in a script so the outer wrapper does not substitute their `{cpus}`/`{mem}`.
     fs::write(
         e.dir.join("open-inner.sh"),
         "nicely --cpus 1.. --mem-per-worker 200M --key open-nested-1 -- sh -c 'echo {cpus} {mem}'\n\
@@ -2171,8 +2057,6 @@ fn open_ended_cpu_ranges_scale_to_machine_and_govern_cleanly() {
 
 #[test]
 fn without_a_task_slice_a_task_never_sees_a_cgroup_parent() {
-    // NICELY_CGROUP=0 (and macOS): no slice, so a stale value from the caller mustn't reach the task's command,
-    // where `docker create --cgroup-parent` would put containers somewhere nobody measures.
     let e = Env::new("nocgp", &["--pool", "2", "--mem-budget", "4000"]);
     let out = e
         .nicely(&[
@@ -2239,9 +2123,6 @@ fn task_events(dir: &Path) -> Vec<serde_json::Value> {
 fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
     let e = Env::new("cargs", &["--pool", "4", "--mem-budget", "4000"]);
 
-    // Without a task slice (`Env::nicely` sets NICELY_CGROUP=0), declared memory caps each
-    // container at the task's hard cap (100M -> max(150, 100 + 256) = 356m), and NICELY_TASK_ID
-    // matches the label value.
     let out = e
         .nicely(&[
             "--cpus",
@@ -2268,7 +2149,6 @@ fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
     );
     assert_eq!(env_id1, id1);
 
-    // Without declared memory there is no cap to pass, and each task gets a distinct task id.
     let out = e
         .nicely(&[
             "--cpus",
@@ -2291,7 +2171,6 @@ fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
     assert_eq!(env_id2, id2);
     assert_ne!(id1, id2, "separate tasks must receive distinct task ids");
 
-    // Nested governed task keeps its parent's NICELY_TASK_ID and NICELY_CONTAINER_ARGS.
     let out = e
         .nicely(&[
             "--cpus",
@@ -2326,7 +2205,6 @@ fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
     assert_ne!(outer_id, id1);
     assert_ne!(outer_id, id2);
 
-    // Governing off (NICELY=0): unset, even if stale values were in the caller's environment.
     let out = e
         .nicely(&[
             "--cpus",
@@ -2350,7 +2228,6 @@ fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset|unset");
 
-    // Ungoverned fallback (no server reachable): unset, clearing any stale values.
     let out = e
         .nicely(&[
             "--cpus",
@@ -2395,7 +2272,6 @@ fn task_id_correlates_label_env_status_and_events_including_nested_tasks() {
     let label_id = extract_task_id(cargs, "--label=nicely.task=");
     assert_eq!(env_id, label_id);
 
-    // Live server status exposes the exact same task_id.
     let running = until_listed(&e, "running", "outer-1");
     assert_eq!(
         running["task_id"].as_str(),
@@ -2406,7 +2282,6 @@ fn task_id_correlates_label_env_status_and_events_including_nested_tasks() {
     e.go("go");
     assert!(finish(child).success());
 
-    // Event record for the top-level task carries the same task_id.
     let ev = until("task event for outer-1", || {
         task_events(&e.dir)
             .into_iter()
@@ -2418,7 +2293,6 @@ fn task_id_correlates_label_env_status_and_events_including_nested_tasks() {
         "event task_id must match label and status: {ev}"
     );
 
-    // Nested task inherits the parent's env, label, and event task_id.
     assert_eq!(e.read("nested_out"), out);
     let nested_ev = until("nested task event for inner-1", || {
         task_events(&e.dir)
@@ -2437,7 +2311,6 @@ fn task_id_wire_compat_with_older_wrapper_and_older_server() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
 
-    // 1. Newer server + older wrapper (WANT omits task_id=): granted cleanly; status & event omit task_id.
     let e = Env::new("tid-compat", &["--pool", "4", "--mem-budget", "4000"]);
     let mut s = UnixStream::connect(e.dir.join("s")).unwrap();
     writeln!(
@@ -2471,8 +2344,6 @@ fn task_id_wire_compat_with_older_wrapper_and_older_server() {
         "older wrapper TaskRecord should omit task_id: {ev}"
     );
 
-    // 2. Older server + newer wrapper: an older server that ignores unknown WANT k=v fields
-    //    (including task_id=) grants the newer wrapper cleanly, and WANT carries the same id.
     let fake_sock = e.dir.join("old-srv.sock");
     let listener = UnixListener::bind(&fake_sock).unwrap();
     let srv = std::thread::spawn(move || {
@@ -2519,7 +2390,6 @@ fn task_id_wire_compat_with_older_wrapper_and_older_server() {
     );
 }
 
-/// User + system seconds of a shell and its children, from `times` ("XmY.ZZs" each), in ms.
 #[cfg(target_os = "linux")]
 fn times_ms(times: &str) -> u64 {
     let s: f64 = times
@@ -2532,9 +2402,6 @@ fn times_ms(times: &str) -> u64 {
     (s * 1000.0).round() as u64
 }
 
-/// CMD that starts SCRIPT as a systemd user service in the task's `$NICELY_CGROUP_PARENT`, the way
-/// dockerd starts a container given `--cgroup-parent`: outside CMD's process tree. With `wait`, CMD
-/// waits for it and fails with it.
 #[cfg(target_os = "linux")]
 fn in_cgroup_parent(script: &str, wait: bool) -> String {
     format!(
@@ -2548,7 +2415,6 @@ fn in_cgroup_parent(script: &str, wait: bool) -> String {
 fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task() {
     let e = Env::new("cgp", &["--pool", "4", "--mem-budget", "4000"]);
     let burn = e.dir.join("burn");
-    // Two busy loops until `stop`; then their CPU time and the wall time they ran for.
     fs::write(
         &burn,
         "#!/bin/sh\ncd \"$(dirname \"$0\")\"\nb() { while [ ! -e stop ]; do :; done; }\nt0=$(date +%s%N)\nb & b & wait\nt1=$(date +%s%N)\necho $(( (t1 - t0) / 1000000 )) > wall\ntimes > svc\n",
@@ -2576,8 +2442,6 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
         .env("NICELY_CGROUP", "1")
         .spawn()
         .unwrap();
-    // The server charges the service's CPU to the task while it runs, though no process of the
-    // task's tree uses any.
     until("the server to count the service's CPU for the task", || {
         status_json(&e)["running"].as_array()?.first()?["cpu_ms"]
             .as_u64()
@@ -2585,7 +2449,6 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
     });
     e.go("stop");
     assert!(finish(c).success());
-    // Containers get the same slice through $NICELY_CONTAINER_ARGS.
     let cargs_line = e.read("cargs");
     let (cgp, cargs) = cargs_line
         .split_once('|')
@@ -2597,12 +2460,10 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
     );
     let svc = times_ms(&e.read("svc"));
     let wall: u64 = e.read("wall").parse().unwrap();
-    // Capped at the grant's 1 CPU: two loops got no more than one core's time.
     assert!(
         svc <= wall * 13 / 10 + 100,
         "two loops used {svc} ms of CPU in {wall} ms under a 1-CPU grant"
     );
-    // And counted in the task's history.
     let line = history(&e, "outside").pop().unwrap();
     let cpu: u64 = line
         .split_whitespace()
@@ -2613,8 +2474,6 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
         cpu + 50 >= svc,
         "recorded {cpu} ms, the service used {svc} ms"
     );
-    // So is the most it kept busy at once, which sizes its width (`history::cap`): about the one
-    // core it was held to, though the task's own processes kept none busy.
     let peak_mc: u64 = line
         .split_whitespace()
         .nth(4)
@@ -2626,8 +2485,6 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
 #[cfg(target_os = "linux")]
 #[test]
 fn work_left_in_the_tasks_cgroup_parent_stops_with_the_task() {
-    // A container still running when CMD exits would otherwise keep using a grant that's been
-    // given back.
     let e = Env::new("cgp-left", &["--pool", "2", "--mem-budget", "4000"]);
     let left = e.dir.join("left");
     fs::write(
@@ -2664,9 +2521,6 @@ fn work_left_in_the_tasks_cgroup_parent_stops_with_the_task() {
 #[test]
 fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_before_its_charge_goes_without_restarting_the_server()
  {
-    // When a wrapper is SIGKILLed on Linux, the server must immediately kill and stop that
-    // task's slice (including any sibling scope/container placed in it) without restarting the
-    // server, while leaving a concurrent second task's slice untouched.
     let mut e = Env::new(
         "cgp-kill",
         &["--pool", "4", "--mem-budget", "4000", "--reserve", "0"],
@@ -2680,9 +2534,6 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_before_its_charge_goes_w
     let sib2_unit = format!("nicely-test-sib2-{test_pid}");
 
     let launch_with_sibling = |e: &Env, tag: &str, unit: &str, hold_file: &str| {
-        // Place the long-running child in a sibling scope under `$NICELY_CGROUP_PARENT`, in its
-        // own session (`setsid`, so CMD's pgid SIGTERM cannot reach it) and ignoring SIGTERM
-        // (like a container PID 1), so only the server's slice reap can kill and remove it.
         let cmd = format!(
             concat!(
                 "printf '%s' \"$NICELY_CGROUP_PARENT\" > slice-{tag}.tmp && mv slice-{tag}.tmp slice-{tag}; ",
@@ -2745,8 +2596,6 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_before_its_charge_goes_w
         e.read("sib-2.err")
     );
 
-    // Confirm task 1 is running with a registered pgid and its sibling scope is in a distinct
-    // process group.
     let t1_pgid = until("task 1 pgid in status", || {
         status_json(&e)["running"]
             .as_array()?
@@ -2760,9 +2609,6 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_before_its_charge_goes_w
         "sibling scope must be in its own process group so pgid SIGTERM alone cannot stop it"
     );
     until_listed(&e, "running", "slice-reap-2");
-    // C needs the CPUs A holds, so it is granted only once the server releases them. It then
-    // records whether A's slice still held anything: the server must not release A's CPUs and
-    // memory while A's escaped, TERM-ignoring sibling still runs.
     let c_cmd = format!(
         "cat {}/cgroup.events > seen 2>/dev/null || echo gone > seen",
         slice1_dir.display()
@@ -2783,8 +2629,6 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_before_its_charge_goes_w
         .unwrap();
     until_listed(&e, "queue", "slice-reap-3");
 
-    // SIGKILL the first wrapper: no DONE, no wrapper cleanup. Reap must happen without any
-    // server restart (and even before the test reaps the dead wrapper process).
     a.kill().unwrap();
 
     let slice_active = |name: &str| {
@@ -2816,13 +2660,11 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_before_its_charge_goes_w
         "A's charge went while its slice still ran: {seen}"
     );
 
-    // Server stayed running the whole time (no restart).
     assert!(
         e.server.try_wait().unwrap().is_none(),
         "server must remain running without restart"
     );
 
-    // Second task's slice, sibling scope, and running status must be completely untouched.
     assert!(
         slice2_dir.exists(),
         "second task's slice must remain untouched"
@@ -2847,7 +2689,6 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_before_its_charge_goes_w
         "first task must no longer be running: {snap}"
     );
 
-    // Cleanly finish the second task and verify its slice and sibling scope stop too.
     e.go("hold2");
     assert!(finish(b).success());
     until("second task slice and sibling to stop cleanly", || {
@@ -2859,7 +2700,6 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_before_its_charge_goes_w
 #[test]
 fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_cmem_container_args()
 {
-    // Test machine without fake docker -> container budget is off.
     let e = Env::new(
         "cmem-fold",
         &["--pool", "4", "--mem-budget", "1000", "--reserve", "0"],
@@ -2883,8 +2723,6 @@ fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_c
         .unwrap();
     wait_for(&e.dir.join("out"));
 
-    // Client sees only its own memory share (100 MB), while non-slice NICELY_CONTAINER_ARGS
-    // (Env::nicely sets NICELY_CGROUP=0) carries cap_mb(300) = max(450, 300 + 256) = 556m.
     let line = e.read("out");
     let parts: Vec<&str> = line.split('|').collect();
     assert_eq!(parts.len(), 3, "unexpected output: {line:?}");
@@ -2895,13 +2733,10 @@ fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_c
         "--memory=556m --memory-swap=556m --label=nicely.task=",
     );
 
-    // Server shows the combined host reservation (100 + 300 = 400 MB) and no VM container budget.
     let snap = status_json(&e);
     assert!(snap.get("container_budget_mb").is_none(), "{snap}");
     assert_eq!(snap["mem_reserved_mb"], 400, "{snap}");
 
-    // A second task needing 400M + 300M = 700M exceeds the remaining 600M host budget and queues
-    // on `mem` until the first finishes.
     let second = e
         .nicely(&[
             "--cpus",
@@ -2924,9 +2759,6 @@ fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_c
     assert!(finish(first).success());
     assert!(finish(second).success());
 
-    // Non-sliced watchdog caps only the client's own process tree (containers get their own cap via
-    // NICELY_CONTAINER_ARGS): `--mem 100M --container-mem 500M` enforces cap_mb(100) = 356 MB on
-    // the client (not cap_mb(600) = 900 MB).
     let oom_out = e
         .nicely(&[
             "--cpus",
@@ -2954,15 +2786,11 @@ fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_c
 
 #[test]
 fn non_sliced_run_with_folded_container_mem_keeps_full_client_peak_in_history() {
-    // Non-sliced run (NICELY_CGROUP=0) without a VM container budget: the process-tree peak is
-    // client-only, so history keeps it in full and never subtracts --container-mem.
     let e = Env::new(
         "cmem-hist",
         &["--pool", "4", "--mem-budget", "2000", "--reserve", "0"],
     );
     let client_mb = 80u32;
-    // Allocates and exits at once, between two of the wrapper's samples: the recorded peak must
-    // not depend on a sample landing while the client holds its memory.
     let script = format!(
         "exec python3 -c \"b = bytearray({client_mb} << 20); b[::4096] = b'x' * len(b[::4096])\""
     );
@@ -2994,8 +2822,6 @@ fn non_sliced_run_with_folded_container_mem_keeps_full_client_peak_in_history() 
         "expected full client peak (~{client_mb} MB) in history, got {recorded_mb} MB ({line:?})"
     );
 
-    // Next run with the same key and only --container-mem 200M must ask for ~client_mb * 1.25
-    // for the client (not 0 from subtracting 200M), and reserve client + 200M on the host.
     let second = e
         .nicely(&[
             "--cpus",
@@ -3070,12 +2896,10 @@ fn sliced_run_with_folded_container_mem_records_scope_peak_in_history_and_slice_
         .unwrap();
     wait_for(&e.dir.join("sib-ready"));
     wait_for(&e.dir.join("cli-ready"));
-    // Let the wrapper's 200 ms sampler observe CMD's scope and the slice while both are resident.
     sleep(Duration::from_millis(500));
     e.go("go-slice");
     assert!(finish(c).success());
 
-    // History records CMD's own scope peak (~40 MB), excluding the 160 MB sibling in the slice.
     let line = history(&e, "cmem-slice-scope").pop().unwrap();
     let hist_mb: u64 = line
         .split_whitespace()
@@ -3099,8 +2923,6 @@ fn sliced_run_with_folded_container_mem_records_scope_peak_in_history_and_slice_
             panic!("expected `cmb=<MB>` token on sliced --container-mem history line: {line:?}")
         });
 
-    // Task event peak_mb keeps the slice peak (client + sibling >= 170 MB) and mirrors the
-    // history `cmb=` (approximate container peak memory) token as `container_peak_mb`.
     let (event_peak_mb, event_container_peak_mb) = until("task event for cmem-slice-scope", || {
         for f in fs::read_dir(e.dir.join("nicely"))
             .into_iter()
@@ -3149,10 +2971,6 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
     );
     let key = "cmem-relearn";
 
-    // Each history line is `workers peak_mb dur_ms cpu_ms peak_mc` plus optional trailing tokens.
-    // A line without `client_only` records the whole task's peak (containers included). A line
-    // ending in `client_only` records only the wrapped command's own memory without its containers.
-    // Create the history file for `key`, then seed it with a 5354 MB line without `client_only`.
     assert!(
         e.nicely(&["--cpus", "1", "--key", key, "--", "true"])
             .status()
@@ -3163,10 +2981,6 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
     let prior_line = "1 5354 12000 18000 2400";
     fs::write(&hist_path, format!("{prior_line}\n")).unwrap();
 
-    // First `--container-mem` run on this key ignores the 5354 MB entry (which has no
-    // `client_only` token). The declared 300 MB sets the command's memory instead of
-    // ceil(5354 * 1.25) = 6693 MB, and the server adds 8704 MB on top. Duration learning still
-    // uses the prior run.
     let first_cmem = e
         .nicely(&[
             "--cpus",
@@ -3210,7 +3024,6 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
     e.go("go-first");
     assert!(finish(first_cmem).success());
 
-    // The completed `--container-mem` run must append a history line ending in `client_only`.
     let lines = history(&e, key);
     assert_eq!(lines.len(), 2, "history: {lines:?}");
     assert!(
@@ -3222,15 +3035,12 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
         lines[1]
     );
 
-    // Seed both a 5354 MB entry without `client_only` and a 420 MB entry ending in `client_only`.
     fs::write(
         &hist_path,
         format!("{prior_line}\n1 420 12000 18000 2400 client_only\n"),
     )
     .unwrap();
 
-    // Next `--container-mem` run sizes only from the 420 MB `client_only` entry:
-    // ceil(420 * 1.25) = 525 MB.
     let second_cmem = e
         .nicely(&[
             "--cpus",
@@ -3263,8 +3073,6 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
     e.go("go-second");
     assert!(finish(second_cmem).success());
 
-    // A non-`--container-mem` run on the same key ignores `client_only` entries and uses the
-    // 5354 MB entry (ceil(5354 * 1.25) = 6693 MB) so containers are not under-booked.
     let no_cmem = e
         .nicely(&[
             "--cpus",
@@ -3299,10 +3107,6 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
 
 #[test]
 fn oversize_wrapper_warns_with_figures_and_uses_asked_cap_not_clamped() {
-    // Budget 100 MB, task asks 300 MB at lowest width: clamped grant is 100 MB (old cap 356 MB),
-    // but asked cap is cap_mb(300) = 556 MB. Allocating 420 MB for 0.6 s must NOT be killed by the
-    // watchdog, NICELY_CONTAINER_ARGS must carry --memory=556m, and stderr must warn with the
-    // asked (300) and budget (100) figures and that it is running alone.
     let e = Env::with_machine(
         "oversize-cap",
         &["--pool", "4", "--mem-budget", "100", "--reserve", "0"],
@@ -3348,16 +3152,12 @@ fn oversize_wrapper_warns_with_figures_and_uses_asked_cap_not_clamped() {
 
 #[test]
 fn real_server_with_ceiling_refuses_above_ceiling_and_runs_alone_between_budget_and_ceiling() {
-    // Ceiling 2000 MB -> default budget = 3/4 * 2000 = 1500 MB; mem_avail = 1000 MB (outside usage).
     let e = Env::with_machine(
         "ceil-e2e",
         &["--pool", "4", "--mem-budget", "1500", "--reserve", "0"],
         "cpus=4,mem_avail=1000,mem_ceiling=2000",
     );
 
-    // A task asking 2500 MB exceeds the 2000 MB ceiling. A lease whose first token asks 1800 MB
-    // exceeds the 1500 MB budget. A lease never runs alone. Each request is refused with exit 69.
-    // Each refusal names the memory asked and the limit.
     let rows: [(&[&str], &str, &str); 2] = [
         (
             &["--cpus", "1", "--mem", "2500M", "--", "true"],
@@ -3392,8 +3192,6 @@ fn real_server_with_ceiling_refuses_above_ceiling_and_runs_alone_between_budget_
         );
     }
 
-    // Asking 1800 MB (above 1500 MB budget, within 2000 MB ceiling, even with mem_avail=1000)
-    // runs alone at lowest width with the warning line.
     let alone = e
         .nicely(&[
             "--cpus",
@@ -3437,7 +3235,6 @@ fn oversize_grace_env_var_drains_and_reports_draining_in_status() {
         "cpus=4,mem_avail=600",
     );
 
-    // Holder occupies 1 CPU / 100 MB.
     let holder = e
         .nicely(&[
             "--cpus", "1", "--mem", "100M", "--key", "holder", "--", "./hold",
@@ -3446,7 +3243,6 @@ fn oversize_grace_env_var_drains_and_reports_draining_in_status() {
         .unwrap();
     until_listed(&e, "running", "holder");
 
-    // Oversize job arrives with alone_grace=0 -> immediately draining!
     let big = e
         .nicely(&[
             "--cpus",
@@ -3473,7 +3269,6 @@ fn oversize_grace_env_var_drains_and_reports_draining_in_status() {
         "status must report figures and draining for an oversize job: {q}"
     );
 
-    // Small job arriving behind the draining head must stay queued until big-job finishes.
     let small = e
         .nicely(&[
             "--cpus",
@@ -3495,8 +3290,6 @@ fn oversize_grace_env_var_drains_and_reports_draining_in_status() {
         "task behind draining head must report draining: {q_small}"
     );
 
-    // Release holder -> big-job runs alone and warns on stderr with the same summary text, then
-    // small runs.
     e.go("go");
     assert!(finish(holder).success());
     let big_out = big.wait_with_output().unwrap();
@@ -3511,9 +3304,6 @@ fn oversize_grace_env_var_drains_and_reports_draining_in_status() {
 
 #[test]
 fn non_scoped_wrapper_bounds_client_cap_and_container_args_by_ceiling() {
-    // Ceiling 2000 MB, budget 1500 MB. Asking 1800 MB gives cap_mb(1800) = 2700 MB (> 2000 MB).
-    // Even without systemd-run scoping (NICELY_CGROUP=0), the client cap and NICELY_CONTAINER_ARGS
-    // must be bounded by the 2000 MB ceiling, never 2700 MB.
     let e = Env::with_machine(
         "ceil-unscoped",
         &["--pool", "4", "--mem-budget", "1500", "--reserve", "0"],
@@ -3547,9 +3337,6 @@ fn non_scoped_wrapper_bounds_client_cap_and_container_args_by_ceiling() {
 
 #[test]
 fn non_sliced_wrapper_bounds_container_mem_cap_by_ceiling() {
-    // Ceiling 8000 MB, budget 6000 MB. Asking --container-mem 6500M gives cap_mb(6500) = 9750 MB
-    // (> 8000 MB ceiling). Without a slice (NICELY_CGROUP=0), NICELY_CONTAINER_ARGS --memory must
-    // be bounded by the 8000 MB ceiling, never 9750 MB.
     let e = Env::with_machine(
         "ceil-cmem",
         &["--pool", "4", "--mem-budget", "6000", "--reserve", "0"],
@@ -3589,8 +3376,6 @@ fn container_mem_per_worker_books_at_granted_width_for_two_widths_and_sets_conta
         "cpus=8,mem_avail=24000",
     );
 
-    // Idle 8-CPU pool: granted w=8 -> client 200M, C(8) = 400 + 500*8 = 4400M, host = 4600M.
-    // Non-sliced NICELY_CONTAINER_ARGS cap is cap_mb(4400) = 6600m.
     let wide = e
         .nicely(&[
             "--cpus",
@@ -3624,8 +3409,6 @@ fn container_mem_per_worker_books_at_granted_width_for_two_widths_and_sets_conta
     e.go("go8");
     assert!(finish(wide).success());
 
-    // Hold 4 CPUs with another task (no mem) so the same command is granted w=4:
-    // client 200M, C(4) = 400 + 500*4 = 2400M, host = 2600M, cap_mb(2400) = 3600m.
     let blocker = e
         .nicely(&[
             "--cpus",
@@ -3679,7 +3462,6 @@ fn container_mem_per_worker_books_at_granted_width_for_two_widths_and_sets_conta
 
 #[test]
 fn container_mem_per_worker_floor_holds_on_nominal_below_lo_nested_clamp_and_off_cpus_fallback() {
-    // 1. Pool nominal below lo: nominal=3, lo=6..12 -> granted w=3, C(3) = 300 + 500*3 = 1800M.
     let e = Env::with_machine(
         "cmempw-floor",
         &["--pool", "3", "--mem-budget", "20000", "--reserve", "0"],
@@ -3718,8 +3500,6 @@ fn container_mem_per_worker_floor_holds_on_nominal_below_lo_nested_clamp_and_off
     e.go("gonom");
     assert!(finish(clamped).success());
 
-    // 2a. Nested clamp below lo: parent has 2 CPUs, 1000M client, 1500M container; inner wants
-    //     4..8 with client 100M and C(w) = 200 + 400*w -> clamped to w=2, books C(2) = 1000M.
     fs::write(
         e.dir.join("nested-clamp.sh"),
         concat!(
@@ -3762,11 +3542,6 @@ fn container_mem_per_worker_floor_holds_on_nominal_below_lo_nested_clamp_and_off
         "expected nested clamp to book C(2)=1000 MB container: {clamp_err:?}"
     );
 
-    // 2b. Nested container-memory accounting with spare CPUs and spare client memory (no sleep):
-    //     parent has 4 CPUs, 1000M client, 1500M container.
-    //     Inner 1 takes 2 CPUs (2 free), 100M client (900M free), C(2) = 1000M container (500M free).
-    //     Inner 2 wants 1..2 CPUs, 100M client, C(w) = 100 + 400*w: both CPUs (2) and client mem
-    //     (900M) fit w=2, so only the remaining 500M container budget narrows inner 2 to w=1 (C(1)=500M).
     let e4 = Env::with_machine(
         "cmempw-nest-cmem",
         &["--pool", "4", "--mem-budget", "20000", "--reserve", "0"],
@@ -3816,7 +3591,6 @@ fn container_mem_per_worker_floor_holds_on_nominal_below_lo_nested_clamp_and_off
         "expected container memory (not CPU or client mem) to narrow inner 2 to w=1: {nest2_err:?}"
     );
 
-    // 3. No-server --off-cpus fallback: books C(off_cpus) = 200 + 400*3 = 1400M at off_cpus=3.
     let fb_out = scrubbed::command(NICELY)
         .args([
             "--cpus",
@@ -3879,7 +3653,6 @@ fn container_mem_per_worker_alone_marks_client_only_and_isolates_shape_fit() {
     );
     let key = "cmempw-only-key";
 
-    // Seed two container-inclusive unmarked runs at w=2 and w=6 so shape fit would be ~1000M/w.
     assert!(
         e.nicely(&["--cpus", "1", "--key", key, "--", "true"])
             .status()
@@ -3889,9 +3662,6 @@ fn container_mem_per_worker_alone_marks_client_only_and_isolates_shape_fit() {
     let hist_path = history_file(&e, key);
     fs::write(&hist_path, "2 2500 5000 4000 1800\n6 5500 5000 8000 3000\n").unwrap();
 
-    // Run with ONLY --container-mem-per-worker 500M (no --container-mem) and --mem-per-worker 100M.
-    // Must ignore the unmarked container-inclusive runs -> client gets declared 100*6 = 600M,
-    // host reserves 600 + 500*6 = 3600M, and history appends a `client_only` line.
     let run1 = e
         .nicely(&[
             "--cpus",
@@ -3925,8 +3695,6 @@ fn container_mem_per_worker_alone_marks_client_only_and_isolates_shape_fit() {
     );
 }
 
-// The only test where a nested pool's free memory must start at the parent's granted memory
-// alone (not plus its container memory), and where --mem and --container-mem reach the server.
 #[test]
 fn nested_parent_container_mem_does_not_meter_or_expand_child_client_pool() {
     let e = Env::with_machine(
@@ -3940,9 +3708,6 @@ fn nested_parent_container_mem_does_not_meter_or_expand_child_client_pool() {
         std::env::var("PATH").unwrap()
     );
 
-    // Parent shape 1: only `--container-mem 1000M` (no `--mem`, so grant.mem == 0).
-    // Child client pool stays unmetered (as on main): child 1 holding 700M client memory must NOT
-    // narrow concurrent child 2 (`1..2` at `200M/w`, needing 400M for w=2) down to w=1.
     fs::write(
         e.dir.join("cmem-only-parent.sh"),
         concat!(
@@ -3983,10 +3748,6 @@ fn nested_parent_container_mem_does_not_meter_or_expand_child_client_pool() {
         "parent with only --container-mem must keep child client pool unmetered"
     );
 
-    // Parent shape 2: both `--mem 1000M` and `--container-mem 2000M`.
-    // Child client pool is metered strictly against `grant.mem` (1000M), never `grant.mem + cmem`:
-    // child 1 takes 600M (leaving 400M client, 3 spare CPUs), so child 2 (`1..3` at `400M/w`)
-    // must be narrowed to w=1 (400M) and must NOT spend the parent's 2000M container reservation.
     fs::write(
         e.dir.join("both-parent.sh"),
         concat!(
@@ -4038,8 +3799,6 @@ fn sliced_run_with_container_mem_per_worker_caps_slice_at_client_plus_cw() {
         &["--pool", "4", "--mem-budget", "10000", "--reserve", "0"],
         "cpus=4,mem_avail=12000",
     );
-    // Granted w=4: client 200M, C(4) = 100 + 300*4 = 1300M -> host_grant = 1500M ->
-    // cap_mb(1500) = 2250M = 2250 * 1048576 = 2359296000 bytes.
     let c = e
         .nicely(&[
             "--cpus",
@@ -4090,7 +3849,7 @@ fn an_ungoverned_nested_task_drops_inherited_task_id_and_container_args() {
             r#"printf "%s|%s\n" "${NICELY_TASK_ID-unset}" "${NICELY_CONTAINER_ARGS-unset}""#,
         ])
         .env("NICELY", "1")
-        .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+        .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("NICELY_TEST_MACHINE", MACHINE)
         .env("NICELY_CGROUP", "0")
         .env("XDG_STATE_HOME", &dir)
@@ -4110,24 +3869,19 @@ fn an_ungoverned_nested_task_drops_inherited_task_id_and_container_args() {
 
 #[test]
 fn undeclared_ranged_task_fits_slope_without_enabling_hard_memory_cap() {
-    // Seed a ranged undeclared task with multi-width history spanning >= 2x so the wrapper
-    // auto-fits `mem_per_worker > 0`. Verify narrow grants book less than wide grants, AND
-    // that the auto-fitted per-worker term never turns on MemoryMax or the watchdog kill cap.
     let e = Env::with_machine(
         "undecl-fit",
         &["--pool", "4", "--mem-budget", "4000", "--reserve", "0"],
         "cpus=4,mem_avail=8000",
     );
     let cgroups: &[&str] = if cfg!(target_os = "linux") {
-        &["0", "1"] // watchdog, then systemd scope/slice MemoryMax
+        &["0", "1"]
     } else {
         &["0"]
     };
 
     for cgroup in cgroups {
         let key = format!("undecl-fit-{cgroup}");
-        // Record two clean runs spanning 4x (w=1 -> 40 MB, w=4 -> 160 MB) directly in this
-        // test's isolated state dir (never touching host state).
         let seed_path = {
             let out = e
                 .nicely(&["--cpus", "1", "--key", &key, "--", "true"])
@@ -4148,7 +3902,6 @@ fn undeclared_ranged_task_fits_slope_without_enabling_hard_memory_cap() {
         };
         fs::write(&seed_path, "1 40 2000 1000 1000\n4 160 2000 4000 4000\n").unwrap();
 
-        // 1. Wide grant (idle 4-core pool -> w=4): booked around 200 MB (ceil(160 * 1.25)).
         let wide_out = e
             .nicely(&[
                 "--cpus",
@@ -4170,11 +3923,8 @@ fn undeclared_ranged_task_fits_slope_without_enabling_hard_memory_cap() {
             .map(|v| v.parse().unwrap())
             .collect();
 
-        // Re-seed clean ring so the short `echo` run above doesn't perturb the shape.
         fs::write(&seed_path, "1 40 2000 1000 1000\n4 160 2000 4000 4000\n").unwrap();
 
-        // 2. Narrow grant (occupy 3 cores so only w=1 is free): books ~50 MB (< wide booking),
-        //    AND allocates 600 MB (> cap_mb(200) = 456 MB) to prove NO hard memory limit is active.
         let holder_key = format!("hold3-{cgroup}");
         let holder = e
             .nicely(&[
@@ -4233,10 +3983,6 @@ fn undeclared_ranged_task_fits_slope_without_enabling_hard_memory_cap() {
         );
     }
 
-    // 3. Capped undeclared auto-fit (2*W < hi): seed w=1 -> 40 MB, w=2 -> 80 MB on an 8-core
-    //    range (1..8 => W=2, 2*W=4 < 8, line 0 + 50*w, cap = 200 MB). Verify the wide w=8 grant
-    //    books the capped 200 MB (not uncapped 400 MB), emits mem_cap_mb + mem_cap_bound in the
-    //    task event, and still never enables a hard MemoryMax/watchdog cap when allocating 600 MB.
     let e_cap = Env::with_machine(
         "undecl-fit-cap",
         &["--pool", "8", "--mem-budget", "4000", "--reserve", "0"],
@@ -4346,8 +4092,6 @@ fn wait_for_event_line(
     }
 }
 
-/// Whether this host can run a command in a pid namespace of its own as this user (`sudo -n
-/// unshare`, as unprivileged user namespaces are often blocked). Required in CI.
 #[cfg(target_os = "linux")]
 fn pid_namespaces_available(test: &str) -> bool {
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -4380,11 +4124,6 @@ fn pid_namespaces_available(test: &str) -> bool {
     ok
 }
 
-/// A wrapper run as this user inside a new pid namespace, as a sandbox runs it: the namespace's
-/// init (`sh`, pid 1) starts the wrapper in the background, so every wrapper started this way has
-/// the same pid, 2, in its own namespace. CMD writes `$NICELY_CGROUP_PARENT` to `slice-<tag>` and
-/// holds until `go-<tag>`; init stays up until `done-<tag>`, so an orphaned CMD stays reparented
-/// to it rather than dying with the namespace.
 #[cfg(target_os = "linux")]
 fn wrapper_in_pid_namespace(e: &Env, tag: &str) -> Child {
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -4429,7 +4168,6 @@ fn wrapper_in_pid_namespace(e: &Env, tag: &str) -> Child {
         .unwrap()
 }
 
-/// The pids of `pid` in each pid namespace it is in, outermost (the reader's) first.
 #[cfg(target_os = "linux")]
 fn ns_pids(pid: i64) -> Vec<i64> {
     fs::read_to_string(format!("/proc/{pid}/status"))
@@ -4444,7 +4182,6 @@ fn ns_pids(pid: i64) -> Vec<i64> {
         .unwrap_or_default()
 }
 
-/// `(ppid, state)` of a live process, from `/proc/<pid>/stat`.
 #[cfg(target_os = "linux")]
 fn ppid_and_state(pid: i64) -> Option<(i64, char)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -4456,10 +4193,6 @@ fn ppid_and_state(pid: i64) -> Option<(i64, char)> {
 #[cfg(target_os = "linux")]
 #[test]
 fn wrappers_with_the_same_pid_in_separate_pid_namespaces_keep_their_own_tasks() {
-    // Sandboxes (bubblewrap, a pid namespace per shell) run wrappers in a pid namespace of their
-    // own while the server runs on the host, so two wrappers can have the same pid. Each task's
-    // pid, process group and slice must be its own host process's, found by the server from the
-    // kernel, never the number a wrapper sees for itself.
     let test = "wrappers_with_the_same_pid_in_separate_pid_namespaces_keep_their_own_tasks";
     if !pid_namespaces_available(test) {
         return;
@@ -4482,12 +4215,10 @@ fn wrappers_with_the_same_pid_in_separate_pid_namespaces_keep_their_own_tasks() 
     wait_for(&e.dir.join("slice-a"));
     let b = wrapper_in_pid_namespace(&e, "b");
     wait_for(&e.dir.join("slice-b"));
-    // The same pid in each namespace.
     let local = e.pid("wrapper-a");
     assert_eq!(e.pid("wrapper-b"), local);
     let local = i64::from(local);
 
-    // Running, with its PGID report taken.
     let task = |tag: &str| {
         until(&format!("pidns-{tag} with a pgid"), || {
             let t = until_listed(&e, "running", &format!("pidns-{tag}"));
@@ -4499,9 +4230,7 @@ fn wrappers_with_the_same_pid_in_separate_pid_namespaces_keep_their_own_tasks() 
     let (pid_b, pgid_b) = ids(&task("b"));
     assert_ne!(pid_a, pid_b, "each task shows its own wrapper");
     for (tag, pid, pgid) in [("a", pid_a, pgid_a), ("b", pid_b, pgid_b)] {
-        // The host pid of that namespace's wrapper.
         assert_eq!(ns_pids(pid), [pid, local], "task {tag}'s pid");
-        // CMD's group, led by the wrapper's child.
         assert_eq!(
             ppid_and_state(pgid).map(|(ppid, _)| ppid),
             Some(pid),
@@ -4512,10 +4241,8 @@ fn wrappers_with_the_same_pid_in_separate_pid_namespaces_keep_their_own_tasks() 
             format!("nicely_{pid}.slice")
         );
     }
-    // B starting left A's task alone.
     task("a");
 
-    // A's wrapper dies without DONE: the server stops A's command, and only A's.
     unsafe { libc::kill(pid_a as i32, libc::SIGKILL) };
     until("task a's command stopped", || {
         ppid_and_state(pgid_a)
@@ -4574,7 +4301,6 @@ fn a_task_record_carries_its_tags_and_repo_and_nested_tasks_inherit_them() {
         !stderr.contains("NICELY_TAGS"),
         "valid tags must not warn: {stderr}"
     );
-    // CMD still sees NICELY_TAGS, so a nested wrapper can inherit it.
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), tags);
     let out = e
         .nicely(&["--cpus", "1", "--key", "outside", "--", "true"])
@@ -4584,7 +4310,6 @@ fn a_task_record_carries_its_tags_and_repo_and_nested_tasks_inherit_them() {
 
     let want = serde_json::json!({"job": "123", "pr": "45", "wf.name": "CI build 100%=ok"});
     let repo = serde_json::json!("acme-co/widget");
-    // (task, tags, repo); outside: no NICELY_TAGS and not in a git checkout.
     for (task, tags, repo) in [
         ("outer", Some(&want), Some(&repo)),
         ("inner", Some(&want), Some(&repo)),
@@ -4596,7 +4321,6 @@ fn a_task_record_carries_its_tags_and_repo_and_nested_tasks_inherit_them() {
         assert_eq!(ev.get("tags"), tags, "{task}: {ev}");
         assert_eq!(ev.get("repo"), repo, "{task}: {ev}");
     }
-    // Neither the credential nor the host is written anywhere the server keeps.
     for f in fs::read_dir(e.dir.join("nicely")).unwrap().flatten() {
         if f.path().is_file() {
             let text = String::from_utf8_lossy(&fs::read(f.path()).unwrap()).into_owned();
@@ -4641,7 +4365,6 @@ fn invalid_nicely_tags_warn_once_are_dropped_and_the_task_still_runs() {
     }
 }
 
-/// `nicely __gate <fd> sh -c SCRIPT(fd)` with the launcher's end of a fresh socket pair, and ours.
 fn gated(dir: &Path, script: impl Fn(i32) -> String) -> (Child, std::os::unix::net::UnixStream) {
     use std::os::fd::AsRawFd;
     let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -4664,7 +4387,6 @@ fn gated(dir: &Path, script: impl Fn(i32) -> String) -> (Child, std::os::unix::n
 fn a_launch_gate_whose_wrapper_goes_away_never_starts_the_command() {
     let dir = tempfile::tempdir().unwrap();
     let (child, gate) = gated(dir.path(), |_| "touch ran".into());
-    // The wrapper dies here: no go.
     drop(gate);
     assert!(!finish(child).success());
     assert!(!dir.path().join("ran").exists());
@@ -4674,7 +4396,6 @@ fn a_launch_gate_whose_wrapper_goes_away_never_starts_the_command() {
 fn a_launch_gate_starts_the_command_on_go_without_passing_it_the_gate() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
-    // The command is the launcher's own process (exec), and the gate's descriptor is closed.
     let (child, mut gate) = gated(dir.path(), |fd| {
         format!("echo $$ > pid; if [ -e /dev/fd/{fd} ]; then touch leaked; fi; touch ran; exit 7")
     });
@@ -4704,7 +4425,6 @@ fn a_wrapper_that_cannot_make_its_launch_gate_never_starts_the_command() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(70), "{err}");
     assert!(!e.dir.join("ran").exists(), "the command started: {err}");
-    // Its stopped slice gives its charge back: the whole pool is granted again.
     let next = e
         .nicely(&["--cpus", "2", "--key", "kh-next", "--", "touch", "next"])
         .env("NICELY_CGROUP", "1")
@@ -4719,8 +4439,8 @@ fn a_wrapper_that_cannot_make_its_launch_gate_never_starts_the_command() {
     assert!(e.dir.join("next").exists());
 }
 
-/// Copies this build's binary in a child process: a write descriptor the test process held could
-/// be inherited by another test thread's fork, and exec of the copy would then fail ETXTBSY.
+// Constraint: copy with a child process, not fs::copy: a write descriptor this process holds
+// leaks into other tests' forks, and exec of the copy then fails with ETXTBSY (Linux).
 #[cfg(target_os = "linux")]
 fn copy_exe(to: &Path) {
     assert!(
@@ -4736,7 +4456,6 @@ fn copy_exe(to: &Path) {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_queued_wrapper_whose_binary_is_replaced_still_starts_its_command() {
-    // The server and B run from an installed nicely that an upgrade replaces while B waits.
     let bin = tempfile::tempdir().unwrap();
     let exe = bin.path().join("nicely");
     copy_exe(&exe);
@@ -4766,7 +4485,6 @@ fn a_queued_wrapper_whose_binary_is_replaced_still_starts_its_command() {
         .spawn()
         .unwrap();
     until_listed(&e, "queue", "kh-b");
-    // As an installer does: the new binary goes in beside the old, then over it.
     copy_exe(&bin.path().join("nicely.new"));
     fs::rename(bin.path().join("nicely.new"), &exe).unwrap();
     e.go("go");
@@ -4812,8 +4530,6 @@ fn a_full_share_holds_its_next_member_until_one_ends_and_books_its_memory_once()
         .unwrap();
     let q = until_listed(&e, "queue", "b");
     assert_eq!(q["blocked"], "share", "{q}");
-    // A task outside the share runs while `b` waits for its slot. A wrapper nested inside that task
-    // can't join the share, and says so.
     let c = e
         .nicely(&[
             "--key", "c", "--", NICELY, "--share", "builds", "--", "true",

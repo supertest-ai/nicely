@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Require a filled `risk-profile:v1` block in a pull request body.
+from __future__ import annotations
+
+import html
+import re
+import sys
+import unicodedata
+from pathlib import Path
+
+USAGE = """Require a filled `risk-profile:v1` block in a pull request body.
 
 Reads the block `.github/pull_request_template.md` emits (`- Risk tier:` and
 friends) and checks that every field is present, filled, and given once.
@@ -31,20 +39,10 @@ Usage:
 Stdlib only.
 """
 
-from __future__ import annotations
-
-import html
-import re
-import sys
-import unicodedata
-from pathlib import Path
-
 OPEN_MARKER = "<!-- risk-profile:v1 -->"
-# Any `Risk tier:` label in a raw line, bold or not; group 1 is the rest of the line.
 ANY_TIER = re.compile(r"risk tier\s*\**\s*:(.*)", re.IGNORECASE)
 TIERS = ("low", "medium", "high")
 MARKER_TOKEN = re.compile(r"risk[\s\-]*profile[\s\-:]*v1")
-# Removed before counting: zero-width characters, and Markdown emphasis, code and escapes.
 DROPPED = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff*_`\\"))
 
 REQUIRED_LABELS: dict[str, str] = {
@@ -56,7 +54,6 @@ REQUIRED_LABELS: dict[str, str] = {
     "verification budget": "budget",
     "scope-growth trigger": "scope-trigger",
 }
-# Each label where a label can sit in the folded body; words may be split by spaces or hyphens.
 LABEL_PATTERNS = {
     label: re.compile(r"^[ \-+>#|.)\d]*" + r"[\s\-]*".join(re.split(r"[ \-]", label)), re.MULTILINE)
     for label in REQUIRED_LABELS
@@ -64,20 +61,14 @@ LABEL_PATTERNS = {
 
 
 class ProfileError(Exception):
-    """The body carries no usable risk profile."""
+    pass
 
 
 def _is_placeholder(value: str) -> bool:
-    """An untouched `<...>` slot from the template counts as not filled in."""
     return value.startswith("<") and value.endswith(">")
 
 
 def _visible_lines(body: str) -> list[str]:
-    """The body's lines with fenced code and HTML comments removed.
-
-    A comment that is exactly the open marker becomes the line ``OPEN_MARKER``,
-    so a marker quoted inside another comment or a fence is not one.
-    """
     lines: list[str] = []
     fence: re.Pattern[str] | None = None
     in_comment = False
@@ -108,22 +99,18 @@ def _visible_lines(body: str) -> list[str]:
                     if rest[start : end + 3] == OPEN_MARKER:
                         kept += OPEN_MARKER
                     rest = rest[end + 3 :]
-        # A line that held only a comment is dropped, like a fenced one; a blank line stays.
         if kept.strip() or not line.strip():
             lines.append(kept)
     return lines
 
 
 def _folded(body: str) -> str:
-    """The body as the counts read it: NFKC, entities decoded, :data:`DROPPED` removed,
-    casefolded, and each line's whitespace collapsed (lines split as str.splitlines does)."""
     text = unicodedata.normalize("NFKC", html.unescape(unicodedata.normalize("NFKC", body)))
     text = text.translate(DROPPED).casefold()
     return "\n".join(" ".join(line.split()) for line in text.splitlines())
 
 
 def validate_body(body: str) -> dict[str, str]:
-    """Return the block's fields, tier lowercased, or raise :class:`ProfileError` explaining why not."""
     folded = _folded(body)
     if (count := len(MARKER_TOKEN.findall(folded))) > 1:
         raise ProfileError(
@@ -156,7 +143,7 @@ def validate_body(body: str) -> dict[str, str]:
                         f"risk-profile:v1 block gives {key.strip()!r} more than once; keep one."
                     )
                 fields[field] = value.strip()
-        elif not (in_list and line[:1].isspace()):  # an indented line continues a bullet
+        elif not (in_list and line[:1].isspace()):
             break
         line = next(rest, "")
 
@@ -175,7 +162,7 @@ def validate_body(body: str) -> dict[str, str]:
             f"risk-profile:v1 tier {fields['tier']!r} is not one of {', '.join(TIERS)}. "
             f"The tier is about the worst credible escaped failure, not diff size."
         )
-    # splitlines() also splits on U+2028, U+2029 and the other Unicode line separators.
+    # Constraint: splitlines() also splits on U+2028, U+2029 and the other Unicode line separators.
     conflicts = sorted(
         {
             value
@@ -192,7 +179,6 @@ def validate_body(body: str) -> dict[str, str]:
             f"Risk tier: {', '.join(map(repr, conflicts))}. Every `Risk tier:` in the body, "
             f"quoted examples included, must match the block's; remove or reword the others."
         )
-    # A tag or comment boundary can start a label as a line start can.
     labelled = re.sub(r"<!--|-->|</?[a-z][^<>\n]*>", "\n", folded)
     if wrong := {
         label: count
@@ -248,13 +234,11 @@ def self_test() -> None:
         "placeholder: detection.",
     )
     fails(valid.replace("Low", "critical"), "not one of low, medium, high")
-    # The template's own comment line, left in a filled body, must not trip the tier cross-check.
     assert validate_body(template.splitlines()[0] + "\n" + valid)["tier"] == "low"
 
     high = valid.replace("Low", "High")
     fenced_low = "```\n- Risk tier: low\n```\n"
     conflict = "but the body also gives Risk tier: 'low'"
-    # Any other tier anywhere in the body fails closed: later, fenced, commented, bold, bulleted.
     for later in (
         "\nMore text.\n- Risk tier: low\n",
         "\n" + fenced_low,
@@ -267,12 +251,10 @@ def self_test() -> None:
         fails(high + later, conflict)
     fails(high.replace("- Detection", fenced_low + "- Detection"), conflict)
     fails("```\n" + valid.replace("Low", "high") + "```\n" + valid, "more than one risk-profile:v1")
-    # A quoted copy of a label fails even when it agrees with the block (it used to pass).
     fails(
         high + "\n```\n- **Risk tier:**  HIGH \n- Risk tier: <low | high>\n```\n",
         "'risk tier' appears 3 times",
     )
-    # Label words mid-sentence aren't labels, and a filled template keeps its comments.
     assert validate_body(
         "Adds crash recovery and leak detection; see the risk tier docs.\n" + valid
     )
@@ -281,8 +263,6 @@ def self_test() -> None:
     def indent(text: str, n: int) -> str:
         return "".join(" " * n + line + "\n" for line in text.splitlines())
 
-    # The round-3 gate's generator, case for case: a mistyped, hidden or missing marker beside a
-    # complete low example block, which the block search may pick while GitHub shows the high one.
     rest = (
         "- Worst credible failure: w\n- Blast radius: b\n- Detection: d\n- Recovery: r\n"
         "- Verification budget: v\n- Scope-growth trigger: s\n"
@@ -337,11 +317,9 @@ def self_test() -> None:
     }
     escaping |= {"D1+" + name: d1(tier_line) for name, tier_line in variants.items()}
     assert len(escaping) == 33, len(escaping)
-    # The same labels with no visible marker (the D2 and D6 frames), where the label counts decide.
     for name, tier_line in variants.items():
         escaping["D2+" + name] = escaping["D2"].replace("- Risk tier: high", tier_line, 1)
         escaping["D6+" + name] = escaping["D6"].replace("- Risk tier: high", tier_line, 1)
-    # The gate's other frames that a quoted example makes ambiguous.
     link_ref = "[x]: /u '\n" + ex_low.replace("## Risk profile\n", "") + "'\n\n"
     escaping |= {
         "M1 correct marker + V02": m + real("- Risk  tier: high"),
@@ -367,9 +345,7 @@ def self_test() -> None:
     assert validate_body(
         valid.replace("- Blast radius: nobody\n", "- Blast radius: nobody,\n  really\n")
     )
-    # A field given twice inside the block is rejected.
     fails(high + "- Risk tier: low\n", "gives 'Risk tier' more than once")
-    # A placeholder in the block still fails when a filled copy follows it.
     fails(
         valid.replace("Detection: CI", "Detection: <how>") + "\n- Detection: CI\n",
         "placeholder: detection.",
@@ -384,7 +360,7 @@ def self_test() -> None:
 
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
-        print(__doc__, file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         return 2
     if argv[1] == "--self-test":
         self_test()

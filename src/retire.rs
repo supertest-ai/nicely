@@ -1,13 +1,8 @@
-//! `nicely retire --when-idle`: asks the server to leave at its first idle moment, so its
-//! supervisor starts the binary installed since. It returns at once: the server keeps governing
-//! until nothing is granted or waiting and no other client is connected.
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-/// Exit code: `0` once the server has agreed (or there is none), `76` when it predates the
-/// request, `70` when it can't be asked.
 pub(crate) fn main(args: &[String], sock: &Path) -> i32 {
     if args != ["--when-idle"] {
         eprintln!("usage: nicely retire --when-idle");
@@ -36,8 +31,7 @@ pub(crate) fn main(args: &[String], sock: &Path) -> i32 {
     }
 }
 
-/// The server's first reply. A server that knows `RETIRE_WHEN_IDLE` answers `RETIRING` and
-/// ignores the `STATUS` after it. An older one ignores the retire and answers the `STATUS`.
+// Constraint: a server older than `RETIRE_WHEN_IDLE` ignores it and answers the `STATUS` after it.
 fn ask(sock: &Path) -> std::io::Result<String> {
     let mut s = UnixStream::connect(sock)?;
     s.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -45,4 +39,38 @@ fn ask(sock: &Path) -> std::io::Result<String> {
     let mut reply = String::new();
     BufReader::new(s).read_line(&mut reply)?;
     Ok(reply.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    fn retire_against_a_server_answering(reply: &'static str) -> i32 {
+        let dir = std::env::temp_dir().join(format!("nr-{}-{}", std::process::id(), reply.len()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s");
+        let listener = UnixListener::bind(&sock).unwrap();
+        crate::identity::write(&crate::identity::mine(&sock, false).unwrap()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(c.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            c.write_all(reply.as_bytes()).unwrap();
+        });
+        let rc = main(&["--when-idle".to_string()], &sock);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        rc
+    }
+
+    #[test]
+    fn retire_exits_0_without_a_server_and_76_against_one_that_predates_it() {
+        let nowhere = std::env::temp_dir().join(format!("nr-none-{}/s", std::process::id()));
+        assert_eq!(main(&["--when-idle".to_string()], &nowhere), 0);
+        assert_eq!(retire_against_a_server_answering("{\"snapshot\":{}}\n"), 76);
+        assert_eq!(retire_against_a_server_answering("RETIRING\n"), 0);
+    }
 }

@@ -1,4 +1,3 @@
-//! Option parsing for the named commands. The entry point owns legacy dispatch and exit codes.
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -40,11 +39,8 @@ pub(crate) struct ServeOptions {
     pub queue_aware_growth: bool,
     #[arg(long)]
     pub refuse_oversize_vm: bool,
-    /// A supervisor owns this server: it never idle-exits, refuses `SHUTDOWN_IF_IDLE`, and takes
-    /// over from an idle unsupervised server at start.
     #[arg(long)]
     pub supervised: bool,
-    /// A standing booking, `NAME:MEM:MAX`, that tasks join with `--share NAME` (ADR 0005).
     #[arg(long, value_parser = share)]
     pub share: Vec<ShareConfig>,
 }
@@ -83,13 +79,8 @@ pub(crate) struct ReplayExportOptions {
 pub(crate) struct RunOptions {
     #[arg(short = 'n')]
     pub n: Option<usize>,
-    /// Fixed memory the server books for this lease while it runs. The flag works like the task
-    /// wrapper's `--mem`.
     #[arg(long = "mem", allow_hyphen_values = true, value_parser = |v: &str| crate::wrapper::size_mb(v).ok_or("expected a memory size"))]
     pub mem_fixed: Option<usize>,
-    /// Memory each token books. The implicit slot books this memory too. The implicit slot is the
-    /// one job a jobserver client may run without holding a token. The flag works like the task
-    /// wrapper's `--mem-per-worker`.
     #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| crate::wrapper::size_mb(v).ok_or("expected a memory size"))]
     pub mem_per_worker: Option<usize>,
     #[arg(long = "class", allow_hyphen_values = true, default_value = "gate")]
@@ -99,8 +90,6 @@ pub(crate) struct RunOptions {
 }
 
 impl RunOptions {
-    /// The memory flag given, if any. A server older than `RUN_MEM_MIN_VERSION` refuses a memory
-    /// flag.
     pub fn mem_flag(&self) -> Option<&'static str> {
         match (self.mem_fixed, self.mem_per_worker) {
             (_, Some(_)) => Some("--mem-per-worker"),
@@ -109,7 +98,6 @@ impl RunOptions {
         }
     }
 
-    /// The flags `nicely run` accepts at most once.
     pub const ONCE: &[&str] = &["--class", "--mem", "--mem-per-worker"];
 }
 
@@ -157,8 +145,6 @@ fn scheduler(value: &str) -> Result<SchedMode, &'static str> {
     }
 }
 
-/// `NAME:MEM:MAX`, such as `docker-build:16G:2`: a name of letters, digits, `.`, `_` and `-`, a
-/// memory size above zero and at least one member.
 fn share(value: &str) -> Result<ShareConfig, &'static str> {
     let bad = "expected NAME:MEM:MAX, such as docker-build:16G:2";
     let [name, mem, max] = value.split(':').collect::<Vec<_>>()[..] else {
@@ -188,10 +174,6 @@ fn charge_rule(value: &str) -> Result<ChargeRule, &'static str> {
     }
 }
 
-/// Checks `args` (up to the first `"--"`) for any repeated option in `checked_flags`, skipping
-/// values of all other value-taking options declared on `T`. Returns `Err((flag, first, second))`
-/// on the first duplicate found, preserving the raw values from argv. Boolean flags stay
-/// idempotent.
 pub(crate) fn check_duplicate_flags<'a, T: clap::CommandFactory>(
     args: &'a [String],
     checked_flags: &[&'static str],

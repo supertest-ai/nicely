@@ -41,7 +41,7 @@
   "src/engine/world/leases.rs::begin_close_lease": [352],
   "src/fold.rs::build_report": [103],
   "src/lease.rs::run": [105],
-  "src/main.rs::main": [201],
+  "src/main.rs::main": [196],
   "src/pool.rs::decide_fifo": [127],
   "src/runtime/mod.rs::serve": [477],
   "src/runtime/replay.rs::convert_events_jsonl_to_trace": [343],

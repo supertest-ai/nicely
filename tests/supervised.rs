@@ -1,6 +1,3 @@
-//! `nicely serve --supervised` and `supervised = true`: a supervisor (systemd, pitchfork, launchd)
-//! owns the server. It stays up, nothing starts or retires a server, and it takes over from a
-//! server a wrapper or `nicely ensure` started.
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -9,7 +6,6 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-/// The wire protocol the server on `sock` says it speaks, from its identity beside the socket.
 fn proto(sock: &Path) -> u64 {
     let id = fs::read_to_string(format!("{}.identity.json", sock.display())).unwrap();
     serde_json::from_str::<serde_json::Value>(&id).unwrap()["protocol"]
@@ -23,12 +19,9 @@ mod reap;
 mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
-/// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
-/// A task asking for 1..8 CPUs: the pool (3) when governed, the machine (8) when not.
 const TASK: &[&str] = &["--cpus", "1..8", "--", "sh", "-c", "echo {cpus}"];
 
-/// A runtime, state and config dir. Kills every server a test started there.
 struct Env {
     dir: PathBuf,
     servers: Vec<Child>,
@@ -36,7 +29,6 @@ struct Env {
 }
 
 impl Env {
-    /// `config` is the config file's contents.
     fn new(tag: &str, config: &str) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("nsv-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -69,7 +61,6 @@ impl Env {
         c
     }
 
-    /// Starts `nicely serve ARGS` as a supervisor would, and waits until it answers.
     fn serve(&mut self, exe: &Path, args: &[&str]) -> i32 {
         let mut c = self.nicely(exe, &[&["serve"], args].concat());
         let child = c.stderr(Stdio::null()).spawn().unwrap();
@@ -81,7 +72,6 @@ impl Env {
         pid
     }
 
-    /// The pid of the server holding this socket's lock, if one started.
     fn server_pid(&self) -> Option<i32> {
         fs::read_to_string(self.dir.join("s.lock"))
             .ok()?
@@ -103,7 +93,6 @@ impl Env {
             .unwrap()
     }
 
-    /// Sends one request line and reads the one-line reply.
     fn ask(&self, line: &str) -> String {
         let mut s = UnixStream::connect(self.sock()).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
@@ -113,7 +102,6 @@ impl Env {
         reply.trim().to_string()
     }
 
-    /// A governed task: what width it ran at, and what it said on stderr.
     fn task(&self, exe: &Path) -> (String, String) {
         let out = self
             .nicely(exe, TASK)
@@ -125,10 +113,10 @@ impl Env {
         (cpus, String::from_utf8_lossy(&out.stderr).into_owned())
     }
 
-    /// Another copy of nicely: a different executable, as another version would be.
     fn other(&self) -> PathBuf {
         let other = self.dir.join("other-nicely");
-        // `cp`, not fs::copy: see tests/ensure.rs (ETXTBSY on Linux).
+        // Constraint: copy with a child process, not fs::copy: a write descriptor this process holds
+        // leaks into other tests' forks, and exec of the copy then fails with ETXTBSY (Linux).
         assert!(
             scrubbed::command("cp")
                 .arg(NICELY)
@@ -192,7 +180,6 @@ fn a_supervised_server_refuses_to_shut_down_and_says_it_is_supervised() {
         "{}",
         String::from_utf8_lossy(&text)
     );
-    // And it still governs.
     assert_eq!(e.task(Path::new(NICELY)).0, "3");
 }
 
@@ -278,7 +265,6 @@ fn nicely_ensure_never_starts_a_server_when_supervised() {
     assert!(err.contains("supervised"), "{err}");
     assert_eq!(e.server_pid(), None, "ensure started a server");
 
-    // NICELY_SUPERVISED=0 wins over the file.
     let out = e
         .nicely(Path::new(NICELY), &["ensure"])
         .env("NICELY_SUPERVISED", "0")
@@ -308,7 +294,6 @@ fn supervised_serve_takes_over_from_an_idle_unsupervised_server() {
     assert_eq!(snap["cpus_pool"], 3);
 }
 
-/// `nicely serve ARGS` as a supervisor would start it, run to its exit.
 fn serve_exit(e: &Env, args: &[&str]) -> Option<i32> {
     e.nicely(Path::new(NICELY), &[&["serve"], args].concat())
         .stderr(Stdio::null())
@@ -321,7 +306,6 @@ fn serve_exit(e: &Env, args: &[&str]) -> Option<i32> {
 fn supervised_serve_leaves_a_busy_or_supervised_server_alone_and_exits_75() {
     let mut e = Env::new("busy", "");
     let old = e.serve(Path::new(NICELY), &["--pool", "2", "--idle-exit", "0"]);
-    // A task holds a grant.
     let ready = e.dir.join("ready");
     let mut task = e
         .nicely(
@@ -354,8 +338,6 @@ fn supervised_serve_leaves_a_busy_or_supervised_server_alone_and_exits_75() {
 
 #[test]
 fn a_newer_wrapper_is_governed_through_an_older_supervised_servers_binary() {
-    // With and without the supervised setting: without it, the wrapper asks the older server to
-    // retire, as any newer wrapper does, and is refused.
     for config in ["govern = true\n", SUPERVISED] {
         let mut e = Env::new("newer", config);
         let other = e.other();
@@ -377,8 +359,6 @@ fn a_newer_wrapper_is_governed_through_an_older_supervised_servers_binary() {
 
 #[test]
 fn a_queued_wrapper_requeues_on_the_server_that_replaces_a_stopped_one() {
-    // A supervisor restarts the server (an upgrade) while a task waits in its queue: the task is
-    // governed by the new server, not failed.
     let mut e = Env::new("requeue", SUPERVISED);
     let old = e.serve(Path::new(NICELY), &["--supervised", "--pool", "3"]);
     let spawn = |args: &[&str]| {
@@ -390,7 +370,6 @@ fn a_queued_wrapper_requeues_on_the_server_that_replaces_a_stopped_one() {
             .spawn()
             .unwrap()
     };
-    // Holds the whole pool, so the next task queues.
     let holder = spawn(&["--cpus", "3", "--", "sleep", "2"]);
     until("the holder is granted", || {
         e.status()["running"]
@@ -404,7 +383,7 @@ fn a_queued_wrapper_requeues_on_the_server_that_replaces_a_stopped_one() {
             .is_some_and(|q| !q.is_empty())
     });
     unsafe { libc::kill(old, libc::SIGTERM) };
-    e.servers.pop().unwrap().wait().unwrap(); // reaped: the old server is gone
+    e.servers.pop().unwrap().wait().unwrap();
     e.serve(Path::new(NICELY), &["--supervised", "--pool", "3"]);
     let out = queued.wait_with_output().unwrap();
     assert_eq!(
@@ -415,7 +394,6 @@ fn a_queued_wrapper_requeues_on_the_server_that_replaces_a_stopped_one() {
     ok(&holder.wait_with_output().unwrap());
 }
 
-/// Every `task` record in this env's event log.
 fn task_records(e: &Env) -> Vec<serde_json::Value> {
     let state = e.dir.join("nicely");
     let mut out = Vec::new();
@@ -441,7 +419,6 @@ fn wall_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Holds the whole pool from a raw connection until dropped.
 fn hold_pool(e: &Env) -> UnixStream {
     let mut s = UnixStream::connect(e.sock()).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
@@ -470,8 +447,6 @@ fn queued(e: &Env) -> usize {
 
 #[test]
 fn queued_tasks_keep_their_arrival_order_across_a_server_restart() {
-    // The second case also hands the queued wrappers off to the replacement's binary, so their
-    // original arrival crosses the exec.
     for (sched, hand_off) in [("fifo", false), ("group", true)] {
         let mut e = Env::new(&format!("order-{sched}"), SUPERVISED);
         let old = e.serve(
@@ -498,7 +473,6 @@ fn queued_tasks_keep_their_arrival_order_across_a_server_restart() {
         let second = spawn("second");
         until("the second task queues", || queued(&e) == 2);
 
-        // Both wrappers sleep through the restart, so the replacement hears them in reverse.
         for w in [&first, &second] {
             unsafe { libc::kill(w.id() as i32, libc::SIGSTOP) };
         }
@@ -548,8 +522,6 @@ fn queued_tasks_keep_their_arrival_order_across_a_server_restart() {
                 (before_first..restarted).contains(&arrival),
                 "{sched}: arrival is the original one: {r}"
             );
-            // `restarted`, not the release instant: start_ms adds a ms-truncated monotonic delta to wall
-            // time, so it can land 1-2 ms before the release instant.
             assert!(
                 arrival + wait >= restarted,
                 "{sched}: the wait spans the restart: {r}"

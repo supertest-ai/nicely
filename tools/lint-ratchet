@@ -1,20 +1,5 @@
 #!/usr/bin/env python3
-"""Fail if production code gets a new oversized function or file, or a listed one changes size.
-
-  tools/lint-ratchet           check against tools/lint-baseline.json
-  tools/lint-ratchet --update  record the current sizes there
-
-Functions: clippy's too_many_lines and cognitive_complexity, thresholds in clippy.toml.
-`cargo clippy --bins` compiles neither #[cfg(test)] code nor tests/, so tests are exempt.
-clippy sees only the code built for its target, so functions are always checked as built for
-Linux: off Linux, clippy checks for x86_64-unknown-linux-gnu (rust-toolchain installs it) and the
-ratchet fails if it can't.
-Files: production lines (not blank, not comments, not #[cfg(test)] items) over FILE_LIMIT.
-Every entry must match exactly: a new or grown offender fails, and so does one that shrank
-or went away until its entry is lowered, so the list only ever shrinks.
-Stdlib only, and runs on Python 3.9 (macOS's /usr/bin/python3).
-"""
-
+# Constraint: stdlib only, and runs on Python 3.9 (macOS's /usr/bin/python3).
 import json
 import os
 import re
@@ -28,7 +13,6 @@ BASELINE = os.path.join(ROOT, "tools", "lint-baseline.json")
 
 
 def count(text):
-    """Production lines in a Rust file, and the files of the test-only modules it declares."""
     lines, test_mods = 0, set()
     test_attr, path, skip_indent, in_block = False, None, None, False
     for ln in text.split("\n"):
@@ -61,7 +45,6 @@ def count(text):
 
 
 def offenders(clippy_json_lines):
-    """{lint: {"file::fn": [sizes, largest first]}} from clippy's JSON messages."""
     found = {lint: {} for lint in LINTS}
     for line in clippy_json_lines:
         msg = json.loads(line).get("message") or {}
@@ -80,14 +63,11 @@ def offenders(clippy_json_lines):
 
 
 def compare(what, base, now):
-    """One message per entry whose sizes differ from the baseline."""
     problems = []
     for key in sorted(set(base) | set(now)):
         b, n = base.get(key, []), now.get(key, [])
         if b == n:
             continue
-        # shortcut: same-named functions in one file are compared largest first, so one that
-        # grows while another disappears is reported as a shrink; key by impl if that happens.
         if len(n) > len(b) or any(x > y for x, y in zip(n, b)):
             problems.append("%s %s is %s, baseline %s: new or grown, split it" % (what, key, n, b))
         else:
@@ -96,7 +76,7 @@ def compare(what, base, now):
 
 
 def big_files():
-    sizes, test_files = {}, set()
+    sizes, test_paths = {}, set()
     for d, _, names in os.walk(os.path.join(ROOT, "src")):
         for f in names:
             if f.endswith(".rs"):
@@ -104,13 +84,12 @@ def big_files():
                 rel = os.path.relpath(p, ROOT)
                 with open(p, encoding="utf-8") as fh:
                     sizes[rel], mods = count(fh.read())
-                # A module declared in main.rs or mod.rs lives beside it, else under its stem.
                 here = os.path.dirname(rel) if f in ("main.rs", "mod.rs") else rel[:-3]
-                test_files |= {os.path.join(here, m if m.endswith(".rs") else m + ".rs") for m in mods}
-                test_files |= {os.path.join(here, m) + os.sep for m in mods}
+                test_paths |= {os.path.join(here, m if m.endswith(".rs") else m + ".rs") for m in mods}
+                test_paths |= {os.path.join(here, m) + os.sep for m in mods}
     return {
         f: [n] for f, n in sizes.items()
-        if n > FILE_LIMIT and f not in test_files and not any(f.startswith(t) for t in test_files)
+        if n > FILE_LIMIT and f not in test_paths and not any(f.startswith(t) for t in test_paths)
     }
 
 

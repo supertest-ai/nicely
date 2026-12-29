@@ -1,22 +1,3 @@
-//! The per-user config file, `$XDG_CONFIG_HOME/nicely/config.toml` (default
-//! `~/.config/nicely/config.toml`, on macOS too), so whether a wrapper governs (asks the server for
-//! its grant rather than running CMD at once) doesn't depend on what a shell loaded into its
-//! environment:
-//!
-//! ```toml
-//! govern = true                                     # NICELY, when set, wins
-//! serve = "--idle-exit 0"                           # wins over NICELY_SERVE_ARGS (env is fallback only)
-//! supervised = true                                 # NICELY_SUPERVISED, when set, wins
-//! alone_grace_s = 600                               # NICELY_ALONE_GRACE_S, when set, wins
-//! daemon_cgroups = ["system.slice/docker.service"]  # Linux daemon cgroups summed for telemetry
-//! ```
-//!
-//! `supervised` says this host has a supervisor running `nicely serve --supervised`: no wrapper
-//! and no `nicely ensure` ever starts a server or asks one to retire. A wrapper finding no server
-//! waits for the supervisor to bring it back, then runs ungoverned.
-//!
-//! A missing file changes nothing. A malformed one is warned about once and ignored, so it never
-//! breaks a build. Unknown keys are ignored, so an older nicely reads a newer file.
 use crate::engine::types::ServeArgsSource;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -25,7 +6,6 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// A validated single-character class (`[abc]`, `[a-z0-9]`, `[!a-z]`, `[^a-z]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) struct CharClass {
@@ -48,11 +28,9 @@ pub(crate) enum GlobToken {
     AnyChar,
     AnySeq,
     Class(CharClass),
-    /// Internal zero-or-more repetition of a character class (emitted after `Class` for `+([...])`).
     StarClass(CharClass),
 }
 
-/// A validated single-segment glob pattern (never crosses `/`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) enum SegmentGlob {
@@ -114,7 +92,6 @@ fn tokens_match(tokens: &[GlobToken], text: &str) -> bool {
 }
 
 fn parse_char_class(chars: &[char], i: &mut usize) -> Result<CharClass, &'static str> {
-    // Caller guarantees chars[*i] == '['.
     *i += 1;
     let negated = if *i < chars.len() && matches!(chars[*i], '!' | '^') {
         *i += 1;
@@ -195,7 +172,6 @@ fn parse_glob_tokens(seg: &str) -> Result<Vec<GlobToken>, &'static str> {
     Ok(tokens)
 }
 
-/// One segment of a validated `daemon_cgroups` glob pattern.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) enum CgroupSegment {
@@ -236,14 +212,10 @@ fn parse_cgroup_segment(seg: &str) -> Result<CgroupSegment, &'static str> {
     )))
 }
 
-/// A validated `daemon_cgroups` entry normalized relative to `/sys/fs/cgroup`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) enum DaemonCgroupEntry {
-    /// Exact cgroup directory relative to `/sys/fs/cgroup` (no wildcards).
     Exact(PathBuf),
-    /// Relative pattern containing at least one single-segment wildcard (`*`, `?`, `[...]`,
-    /// `+([...])`, or whole-segment `!(pat1|pat2|...)`).
     Glob {
         raw: String,
         segments: Vec<CgroupSegment>,
@@ -251,13 +223,11 @@ pub(crate) enum DaemonCgroupEntry {
 }
 
 impl DaemonCgroupEntry {
-    /// Convenience constructor for an exact cgroup entry (tests and callers with validated paths).
     #[cfg(test)]
     pub(crate) fn exact(path: impl Into<PathBuf>) -> Self {
         Self::Exact(path.into())
     }
 
-    /// Normalized relative string used for duplicate detection.
     pub(crate) fn normalized_key(&self) -> String {
         match self {
             Self::Exact(p) => p.to_string_lossy().into_owned(),
@@ -266,32 +236,22 @@ impl DaemonCgroupEntry {
     }
 }
 
-/// Which Linux cgroup v2 directories `nicely serve` sums for daemon memory telemetry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DaemonCgroups {
-    /// Default Docker daemon discovery: rootless user `app.slice/docker.service`, then rootless
-    /// user `docker.service`, then `system.slice/docker.service` (first readable wins).
     #[default]
     Default,
-    /// Explicit list of normalized cgroup paths or single-segment globs relative to
-    /// `/sys/fs/cgroup` whose top-most matching readings are summed. An empty list disables daemon
-    /// telemetry.
     Configured(Vec<DaemonCgroupEntry>),
 }
 
 #[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct Config {
     pub govern: Option<bool>,
-    /// Arguments for the server a wrapper starts, split on whitespace like NICELY_SERVE_ARGS.
     pub serve: Option<String>,
     pub supervised: Option<bool>,
-    /// Seconds an oversize task lets other work run before draining the machine to run alone.
     pub alone_grace_s: Option<u64>,
-    /// Linux cgroup v2 paths (relative to `/sys/fs/cgroup`) summed as the daemon for telemetry.
     pub daemon_cgroups: Option<Vec<String>>,
 }
 
-/// What decided whether the wrapper governs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Source {
     Env,
@@ -299,7 +259,6 @@ pub enum Source {
     Default,
 }
 
-/// `$XDG_CONFIG_HOME/nicely/config.toml`; a relative or empty XDG_CONFIG_HOME is ignored (XDG).
 fn path_from(xdg: Option<OsString>, home: Option<OsString>) -> PathBuf {
     xdg.map(PathBuf::from)
         .filter(|d| d.is_absolute())
@@ -349,7 +308,6 @@ fn read_toml<T: serde::de::DeserializeOwned + Default>(p: &Path) -> Result<T, St
     }
 }
 
-/// The file, read once per process; a malformed one is warned about (once) and counts as absent.
 pub fn load() -> &'static Config {
     static CONFIG: OnceLock<Config> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -361,18 +319,13 @@ pub fn load() -> &'static Config {
     })
 }
 
-/// Internal environment variable set by wrapper autostart and `nicely ensure` on the spawned
-/// `nicely serve` process so the server records where its arguments came from.
 pub const SERVE_ARGS_SOURCE_ENV: &str = "NICELY_SERVE_ARGS_SOURCE";
 
-/// A command for a server. A server outlives the session that starts it, so it must not
-/// inherit that session's secrets. It passes only the variables and prefixes in the list below.
-/// Set anything else, such as systemd-run's bus, on the command afterwards.
 pub fn server_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let keep = |k: &str| {
-        // The docker CLI's connection settings by name: never DOCKER_PASSWORD-style secrets.
-        // SSH_AUTH_SOCK and proxy variables are left out on purpose: the first gives access to
-        // the user's ssh agent, and the others can carry a user and password.
+        // Constraint: the server outlives the session that starts it, so it must not inherit its
+        // secrets: SSH_AUTH_SOCK opens the user's ssh agent, proxy variables can carry a user and
+        // password, and of docker's variables only the connection settings are safe.
         [
             "PATH",
             "HOME",
@@ -397,15 +350,10 @@ pub fn server_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Com
     c
 }
 
-/// Resolved arguments for an auto-started `nicely serve` process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedServeArgs {
-    /// Whitespace-separated arguments to pass to `nicely serve`.
     pub args: String,
-    /// Which source supplied the arguments (`Config`, `EnvFallback`, or `BuiltIn`).
     pub source: ServeArgsSource,
-    /// One-line warning to print once per server start when both `config.toml` `serve =` and
-    /// `NICELY_SERVE_ARGS` are set and differ after whitespace splitting.
     pub ignored_env_warning: Option<String>,
 }
 
@@ -443,8 +391,6 @@ fn resolve_serve_args(
     }
 }
 
-/// Resolves auto-start server arguments: `config.toml` `serve =` wins when present,
-/// `NICELY_SERVE_ARGS` is a fallback when `serve =` is absent, else built-in defaults.
 pub fn serve_args() -> ResolvedServeArgs {
     let file = load().serve.as_deref();
     let env = std::env::var_os("NICELY_SERVE_ARGS").map(|v| v.to_string_lossy().into_owned());
@@ -452,8 +398,6 @@ pub fn serve_args() -> ResolvedServeArgs {
     resolve_serve_args(file, env.as_deref(), &p)
 }
 
-/// A switch: the environment when set, else the file, else off. `env` is whether its variable is
-/// `1`, `None` when unset; the file is read only if it decides.
 fn setting(env: Option<bool>, file: impl FnOnce() -> Option<bool>) -> (bool, Source) {
     match env {
         Some(on) => (on, Source::Env),
@@ -467,8 +411,6 @@ pub fn current() -> (bool, Source) {
     })
 }
 
-/// Whether a supervisor owns the server: NICELY_SUPERVISED when set (only `1` is on), else the
-/// file's `supervised`, else off.
 pub fn supervised() -> bool {
     setting(
         std::env::var_os("NICELY_SUPERVISED").map(|v| v == "1"),
@@ -487,8 +429,6 @@ fn alone_grace_s_from(env: Option<OsString>, file: Option<u64>) -> Result<u64, S
     Ok(file.unwrap_or(crate::engine::types::DEFAULT_ALONE_GRACE_S))
 }
 
-/// Seconds an oversize job lets other work run before draining the machine to run alone:
-/// `NICELY_ALONE_GRACE_S` when set, else `alone_grace_s` in `config.toml`, else `600`.
 pub fn alone_grace_s() -> Result<u64, String> {
     alone_grace_s_from(
         std::env::var_os("NICELY_ALONE_GRACE_S"),
@@ -496,10 +436,6 @@ pub fn alone_grace_s() -> Result<u64, String> {
     )
 }
 
-/// Validates and normalizes a single `daemon_cgroups` entry into an exact path or compiled
-/// single-segment glob relative to `/sys/fs/cgroup`. Accepts `system.slice/docker.service`,
-/// `/system.slice/docker.service`, `/sys/fs/cgroup/system.slice/docker.service`, and single-segment
-/// globs (`*`, `?`, `[...]`, `+([...])`, or whole-segment `!(pat1|pat2|...)`).
 pub(crate) fn validate_daemon_cgroup_entry(raw: &str) -> Result<DaemonCgroupEntry, &'static str> {
     if raw.is_empty() || raw.trim().is_empty() {
         return Err("must not be empty");
@@ -554,10 +490,6 @@ pub(crate) fn validate_daemon_cgroup_entry(raw: &str) -> Result<DaemonCgroupEntr
     }
 }
 
-/// Validates a `daemon_cgroups` list from `config.toml`, returning the resolved cgroup list and
-/// one warning message per invalid or duplicate entry. An omitted key keeps [`DaemonCgroups::Default`],
-/// an explicitly empty list disables daemon sampling, and a non-empty list whose entries are all
-/// invalid falls back to [`DaemonCgroups::Default`].
 pub(crate) fn validate_daemon_cgroups(raw: Option<&[String]>) -> (DaemonCgroups, Vec<String>) {
     let Some(entries) = raw else {
         return (DaemonCgroups::Default, Vec::new());
@@ -592,8 +524,6 @@ pub(crate) fn validate_daemon_cgroups(raw: Option<&[String]>) -> (DaemonCgroups,
     (DaemonCgroups::Configured(valid), warnings)
 }
 
-/// Validated `daemon_cgroups` from `config.toml`, loaded once per process; invalid or duplicate
-/// entries are reported once to stderr and ignored.
 pub(crate) fn daemon_cgroups() -> DaemonCgroups {
     static CGROUPS: OnceLock<DaemonCgroups> = OnceLock::new();
     CGROUPS
@@ -608,7 +538,6 @@ pub(crate) fn daemon_cgroups() -> DaemonCgroups {
         .clone()
 }
 
-/// For `nicely status`: `{"on", "from"}` for `--json`, and a line of text.
 pub fn report() -> (serde_json::Value, String) {
     let (on, from) = current();
     let (from, why) = match from {
@@ -675,7 +604,6 @@ mod tests {
         let e = parse("serve = \"--pool 2\"\ngovern = tru\n").unwrap_err();
         assert!(e.contains("line 2"), "{e}");
         assert!(!e.contains('\n'), "one line: {e}");
-        // The right syntax with the wrong type is malformed too.
         assert!(parse("govern = \"yes\"").is_err());
         assert!(parse("serve = [\"--pool\", \"2\"]").is_err());
         assert!(parse("supervised = 1").is_err());
@@ -717,7 +645,6 @@ mod tests {
 
     #[test]
     fn daemon_cgroups_validation_normalizes_valid_paths_and_reports_bad_entries() {
-        // Omitted -> default; explicitly empty -> configured empty (disables sampling).
         assert_eq!(
             validate_daemon_cgroups(None),
             (DaemonCgroups::Default, Vec::new())
@@ -727,7 +654,6 @@ mod tests {
             (DaemonCgroups::Configured(Vec::new()), Vec::new())
         );
 
-        // Relative, leading `/`, trailing `/`, and `/sys/fs/cgroup/` forms normalize cleanly.
         let entries = vec![
             "system.slice/docker.service".to_string(),
             "/system.slice/containerd.service".to_string(),
@@ -744,7 +670,6 @@ mod tests {
             ])
         );
 
-        // Bad entries and duplicates produce warnings while keeping valid unique entries.
         let mixed = vec![
             "".to_string(),
             "   ".to_string(),
@@ -775,7 +700,6 @@ mod tests {
             "{warnings:?}"
         );
 
-        // A non-empty list with zero valid entries falls back to Default and warns.
         let all_bad = vec!["../escape".to_string(), "/".to_string()];
         let (cg, warnings) = validate_daemon_cgroups(Some(&all_bad));
         assert_eq!(cg, DaemonCgroups::Default);
@@ -793,7 +717,6 @@ mod tests {
             "user.slice/docker-+([0-9a-f]).scope".to_string(),
             "user.slice/docker-?.scope".to_string(),
             "user.slice/user-[0-9].slice/app.slice/!(*.slice|*.service|*.scope)".to_string(),
-            // Duplicate normalized glob warns once.
             "user.slice/user-900.slice/user@900.service/user.slice/docker-*.scope".to_string(),
         ];
         let (cg, warnings) = validate_daemon_cgroups(Some(&valid_entries));
@@ -810,7 +733,6 @@ mod tests {
                 .all(|e| matches!(e, DaemonCgroupEntry::Glob { .. }))
         );
 
-        // Malformed globs are rejected at load with clear warnings.
         let bad_globs = vec![
             "user.slice/**/docker.service".to_string(),
             "user.slice/docker-**.scope".to_string(),
@@ -834,7 +756,6 @@ mod tests {
         ];
         let (cg, warnings) = validate_daemon_cgroups(Some(&bad_globs));
         assert_eq!(cg, DaemonCgroups::Default);
-        // One warning per bad entry + fallback-to-default warning.
         assert_eq!(warnings.len(), bad_globs.len() + 1, "{warnings:?}");
     }
 
@@ -908,7 +829,6 @@ mod tests {
                 ignored_env_warning: None,
             }
         );
-        // Equal after whitespace splitting -> silent.
         assert_eq!(
             resolve_serve_args(
                 Some("--sched group --idle-exit 0"),
@@ -921,7 +841,6 @@ mod tests {
                 ignored_env_warning: None,
             }
         );
-        // Empty config serve = "" vs whitespace-only env -> equal, silent, source = config.
         assert_eq!(
             resolve_serve_args(Some(""), Some("   "), p),
             ResolvedServeArgs {
@@ -930,7 +849,6 @@ mod tests {
                 ignored_env_warning: None,
             }
         );
-        // Different tokens -> config wins with one warning naming the file.
         let diff = resolve_serve_args(Some("--pool 4"), Some("--pool 2"), p);
         assert_eq!(diff.args, "--pool 4");
         assert_eq!(diff.source, ServeArgsSource::Config);
@@ -940,13 +858,11 @@ mod tests {
             "{warn}"
         );
 
-        // Empty config serve = "" beats non-empty env and warns.
         let empty_cfg = resolve_serve_args(Some(""), Some("--pool 2"), p);
         assert_eq!(empty_cfg.args, "");
         assert_eq!(empty_cfg.source, ServeArgsSource::Config);
         assert!(empty_cfg.ignored_env_warning.is_some());
 
-        // Neither -> built-in.
         assert_eq!(
             resolve_serve_args(None, None, p),
             ResolvedServeArgs {
