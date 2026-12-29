@@ -67,7 +67,9 @@ mod tests {
     }
 
     #[test]
-    fn retire_exits_76_against_a_server_that_predates_it() {
+    fn retire_exits_0_without_a_server_and_76_against_one_that_predates_it() {
+        let nowhere = std::env::temp_dir().join(format!("nr-none-{}/s", std::process::id()));
+        assert_eq!(main(&["--when-idle".to_string()], &nowhere), 0);
         assert_eq!(retire_against_a_server_answering("{\"snapshot\":{}}\n"), 76);
         assert_eq!(retire_against_a_server_answering("RETIRING\n"), 0);
     }
