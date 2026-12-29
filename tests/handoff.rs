@@ -243,10 +243,7 @@ fn a_wrapper_governing_by_its_config_file_hands_off_with_nicely_1() {
         .unwrap();
     let out = ok(&out);
     let (first, parent) = out.split_once('\n').unwrap();
-    assert_eq!(
-        first, "1 2",
-        "ran_with_argv_and_no_handoff_env, and told so: {out}"
-    );
+    assert_eq!(first, "1 2", "governed, and told so: {out}");
     assert!(
         parent.contains(&canonical(&other)),
         "the server's binary ran the wrapper: {out}"
@@ -473,10 +470,7 @@ fn a_newer_wrapper_replaces_an_idle_older_server() {
         old.wait()
     });
     let out = show(&e, Path::new(NICELY)).output().unwrap();
-    assert!(
-        ok(&out).starts_with("a b||2|unset|"),
-        "it ran ran_with_argv_and_no_handoff_env"
-    );
+    assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
     until("the old server is gone", || !alive(old_pid));
     let id = e.identity().expect("a new server");
     assert_ne!(id["pid"], old_pid);
@@ -552,10 +546,7 @@ fn a_stale_identity_is_ignored() {
     });
     fs::write(e.dir.join("s.identity.json"), stale.to_string()).unwrap();
     let out = show(&e, Path::new(NICELY)).output().unwrap();
-    assert!(
-        ok(&out).starts_with("a b||2|unset|"),
-        "it ran ran_with_argv_and_no_handoff_env"
-    );
+    assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
     let id = e.identity().expect("a server it started");
     assert_ne!(id["pid"], gone.id());
     assert_eq!(id["exe"], canonical(Path::new(NICELY)));
