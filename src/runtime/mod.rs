@@ -937,11 +937,10 @@ pub(crate) fn try_leave_atomic(sock: &Path, door: &Door) -> LeaveAttempt {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[cfg(target_os = "linux")]
     #[test]
     fn a_door_waiting_for_a_client_spends_no_cpu() {
+        use super::*;
         use std::os::unix::thread::JoinHandleExt;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("s.sock");
