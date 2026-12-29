@@ -801,9 +801,9 @@ fn the_snapshot_reports_outside_load_and_the_governed_share() {
     assert_eq!(snap.pool, 7);
     assert!((snap.outside - 14.0).abs() < 0.5, "{}", snap.outside);
     assert!(
-        (snap.competing() - 11.0).abs() < 0.5,
+        (snap.competing_or_outside() - 11.0).abs() < 0.5,
         "{}",
-        snap.competing()
+        snap.competing_or_outside()
     );
     let b = snapshot::brief(&snap);
     assert!(

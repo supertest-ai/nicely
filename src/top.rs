@@ -549,7 +549,7 @@ fn cpu_parts(s: &Snapshot) -> Vec<(u8, Vec<Span<'static>>)> {
         parts.push((
             1,
             vec![Span::styled(
-                format!("competing {:.1}", s.competing()),
+                format!("competing {:.1}", s.competing_or_outside()),
                 Style::new().fg(OUTSIDE),
             )],
         ));
@@ -789,7 +789,7 @@ fn header(app: &App, s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
             parts.push((
                 3,
                 vec![Span::styled(
-                    format!("comp {:.1}", s.competing()),
+                    format!("comp {:.1}", s.competing_or_outside()),
                     Style::new().fg(OUTSIDE),
                 )],
             ));
@@ -2182,7 +2182,7 @@ mod tests {
         for tokens in [2, 5, 3] {
             let mut s = fixture().snap.unwrap();
             s.leases = vec![LeaseView {
-                id: 1,
+                id: 11,
                 task: "web:native".into(),
                 class: "gate".into(),
                 tokens,
@@ -2192,6 +2192,12 @@ mod tests {
                 ..Default::default()
             }];
             app.set_snapshot(s);
+            let ids = app.ids();
+            assert_eq!(
+                ids.iter().collect::<std::collections::HashSet<_>>().len(),
+                ids.len(),
+                "{ids:?}"
+            );
             let shown = text(&app);
             let rows: Vec<&str> = shown.lines().filter(|l| l.contains("web:native")).collect();
             assert_eq!(rows.len(), 1, "{shown}");

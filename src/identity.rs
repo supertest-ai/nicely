@@ -24,7 +24,7 @@ pub struct Identity {
     pub state: Option<String>,
 }
 
-pub fn socket_path(sock: &Path) -> PathBuf {
+pub fn identity_path(sock: &Path) -> PathBuf {
     PathBuf::from(format!("{}.identity.json", sock.display()))
 }
 
@@ -176,13 +176,13 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 pub fn write(id: &Identity) -> std::io::Result<()> {
     write_atomic(
-        &socket_path(Path::new(&id.sock)),
+        &identity_path(Path::new(&id.sock)),
         &serde_json::to_vec_pretty(id)?,
     )
 }
 
 pub fn remove_if_mine(sock: &Path) {
-    let p = socket_path(sock);
+    let p = identity_path(sock);
     let ours = std::fs::read(&p)
         .ok()
         .and_then(|b| serde_json::from_slice::<Identity>(&b).ok())
@@ -193,7 +193,7 @@ pub fn remove_if_mine(sock: &Path) {
 }
 
 pub fn live(sock: &Path) -> Option<Identity> {
-    let id: Identity = serde_json::from_slice(&std::fs::read(socket_path(sock)).ok()?).ok()?;
+    let id: Identity = serde_json::from_slice(&std::fs::read(identity_path(sock)).ok()?).ok()?;
     let alive = id.pid > 0
         && (unsafe { libc::kill(id.pid, 0) } == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
@@ -307,15 +307,15 @@ mod tests {
         .unwrap();
         assert_eq!(live(&sock), None, "stale");
 
-        std::fs::write(socket_path(&sock), "{not json").unwrap();
+        std::fs::write(identity_path(&sock), "{not json").unwrap();
         assert_eq!(live(&sock), None, "unreadable");
 
         write(&me).unwrap();
         remove_if_mine(&sock);
-        assert!(!socket_path(&sock).exists());
+        assert!(!identity_path(&sock).exists());
         write(&Identity { pid: 1, ..me }).unwrap();
         remove_if_mine(&sock);
-        assert!(socket_path(&sock).exists(), "another server's file stays");
+        assert!(identity_path(&sock).exists(), "another server's file stays");
         let _ = std::fs::remove_dir_all(&d);
         unsafe { std::env::remove_var("XDG_STATE_HOME") };
     }

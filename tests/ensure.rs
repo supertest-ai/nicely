@@ -139,8 +139,8 @@ fn warm(c: &mut Command) {
     assert!(c.stdout(Stdio::null()).status().unwrap().success());
 }
 
-// Constraint: copy with a child process, not fs::copy: a write descriptor this process holds
-// leaks into other tests' forks, and exec of the copy then fails with ETXTBSY (Linux).
+// Constraint: write through a child process: a write descriptor this process holds leaks into
+// other tests' forks, and exec of the script then fails with ETXTBSY (Linux).
 fn script(path: &Path, body: &str) {
     let (shebang, rest) = body.split_once('\n').unwrap();
     let body = format!("{shebang}\n[ -n \"$ENSURE_TEST_WARM\" ] && exit 0\n{rest}");

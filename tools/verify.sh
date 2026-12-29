@@ -13,4 +13,5 @@ cargo clippy --all-targets -- -D warnings
 python3 tests/lint_ratchet_test.py
 python3 tests/find_tasks_test.py
 tools/lint-ratchet
-XDG_CONFIG_HOME="$(mktemp -d)" cargo test
+empty_config_home="$(mktemp -d)"
+XDG_CONFIG_HOME="$empty_config_home" cargo test

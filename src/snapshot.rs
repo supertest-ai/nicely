@@ -86,10 +86,12 @@ pub struct LeaseView {
     pub pid: Option<i32>,
 }
 
+const LEASE_ROW_ID_BIT: u64 = 1 << 63;
+
 impl Snapshot {
     pub fn with_lease_rows(mut self) -> Self {
         let rows = self.leases.drain(..).map(|l| TaskView {
-            id: l.id | 1 << 63,
+            id: l.id | LEASE_ROW_ID_BIT,
             uid: l.uid,
             task: format!(
                 "{} [run]",
@@ -115,7 +117,7 @@ impl Snapshot {
         self
     }
 
-    pub fn competing(&self) -> f64 {
+    pub fn competing_or_outside(&self) -> f64 {
         self.competing.unwrap_or(self.outside)
     }
 }
@@ -312,7 +314,7 @@ pub fn share(s: &Snapshot) -> String {
     if s.pool < s.nominal {
         format!(
             " · competing load {:.0} cores, governed share {}",
-            s.competing(),
+            s.competing_or_outside(),
             s.pool
         )
     } else {
@@ -321,7 +323,7 @@ pub fn share(s: &Snapshot) -> String {
 }
 
 pub fn brief(s: &Snapshot) -> String {
-    let pool = share(s);
+    let share_note = share(s);
     let container = s
         .container_budget_mb
         .map(|b| {
@@ -333,7 +335,7 @@ pub fn brief(s: &Snapshot) -> String {
         })
         .unwrap_or_default();
     let mut out = format!(
-        "nicely: {} · CPU {}/{}{pool} · mem {:.1}/{:.1} GB{container} · load {:.1} · pressure {}{}\n",
+        "nicely: {} · CPU {}/{}{share_note} · mem {:.1}/{:.1} GB{container} · load {:.1} · pressure {}{}\n",
         s.sched,
         s.used,
         s.nominal,

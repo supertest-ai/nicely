@@ -103,8 +103,6 @@ impl Drop for Env {
     }
 }
 
-// Constraint: macOS assesses each new executable on its first exec, one at a time across the
-// host, which under load takes tens of seconds; run it once, untimed, before any deadline.
 /// One copy of nicely shared by every test: only read, never replaced. A copy per test made macOS
 /// verify each new executable on first exec, one at a time, which dominated this suite's time.
 /// Removed when the test binary exits, after every test that runs it, even if it is killed.
@@ -133,6 +131,8 @@ fn other_copy() -> &'static Path {
         .0
 }
 
+// Constraint: macOS assesses each new executable on its first exec, one at a time across the
+// host, which under load takes tens of seconds; run it once, untimed, before any deadline.
 fn warm(c: &mut Command) {
     assert!(c.stdout(Stdio::null()).status().unwrap().success());
 }
@@ -243,7 +243,10 @@ fn a_wrapper_governing_by_its_config_file_hands_off_with_nicely_1() {
         .unwrap();
     let out = ok(&out);
     let (first, parent) = out.split_once('\n').unwrap();
-    assert_eq!(first, "1 2", "governed, and told so: {out}");
+    assert_eq!(
+        first, "1 2",
+        "ran_with_argv_and_no_handoff_env, and told so: {out}"
+    );
     assert!(
         parent.contains(&canonical(&other)),
         "the server's binary ran the wrapper: {out}"
@@ -318,7 +321,7 @@ fn a_handed_off_request_hands_on_only_when_the_server_changed_version_since() {
         .to_string();
     let parent = |out: &str| out.split_once('\n').unwrap().1.to_string();
     let ran_other = |out: &str| parent(out).contains(&*other.display().to_string());
-    let governed = |out: &str| {
+    let ran_with_argv_and_no_handoff_env = |out: &str| {
         let args = out.split_once('\n').unwrap().0;
         args.starts_with("a b||") && args.ends_with("|unset|")
     };
@@ -327,7 +330,7 @@ fn a_handed_off_request_hands_on_only_when_the_server_changed_version_since() {
         .env("NICELY_HANDOFF", &replaced)
         .output()
         .unwrap());
-    assert!(governed(&wrapper), "{wrapper}");
+    assert!(ran_with_argv_and_no_handoff_env(&wrapper), "{wrapper}");
     assert!(ran_other(&wrapper), "the wrapper hands on: {wrapper}");
     let run = ok(&run_show(&e, Path::new(NICELY))
         .env("NICELY_HANDOFF", &replaced)
@@ -340,7 +343,7 @@ fn a_handed_off_request_hands_on_only_when_the_server_changed_version_since() {
             .env("NICELY_HANDOFF", marker)
             .output()
             .unwrap());
-        assert!(governed(&wrapper), "{wrapper}");
+        assert!(ran_with_argv_and_no_handoff_env(&wrapper), "{wrapper}");
         assert!(
             !ran_other(&wrapper),
             "{marker}: the wrapper stays: {wrapper}"
@@ -470,7 +473,10 @@ fn a_newer_wrapper_replaces_an_idle_older_server() {
         old.wait()
     });
     let out = show(&e, Path::new(NICELY)).output().unwrap();
-    assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
+    assert!(
+        ok(&out).starts_with("a b||2|unset|"),
+        "it ran ran_with_argv_and_no_handoff_env"
+    );
     until("the old server is gone", || !alive(old_pid));
     let id = e.identity().expect("a new server");
     assert_ne!(id["pid"], old_pid);
@@ -519,8 +525,8 @@ fn a_busy_older_server_is_handed_off_to_not_restarted() {
     assert!(hold.wait_with_output().unwrap().status.success());
 }
 
-// Constraint: copy with a child process, not fs::copy: a write descriptor this process holds
-// leaks into other tests' forks, and exec of the copy then fails with ETXTBSY (Linux).
+// Constraint: write through a child process: a write descriptor this process holds leaks into
+// other tests' forks, and exec of the script then fails with ETXTBSY (Linux).
 fn script(path: &Path, body: &str) {
     let (shebang, rest) = body.split_once('\n').unwrap();
     let body = format!("{shebang}\n[ -n \"$HANDOFF_TEST_WARM\" ] && exit 0\n{rest}");
@@ -546,7 +552,10 @@ fn a_stale_identity_is_ignored() {
     });
     fs::write(e.dir.join("s.identity.json"), stale.to_string()).unwrap();
     let out = show(&e, Path::new(NICELY)).output().unwrap();
-    assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
+    assert!(
+        ok(&out).starts_with("a b||2|unset|"),
+        "it ran ran_with_argv_and_no_handoff_env"
+    );
     let id = e.identity().expect("a server it started");
     assert_ne!(id["pid"], gone.id());
     assert_eq!(id["exe"], canonical(Path::new(NICELY)));
@@ -755,7 +764,7 @@ fn serve_version(e: &mut Env, exe: &Path, ver: &str, extra: &[&str]) -> i32 {
     pid
 }
 
-fn spy_exe(e: &Env) -> PathBuf {
+fn install_spy_returning_log(e: &Env) -> PathBuf {
     let handoff_log = e.dir.join("handoff.log");
     let spy = e.dir.join("other/spy");
     script(
@@ -828,7 +837,10 @@ fn servers_on_two_sockets_can_share_a_state_dir() {
 fn a_busy_older_server_waits_for_idle_instead_of_handing_off_a_flag_it_predates() {
     use std::io::{BufRead, BufReader, Read};
 
-    for row in ["holder released, server retired", "server exits on its own"] {
+    for row in [
+        "holder released, server retired",
+        "server stopped by SIGTERM",
+    ] {
         let mut e = Env::new(if row.starts_with("holder") {
             "skew-wait"
         } else {
@@ -838,7 +850,7 @@ fn a_busy_older_server_waits_for_idle_instead_of_handing_off_a_flag_it_predates(
         let old_pid = serve_version(&mut e, &other, "0.8.13", &[]);
 
         let holder = hold(&e, &other);
-        let handoff_log = spy_exe(&e);
+        let handoff_log = install_spy_returning_log(&e);
 
         let old = e.server.take().unwrap();
         std::thread::spawn(move || {
@@ -924,7 +936,7 @@ fn an_older_supervised_server_refuses_a_flag_it_predates() {
     let other = e.other.clone();
     let old_pid = serve_version(&mut e, &other, "0.8.13", &["--supervised"]);
 
-    let handoff_log = spy_exe(&e);
+    let handoff_log = install_spy_returning_log(&e);
 
     for (args, needs) in [
         (
@@ -979,7 +991,7 @@ fn a_wrapper_inside_a_busy_old_servers_task_or_lease_refuses_a_flag_it_predates(
     let mut e = Env::new("skew-deadlock");
     let other = e.other.clone();
     let old_pid = serve_version(&mut e, &other, "0.8.13", &[]);
-    let handoff_log = spy_exe(&e);
+    let handoff_log = install_spy_returning_log(&e);
 
     for (row, outer, unset, marker) in [
         (
@@ -1056,7 +1068,7 @@ fn supervised_older_server_exits_76_for_container_mem_per_worker() {
     let other = e.other.clone();
     let old_pid = serve_version(&mut e, &other, &older_ver, &["--supervised"]);
 
-    let handoff_log = spy_exe(&e);
+    let handoff_log = install_spy_returning_log(&e);
 
     let out = e
         .nicely(
@@ -1095,7 +1107,7 @@ fn busy_older_server_waits_for_idle_for_container_mem_per_worker() {
     let old_pid = serve_version(&mut e, &other, &older_ver, &[]);
 
     let holder = hold(&e, &other);
-    let handoff_log = spy_exe(&e);
+    let handoff_log = install_spy_returning_log(&e);
 
     let old = e.server.take().unwrap();
     std::thread::spawn(move || {
@@ -1359,7 +1371,7 @@ fn a_slow_shutdown_if_idle_reply_keeps_waiting_instead_of_refusing() {
         "sock": sock.display().to_string(),
     });
     fs::write(&id_path, id.to_string()).unwrap();
-    let handoff_log = spy_exe(&e);
+    let handoff_log = install_spy_returning_log(&e);
 
     let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
     let srv_sock = sock.clone();

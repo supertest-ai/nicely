@@ -214,14 +214,14 @@ fn machine_busy() -> f64 {
     }
 }
 
-pub(crate) fn task_usage(root: i32, own_pgrp: bool) -> (u64, f64, Vec<i32>) {
+pub(crate) fn task_usage(root: i32, cmd_owns_its_pgrp: bool) -> (u64, f64, Vec<i32>) {
     let table = proc_table();
     let mut kids: HashMap<i32, Vec<i32>> = HashMap::new();
     for (&pid, &(ppid, ..)) in &table {
         kids.entry(ppid).or_default().push(pid);
     }
     let mut seen = HashSet::new();
-    let mut stack: Vec<i32> = if own_pgrp {
+    let mut stack: Vec<i32> = if cmd_owns_its_pgrp {
         table
             .iter()
             .filter(|(_, e)| e.3 == root)
