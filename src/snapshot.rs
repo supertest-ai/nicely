@@ -310,7 +310,7 @@ pub fn start_text(start_in_s: Option<f64>, at_least: bool) -> String {
     }
 }
 
-pub fn share(s: &Snapshot) -> String {
+pub fn competing_load_note(s: &Snapshot) -> String {
     if s.pool < s.nominal {
         format!(
             " · competing load {:.0} cores, governed share {}",
@@ -323,7 +323,7 @@ pub fn share(s: &Snapshot) -> String {
 }
 
 pub fn brief(s: &Snapshot) -> String {
-    let share_note = share(s);
+    let load_note = competing_load_note(s);
     let container = s
         .container_budget_mb
         .map(|b| {
@@ -335,7 +335,7 @@ pub fn brief(s: &Snapshot) -> String {
         })
         .unwrap_or_default();
     let mut out = format!(
-        "nicely: {} · CPU {}/{}{share_note} · mem {:.1}/{:.1} GB{container} · load {:.1} · pressure {}{}\n",
+        "nicely: {} · CPU {}/{}{load_note} · mem {:.1}/{:.1} GB{container} · load {:.1} · pressure {}{}\n",
         s.sched,
         s.used,
         s.nominal,
