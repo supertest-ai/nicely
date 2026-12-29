@@ -995,16 +995,17 @@ impl Sec {
     }
 }
 
-fn distribute(left: &mut u16, h: &mut [u16], max: &[u16]) {
+fn distribute(left: &mut u16, heights: &mut [u16], caps: &[u16]) {
     while *left > 0 {
-        let unfilled = |i: usize| max[i].saturating_sub(h[i]);
-        let Some(i) = (0..max.len())
-            .filter(|&i| h[i] > 0 && unfilled(i) > 0)
+        let shown = |i: usize| heights[i] > 0;
+        let unfilled = |i: usize| caps[i].saturating_sub(heights[i]);
+        let Some(i) = (0..caps.len())
+            .filter(|&i| shown(i) && unfilled(i) > 0)
             .max_by_key(|&i| (unfilled(i), std::cmp::Reverse(i)))
         else {
             break;
         };
-        h[i] += 1;
+        heights[i] += 1;
         *left -= 1;
     }
 }

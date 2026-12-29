@@ -482,6 +482,13 @@ enum TopHandoff {
     ProtocolMismatch,
 }
 
+fn other_server_not_yet_handed_to() -> Option<identity::Identity> {
+    if std::env::var_os("NICELY_HANDOFF").is_some() {
+        return None;
+    }
+    wrapper::other_server(&sock_path())
+}
+
 fn top_handoff(my_ver: &str, server: &identity::Identity, once: bool) -> TopHandoff {
     if !should_handoff_top(my_ver, server) {
         return TopHandoff::Stay;
@@ -665,10 +672,7 @@ fn main() {
             }
             exit(lease::run(n, &options, machine_cpus))
         }
-        Some("status")
-            if std::env::var_os("NICELY_HANDOFF").is_none()
-                && let Some(id) = wrapper::other_server(&sock_path()) =>
-        {
+        Some("status") if let Some(id) = other_server_not_yet_handed_to() => {
             exit(wrapper::exec_server_binary(&id))
         }
         Some("top") => {
@@ -688,9 +692,7 @@ fn main() {
                     }
                 },
             };
-            if std::env::var_os("NICELY_HANDOFF").is_none()
-                && let Some(id) = wrapper::other_server(&sock_path())
-            {
+            if let Some(id) = other_server_not_yet_handed_to() {
                 // Constraint: older nicely binaries don't know `top --once`, so it is never handed off.
                 match top_handoff(&identity::current_version(), &id, once.is_some()) {
                     TopHandoff::Stay => {}
