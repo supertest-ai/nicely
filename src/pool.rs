@@ -523,11 +523,11 @@ fn decide_easy_or_group(
         let (g, cmem_host_mb) = easy_grant_at(inp, cpus);
         let mem_w = mem_width_for(inp, cpus);
         let cmem_vm_mb = cmem_vm_for(inp, mem_w);
-        let host_mem = g.mem.saturating_add(cmem_host_mb);
+        let granted_host_mem = g.mem.saturating_add(cmem_host_mb);
         let c_mc = charge_mc(cpus, inp.hist_peak_mc, inp.rule);
         if c_mc <= effective_mc
-            && host_mem <= effective_mem
-            && (cpus == lo || host_mem_for(inp, cpus) <= host_mem)
+            && granted_host_mem <= effective_mem
+            && (cpus == lo || host_mem_for(inp, cpus) <= granted_host_mem)
             && container_vm_fits(inp, cmem_vm_mb)
         {
             picked = Some((g, cmem_host_mb, cmem_vm_mb, c_mc));

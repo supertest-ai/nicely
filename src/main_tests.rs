@@ -791,7 +791,7 @@ fn under_sustained_outside_load_the_oldest_runs_big_task_starts_at_half_the_core
 }
 
 #[test]
-fn the_snapshot_reports_outside_load_and_the_governed_share() {
+fn the_snapshot_reports_outside_and_competing_load_and_the_governed_share() {
     let mut h = Harness::new(SchedMode::Group, 14, 0, 16_000);
     h.state.world.config.feedback = true;
     for _ in 0..120 {
@@ -800,11 +800,8 @@ fn the_snapshot_reports_outside_load_and_the_governed_share() {
     let snap = h.snapshot();
     assert_eq!(snap.pool, 7);
     assert!((snap.outside - 14.0).abs() < 0.5, "{}", snap.outside);
-    assert!(
-        (snap.competing_or_outside() - 11.0).abs() < 0.5,
-        "{}",
-        snap.competing_or_outside()
-    );
+    let competing = snap.competing.expect("feedback measures competing load");
+    assert!((competing - 11.0).abs() < 0.5, "{competing}");
     let b = snapshot::brief(&snap);
     assert!(
         b.contains("competing load 11 cores, governed share 7"),
