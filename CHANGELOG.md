@@ -7,6 +7,11 @@ This file collects what the next release changes, so its notes are complete when
 
 ### Features
 
+- [`--docker`](docs/containers.md#measuring-running-containers) measures labelled
+  running containers through the local Engine and Linux cgroups. Their CPU and memory
+  inform future task bookings. Their `task` events add `docker`, the learned booking
+  (`container_mem_learned_mb`, `container_mem_learned_per_worker_mb`) and the labelled peak
+  (`docker_peak_mb`); existing fields keep their meaning.
 - **`nicely replay-export --out DIR` copies finished input segments without private text,** for
   scheduler analysis off the host. It keeps what the scheduler decides from, pseudonymises run
   groups and uids with a host key, drops commands, paths and labels, and writes a segment only if replaying
@@ -28,6 +33,9 @@ This file collects what the next release changes, so its notes are complete when
     zero.
   - Swap telemetry does not alter memory pressure backstops, pool sizing, scheduling, or replay
     of legacy logs.
+- `nicely serve --refuse-oversize-vm` makes a task whose minimum container booking can
+  never fit the Docker VM exit 69 at once. Without it, such a task still waits and runs
+  alone.
 
 ## 0.11.2
 

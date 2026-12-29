@@ -466,12 +466,32 @@ pub(crate) fn is_served_by_parent(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised] [--share NAME:MEM:MAX]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] [--share NAME] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely retire --when-idle\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely replay-export --out DIR [PATH...]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--refuse-oversize-vm] [--status-http ADDR] [--supervised] [--share NAME:MEM:MAX]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--docker] [--unmeasured] [--share NAME] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely retire --when-idle\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely replay-export --out DIR [PATH...]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
     );
     exit(64)
 }
 
 /// `r`'s value, or exits `64` with `nicely serve`'s error.
+/// The cgroup v2 ancestor capping this server's memory, its limit (MB), and the memory available
+/// under it, from `host_avail_mb` (MB).
+fn mem_ceiling(
+    host_avail_mb: usize,
+) -> (Option<runtime::sampler::MemCeiling>, Option<usize>, usize) {
+    if let Some(limit_mb) = runtime::sampler::fixed_mem_ceiling() {
+        return (None, Some(limit_mb), host_avail_mb.min(limit_mb));
+    }
+    match runtime::sampler::discover_mem_ceiling() {
+        Some((ceiling, discovered_limit_mb)) => {
+            let sample = runtime::sampler::sample_mem_ceiling(&ceiling.dir);
+            let (avail_mb, sampled_limit_mb) =
+                runtime::sampler::effective_mem_mb(host_avail_mb, sample);
+            let limit_mb = sampled_limit_mb.unwrap_or(discovered_limit_mb);
+            (Some(ceiling), Some(limit_mb), avail_mb)
+        }
+        None => (None, None, host_avail_mb),
+    }
+}
+
 fn serve_or_exit<T>(r: Result<T, String>) -> T {
     r.unwrap_or_else(|e| {
         eprintln!("nicely serve: {e}");
@@ -564,21 +584,7 @@ fn main() {
                 usage()
             }
             let (phys_mb, host_avail_mb) = mem_mb();
-            let (ceiling, ceiling_limit_mb, avail_mb) =
-                if let Some(limit_mb) = runtime::sampler::fixed_mem_ceiling() {
-                    (None, Some(limit_mb), host_avail_mb.min(limit_mb))
-                } else {
-                    match runtime::sampler::discover_mem_ceiling() {
-                        Some((ceiling, discovered_limit_mb)) => {
-                            let sample = runtime::sampler::sample_mem_ceiling(&ceiling.dir);
-                            let (avail_mb, sampled_limit_mb) =
-                                runtime::sampler::effective_mem_mb(host_avail_mb, sample);
-                            let limit_mb = sampled_limit_mb.unwrap_or(discovered_limit_mb);
-                            (Some(ceiling), Some(limit_mb), avail_mb)
-                        }
-                        None => (None, None, host_avail_mb),
-                    }
-                };
+            let (ceiling, ceiling_limit_mb, avail_mb) = mem_ceiling(host_avail_mb);
             let container_vm = runtime::sampler::ContainerVmProbe::configured();
             let mem_budget = engine::types::default_mem_budget_mb(
                 phys_mb,
@@ -601,6 +607,7 @@ fn main() {
                 exit(64);
             }
             cfg.queue_aware_growth = options.queue_aware_growth;
+            cfg.refuse_oversize_vm = options.refuse_oversize_vm;
             cfg.args_source = Some(
                 std::env::var(config::SERVE_ARGS_SOURCE_ENV)
                     .ok()
