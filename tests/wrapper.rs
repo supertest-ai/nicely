@@ -4812,8 +4812,8 @@ fn a_full_share_holds_its_next_member_until_one_ends_and_books_its_memory_once()
         .unwrap();
     let q = until_listed(&e, "queue", "b");
     assert_eq!(q["blocked"], "share", "{q}");
-    // A task outside the share runs while `b` waits for its slot. A task nested in it can't join
-    // the share, and says so.
+    // A task outside the share runs while `b` waits for its slot. A wrapper nested inside that task
+    // can't join the share, and says so.
     let c = e
         .nicely(&[
             "--key", "c", "--", NICELY, "--share", "builds", "--", "true",
