@@ -3644,6 +3644,20 @@ anon_thp 2097152
     }
 
     #[test]
+    fn task_memory_falls_back_to_the_scope_only_when_the_slice_is_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slice_dir = tmp.path().join("nicely_7.slice");
+        let scope_dir = tmp.path().join("app.slice").join("nicely-7.scope");
+        std::fs::create_dir_all(&scope_dir).unwrap();
+        std::fs::write(scope_dir.join("memory.stat"), "anon 1048576\n").unwrap();
+        let from_scope = read_task_own_nonreclaimable_bytes(&slice_dir, 7);
+        assert!(from_scope.is_some());
+
+        std::fs::create_dir_all(&slice_dir).unwrap();
+        assert_eq!(read_task_own_nonreclaimable_bytes(&slice_dir, 7), None);
+    }
+
+    #[test]
     fn parse_cgroup_nonreclaimable_bytes_includes_anon_shmem_unreclaimable_kernel_and_excludes_cache()
      {
         let mib = 1024u64 * 1024;
