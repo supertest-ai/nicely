@@ -1,8 +1,3 @@
-"""Unit tests for tools/lint-ratchet: python3 tests/lint_ratchet_test.py
-
-Stdlib only, and runs on Python 3.9 (macOS's /usr/bin/python3) as the script must.
-"""
-
 import importlib.machinery
 import importlib.util
 import json
@@ -18,7 +13,6 @@ _loader.exec_module(lr)
 
 
 def clippy_line(lint, file, text, value):
-    """One line of `cargo clippy --message-format=json` output for a size lint."""
     return json.dumps({
         "reason": "compiler-message",
         "message": {
@@ -65,7 +59,6 @@ class ProductionLines(unittest.TestCase):
             "fn b() {}",
         ])
         lines, test_mods = lr.count(src)
-        # use, fn a, let, }, the cfg(any(.., test)) attribute and its fn, fn b
         self.assertEqual(lines, 7)
         self.assertEqual(test_mods, set())
 

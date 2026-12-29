@@ -1,13 +1,8 @@
-//! `nicely retire --when-idle`: asks the server to leave at its first idle moment, so its
-//! supervisor starts the binary installed since. It returns at once: the server keeps governing
-//! until nothing is granted or waiting and no other client is connected.
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-/// Exit code: `0` once the server has agreed (or there is none), `76` when it predates the
-/// request, `70` when it can't be asked.
 pub(crate) fn main(args: &[String], sock: &Path) -> i32 {
     if args != ["--when-idle"] {
         eprintln!("usage: nicely retire --when-idle");
@@ -36,8 +31,7 @@ pub(crate) fn main(args: &[String], sock: &Path) -> i32 {
     }
 }
 
-/// The server's first reply. A server that knows `RETIRE_WHEN_IDLE` answers `RETIRING` and
-/// ignores the `STATUS` after it. An older one ignores the retire and answers the `STATUS`.
+// Constraint: a server older than `RETIRE_WHEN_IDLE` ignores it and answers the `STATUS` after it.
 fn ask(sock: &Path) -> std::io::Result<String> {
     let mut s = UnixStream::connect(sock)?;
     s.set_read_timeout(Some(Duration::from_secs(30)))?;

@@ -1,4 +1,3 @@
-//! The server's event record, end to end: what a real task leaves in events-YYYY-MM.jsonl.
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
@@ -13,7 +12,6 @@ mod reap;
 mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
-/// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
 
 struct Env {
@@ -49,13 +47,10 @@ impl Env {
             server,
             reaper,
         };
-        // The socket file exists before the server listens; its serving line comes after.
         until(10, "the server listens", || e.serving_line().is_some());
         e
     }
 
-    /// The server's `nicely: serving` line, once complete: stderr is unbuffered, so only a line
-    /// with its newline is.
     fn serving_line(&self) -> Option<String> {
         fs::read_to_string(self.dir.join("server.stderr"))
             .unwrap_or_default()
@@ -64,7 +59,6 @@ impl Env {
             .map(str::to_string)
     }
 
-    /// The status address the server bound, from its serving line.
     #[cfg(target_os = "linux")]
     fn served_status_addr(&self) -> String {
         let line = self.serving_line().unwrap();
@@ -79,7 +73,7 @@ impl Env {
         let mut c = scrubbed::command(NICELY);
         c.args(args)
             .env("NICELY", "1")
-            .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+            .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("XDG_STATE_HOME", &self.dir)
@@ -87,13 +81,12 @@ impl Env {
             .env("NICELY_LABEL", "adhoc")
             .env("T3CODE_THREAD_ID", "thread-9")
             .env_remove("MOON_TARGET")
-            .env("NICELY_TEST_MACHINE", MACHINE) // a server it starts, if any
+            .env("NICELY_TEST_MACHINE", MACHINE)
             .current_dir(&self.dir);
         self.reaper.adopt(&mut c);
         c
     }
 
-    /// Every record of a kind, from all month files.
     fn records(&self, kind: &str) -> Vec<serde_json::Value> {
         let dir = self.dir.join("nicely");
         let mut out = Vec::new();
@@ -122,7 +115,6 @@ impl Env {
             .unwrap()
     }
 
-    /// The first line of a task's history.
     fn history_line(&self, key: &str) -> String {
         let f = fs::read_dir(self.dir.join("nicely/mem"))
             .unwrap()
@@ -136,7 +128,6 @@ impl Env {
         text.lines().next().unwrap_or_default().to_string()
     }
 
-    /// The numbers on the first line of a task's history.
     fn history(&self, key: &str) -> Vec<u64> {
         let f = fs::read_dir(self.dir.join("nicely/mem"))
             .unwrap()
@@ -177,7 +168,6 @@ impl Drop for Env {
     }
 }
 
-/// Waits for a condition (never for a fixed time), failing after `secs`.
 fn until(secs: u64, what: &str, mut f: impl FnMut() -> bool) {
     let t = Instant::now();
     while !f() {
@@ -192,7 +182,6 @@ fn a_task_is_recorded_with_its_width_wait_by_reason_and_exit() {
         "task",
         &["--pool", "2", "--mem-budget", "4000", "--sched", "easy"],
     );
-    // `hold` keeps both CPUs until the file `go` exists.
     let hold = e
         .nicely(&[
             "--cpus",
@@ -231,7 +220,6 @@ fn a_task_is_recorded_with_its_width_wait_by_reason_and_exit() {
             .as_array()
             .is_some_and(|q| q.iter().any(|t| t["task"] == "waiter"))
     });
-    // Let it wait on the CPUs for a while before releasing them.
     let queued = Instant::now();
     until(30, "a measurable wait", || {
         queued.elapsed() > Duration::from_millis(300)
@@ -254,7 +242,6 @@ fn a_task_is_recorded_with_its_width_wait_by_reason_and_exit() {
     assert_eq!(v["exit"], 3);
     assert_eq!(v["oom"], false);
     assert_eq!(v["clean"], true);
-    // The server's clock starts before the test sees the task queued, and stops after it releases.
     let why = format!("{v}\nthe test saw it queued {waited:?} before releasing the CPUs");
     assert!(v["wait_by"]["cpu"].as_u64() >= Some(300), "{why}");
     assert!(v["wait_ms"].as_u64() >= Some(300), "{why}");
@@ -265,7 +252,6 @@ fn a_task_is_recorded_with_its_width_wait_by_reason_and_exit() {
     let h = e.task("hold");
     assert_eq!(h["width"], 2);
     assert_eq!(h["exit"], 0);
-    // Each wrapper started a run of its own (no moon, no NICELY_GROUP); both were recorded.
     let runs: Vec<_> = e.records("run_start");
     assert!(runs.len() >= 2, "{runs:?}");
 }
@@ -273,7 +259,6 @@ fn a_task_is_recorded_with_its_width_wait_by_reason_and_exit() {
 #[test]
 fn nested_tasks_are_recorded_with_their_parent_at_every_depth() {
     let e = Env::new("nested", &["--pool", "4", "--mem-budget", "4000"]);
-    // outer (2 CPUs) runs mid (1..2), which runs inner (1 CPU, exits 4).
     let inner = format!(
         "{NICELY} --cpus 1 --mem 10M --key inner -- sh -c 'echo \\$NICELY_CPUS > inner-width; exit 4'"
     );
@@ -326,7 +311,6 @@ fn nested_tasks_are_recorded_with_their_parent_at_every_depth() {
     assert_eq!(i["oom"], false, "{i}");
 }
 
-/// CPU seconds a shell's `times` printed (itself and its children, user and system), in ms.
 fn times_ms(out: &str) -> u64 {
     let secs: f64 = out
         .split_whitespace()
@@ -341,7 +325,6 @@ fn times_ms(out: &str) -> u64 {
 #[test]
 fn a_tasks_cpu_time_is_recorded_shown_live_and_learned() {
     let e = Env::new("cpu", &["--pool", "4", "--mem-budget", "4000"]);
-    // Two busy children, then the shell's own account of the CPU it and they used.
     let burn = "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done";
     let script = format!("({burn}) & ({burn}) & wait; times > times");
     let out = e
@@ -358,12 +341,11 @@ fn a_tasks_cpu_time_is_recorded_shown_live_and_learned() {
     let cpu = v["cpu_ms"]
         .as_u64()
         .unwrap_or_else(|| panic!("no cpu_ms: {v}"));
-    // `times` counts in clock ticks (10 ms) and runs just before the shell exits.
+    // Constraint: `times` counts in 10 ms clock ticks and runs just before the shell exits.
     assert!(
         cpu + 30 >= shell && cpu <= shell + 200,
         "recorded {cpu} ms, the shell counted {shell} ms: {v}"
     );
-    // Its history has the most cores it kept busy at once (milli-cores), never below its average.
     let [_, _, dur, cpu, peak] = e.history("burn")[..] else {
         panic!("history for burn")
     };
@@ -372,8 +354,6 @@ fn a_tasks_cpu_time_is_recorded_shown_live_and_learned() {
         "peak {peak} below the average: {cpu} ms over {dur} ms"
     );
 
-    // The next run of the same task: its CPU time shows while it runs, with what history learned.
-    // It spins until `go` exists, which the guard writes however the test ends.
     struct Go(PathBuf);
     impl Drop for Go {
         fn drop(&mut self) {
@@ -425,8 +405,6 @@ fn a_run_that_fails_is_recorded_as_failed() {
 #[test]
 fn a_run_stopped_by_a_signal_is_recorded_as_failed_even_if_it_exits_zero() {
     let e = Env::new("stopped", &["--pool", "2", "--mem-budget", "4000"]);
-    // It traps the TERM the wrapper forwards and exits 0: it still never finished its work.
-    // (Its shell's own report of the sleep the TERM ends goes nowhere: test output stays clean.)
     let script = "exec 2>/dev/null; trap 'exit 0' TERM; touch started; while :; do sleep 0.1; done";
     let mut c = e
         .nicely(&["--cpus", "1", "--key", "stopped", "--", "sh", "-c", script])
@@ -447,8 +425,6 @@ fn a_run_stopped_by_a_signal_is_recorded_as_failed_even_if_it_exits_zero() {
 #[test]
 fn a_burst_is_recorded_as_its_peak_not_its_average() {
     let e = Env::new("burst", &["--pool", "4", "--mem-budget", "4000"]);
-    // Two cores busy for 1.5 s, by the clock, then idle for 3 s: on average under one core, at
-    // its peak two (fewer on a busy machine, but the ratio holds: both scale with its share).
     let burn = "perl -MTime::HiRes=time -e '$t = time + 1.5; 1 while time < $t'";
     let script = format!("{burn} & {burn} & wait; sleep 3");
     let out = e
@@ -478,8 +454,6 @@ fn nested_records_and_wrapper_exit_keep_their_wire_frames() {
     let upstream = e.dir.join("upstream");
     let listener = UnixListener::bind(&upstream).unwrap();
     listener.set_nonblocking(true).unwrap();
-    // Wait for the parent command to send large frames and exit before draining the socket,
-    // so the wrapper's lifecycle reports compete with the nested relay.
     let nested = r#"
 import concurrent.futures, json, os, socket, time
 from pathlib import Path
@@ -580,8 +554,6 @@ raise SystemExit(7)
 #[test]
 fn nested_peak_is_null_when_the_wrapper_has_no_measurement() {
     let e = Env::new("nested-peak", &["--pool", "2"]);
-    // Exercise the nested wire path with a peer that disconnects, one that reports no
-    // whole-MB peak, and one that reports a measurement.
     let nested = r#"
 import os, socket
 
@@ -632,14 +604,11 @@ fn a_task_killed_over_its_memory_cap_is_recorded_as_an_oom() {
 
 #[test]
 fn the_machine_is_sampled_when_the_server_starts() {
-    // 1. Default fixed test machine (no swap override): swap counters are unavailable, so all
-    //    swap fields stay omitted (no fake zeros, no host dependence).
     let e = Env::new("sample", &["--pool", "3"]);
     until(30, "a sample", || !e.records("sample").is_empty());
     let s = &e.records("sample")[0];
     assert_eq!(s["cpus_pool"], 3);
     assert!(s["load1"].as_f64().is_some());
-    // #45-14 decision context fields on sample records:
     assert_eq!(s["pool_target"], 3, "{s}");
     assert_eq!(s["pool_reason"], "nominal", "{s}");
     assert!(s.get("cores_competing_ema").is_some(), "{s}");
@@ -660,8 +629,6 @@ fn the_machine_is_sampled_when_the_server_starts() {
     );
     drop(e);
 
-    // 2. Deterministic fixed test machine with pinned swap counters: startup sample carries
-    //    swap_used_bytes and omits rates; the next sampler tick emits finite non-negative rates.
     let e_swap = Env::new_with_env(
         "sample-swap",
         &["--pool", "3"],
@@ -731,9 +698,6 @@ fn write_fake_docker(dir: &std::path::Path, body: &str) -> PathBuf {
 fn container_mem_probe_is_lazy_and_vm_host_books_vm_only_and_deducts_vm_from_host_budget() {
     let script_dir = tempfile::tempdir().unwrap();
     let probe_marker = script_dir.path().join("probe-ran");
-    // 4 GiB Linux VM -> container budget = 3/4 * 4096 = 3072 MB.
-    // Default host budget on 16000 MB machine is 3/4 * 16000 = 12000 MB while no container task is
-    // booked, and switches to floor(0.75 * (16000 - 4096)) = 8928 MB while a container task runs.
     let fake_docker = write_fake_docker(
         script_dir.path(),
         &format!(
@@ -748,8 +712,6 @@ fn container_mem_probe_is_lazy_and_vm_host_books_vm_only_and_deducts_vm_from_hos
         &[("NICELY_TEST_DOCKER", &docker_str)],
     );
 
-    // Before any --container-mem task: probe has NOT run, host budget equals the no-docker
-    // default (12000 MB), and status/events omit all container fields.
     let st = e.status();
     assert_eq!(st["mem_budget_mb"], 12_000, "{st}");
     assert!(st.get("container_vm_mem_mb").is_none(), "{st}");
@@ -760,7 +722,6 @@ fn container_mem_probe_is_lazy_and_vm_host_books_vm_only_and_deducts_vm_from_hos
         "docker info probe must not run at server start before any --container-mem task"
     );
 
-    // Run an ordinary task (no --container-mem) and wait for server_start + sample.
     let plain = e
         .nicely(&[
             "--cpus", "1", "--mem", "500M", "--key", "plain", "--", "true",
@@ -789,9 +750,6 @@ fn container_mem_probe_is_lazy_and_vm_host_books_vm_only_and_deducts_vm_from_hos
     assert!(sample0.get("container_budget_mb").is_none(), "{sample0}");
     assert!(sample0.get("container_reserved_mb").is_none(), "{sample0}");
 
-    // First --container-mem task triggers the probe, activates the VM budget, switches the default
-    // host budget to floor(0.75 * (16000 - 4096)) = 8928 MB while running, and books ONLY client
-    // (500 MB) on host and container (2048 MB) on VM.
     let first = e
         .nicely(&[
             "--cpus",
@@ -841,8 +799,6 @@ fn container_mem_probe_is_lazy_and_vm_host_books_vm_only_and_deducts_vm_from_hos
     assert!(text.contains("container_reserved_mb=2048"), "{text}");
     assert!(text.contains("container_vm_mem_mb=4096"), "{text}");
 
-    // Second task fits host (2548 + 2548 = 5096 <= 12000) but exceeds VM (2048 + 2048 > 3072),
-    // so it serialises with blocked=container_mem.
     let second = e
         .nicely(&[
             "--cpus",
@@ -874,7 +830,6 @@ fn container_mem_probe_is_lazy_and_vm_host_books_vm_only_and_deducts_vm_from_hos
     assert!(first.wait_with_output().unwrap().status.success());
     assert!(second.wait_with_output().unwrap().status.success());
 
-    // After both container tasks finish, default host budget returns to 12000 MB.
     until(30, "host budget returns to 12000 MB when idle", || {
         let s = e.status();
         s["running"].as_array().is_some_and(Vec::is_empty) && s["mem_budget_mb"] == 12_000
@@ -901,7 +856,6 @@ fn container_mem_probe_is_lazy_and_vm_host_books_vm_only_and_deducts_vm_from_hos
 #[test]
 fn vm_host_serialises_when_client_mem_fits_vm_but_exceeds_explicit_host_budget() {
     let script_dir = tempfile::tempdir().unwrap();
-    // 8 GiB VM -> container budget = 6144 MB; explicit host budget = 4000 MB (stays fixed).
     let fake_docker =
         write_fake_docker(script_dir.path(), "#!/bin/sh\necho \"8589934592 linux\"\n");
     let docker_str = fake_docker.to_string_lossy().into_owned();
@@ -940,8 +894,6 @@ fn vm_host_serialises_when_client_mem_fits_vm_but_exceeds_explicit_host_budget()
         },
     );
 
-    // Second task fits VM (2048 + 2048 = 4096 <= 6144) but client exceeds explicit host budget
-    // (2500 + 2500 = 5000 > 4000), so it serialises with blocked=mem.
     let second = e
         .nicely(&[
             "--cpus",
@@ -985,7 +937,6 @@ fn vm_host_serialises_when_client_mem_fits_vm_but_exceeds_explicit_host_budget()
         t2["wait_by"].get("container_mem").is_none(),
         "host-bound task must wait on mem, not container_mem: {t2}"
     );
-    // VM (8192 MB) >= explicit --mem-budget (4000 MB) must log one warning to server stderr.
     let stderr = fs::read_to_string(e.dir.join("server.stderr")).unwrap();
     let warn_count = stderr
         .lines()
@@ -1022,8 +973,6 @@ fn unavailable_docker_disables_container_budget_and_books_client_only_on_host() 
         "unavailable docker must not be probed before any --container-mem task"
     );
 
-    // On a VM host with Docker unavailable, no phantom host memory is booked for containers that
-    // cannot run; only client memory (512 MB) is booked on the host.
     let first = e
         .nicely(&[
             "--cpus",
@@ -1053,8 +1002,6 @@ fn unavailable_docker_disables_container_budget_and_books_client_only_on_host() 
         stderr.contains("container budget off"),
         "expected server log to report container budget off once: {stderr}"
     );
-    // Second task with 512M client + 8G container also fits concurrently because no phantom 8G was
-    // booked on the host.
     let second = e
         .nicely(&[
             "--cpus",
@@ -1083,8 +1030,6 @@ fn unavailable_docker_disables_container_budget_and_books_client_only_on_host() 
 #[test]
 fn container_mem_per_worker_recorded_in_events_replayed_and_bounds_vm_width() {
     let script_dir = tempfile::tempdir().unwrap();
-    // 4 GiB Docker VM -> container budget = 3/4 * 4096 = 3072 MB.
-    // With C(w) = 300 + 500*w: w=5 needs 2800 <= 3072, w=6 needs 3300 > 3072 -> VM narrows width to 5.
     let fake_docker = write_fake_docker(script_dir.path(), "#!/bin/sh\necho '4294967296 linux'\n");
     let docker_str = fake_docker.to_string_lossy().into_owned();
     let e = Env::new_with_env(
@@ -1127,7 +1072,6 @@ fn container_mem_per_worker_recorded_in_events_replayed_and_bounds_vm_width() {
     assert_eq!(t["container_mem_host_mb"], 0, "{t}");
     assert_eq!(t["container_mem_vm_mb"], 2800, "{t}");
 
-    // Replay the monthly events log (`--events`) and verify it carries the per-worker term cleanly.
     let events_file = fs::read_dir(e.dir.join("nicely"))
         .unwrap()
         .flatten()
@@ -1157,7 +1101,6 @@ fn container_mem_per_worker_recorded_in_events_replayed_and_bounds_vm_width() {
         "{rep_ev}"
     );
 
-    // Replay the native input trace (`inputs-*.jsonl`) as well.
     let inputs_file = fs::read_dir(e.dir.join("nicely"))
         .unwrap()
         .flatten()
@@ -1231,7 +1174,7 @@ fn find_non_tmpfs_dir(preferred: &std::path::Path) -> Option<PathBuf> {
 #[test]
 fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excluding_page_cache() {
     if !linux_has_user_slice_memory_stat() {
-        // Written past libtest's capture so the skip shows in a normal `cargo test` run.
+        // Constraint: libtest captures eprintln!, not a direct write to stderr.
         use std::io::Write;
         let _ = writeln!(
             std::io::stderr(),
@@ -1242,7 +1185,6 @@ fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excludin
     }
 
     let e = Env::new("slicenr", &["--pool", "4", "--mem-budget", "8000"]);
-    // 0. Idle on a delegated host: governed slice memory reads 0, not absent.
     until(20, "idle mem_ours_nonreclaimable_mb == 0", || {
         e.status()["mem_ours_nonreclaimable_mb"] == 0
     });
@@ -1256,7 +1198,6 @@ fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excludin
         });
     };
 
-    // 1. Anon allocation (80 MiB): shows up in live status, 1 s inputs trace, and task peak.
     let stop_anon = e.dir.join("stop-anon");
     let mut c_anon = e
         .nicely(&[
@@ -1306,8 +1247,6 @@ fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excludin
         "peak_mb ({anon_total_peak}) should be at least slice_nonreclaimable_peak_mb ({anon_nr_peak})"
     );
 
-    // 2. Shared anonymous / shmem allocation (64 MiB): counted in cgroup `file` rather than `anon`,
-    //    yet still non-reclaimable under MemorySwapMax=0 and therefore included.
     let stop_shmem = e.dir.join("stop-shmem");
     let mut c_shmem = e
         .nicely(&[
@@ -1347,8 +1286,6 @@ fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excludin
         "expected slice_nonreclaimable_peak_mb >= 48 for 64 MiB shmem task, got {shmem_nr_peak}: {rec_shmem}"
     );
 
-    // 3. In-slice sibling unit launched via $NICELY_CGROUP_PARENT (simulating an in-slice container
-    //    outside CMD's /proc process tree): slice memory.stat catches it while /proc RSS misses it.
     let stop_sib = e.dir.join("stop-sib");
     let sib_script = e.dir.join("sib_alloc.py");
     fs::write(
@@ -1410,8 +1347,6 @@ fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excludin
         "expected slice_nonreclaimable_peak_mb >= 48 for sibling-in-slice: {rec_sib}"
     );
 
-    // 4. Page cache read/write on a non-tmpfs filesystem (96 MiB): inflates memory.peak (peak_mb)
-    //    but must NOT inflate slice_nonreclaimable_peak_mb.
     if let Some(disk_dir) = find_non_tmpfs_dir(&e.dir) {
         let cache_file = disk_dir.join(format!("nicely-pagecache-{}.bin", std::process::id()));
         let stop_cache = e.dir.join("stop-cache");
@@ -1471,7 +1406,6 @@ fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excludin
         );
     }
 
-    // 5. Unsliced task (NICELY_CGROUP=0): slice_nonreclaimable fields must be omitted, never 0.
     let stop_nocg = e.dir.join("stop-nocg");
     let mut c_nocg = e
         .nicely(&[
@@ -1519,8 +1453,6 @@ fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excludin
         "unsliced task record must omit slice_nonreclaimable_peak_mb: {rec_nocg}"
     );
 
-    // 6. Verify 1 s inputs-*.jsonl contains slice_nonreclaimable_kb for the sliced tasks
-    //    and replays deterministically with zero invariant violations.
     let inputs_file = fs::read_dir(e.dir.join("nicely"))
         .unwrap()
         .flatten()
@@ -1571,10 +1503,6 @@ fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excludin
     );
 }
 
-/// `nicely ARGS` run as this user in a mount namespace where this user's systemd bus is hidden,
-/// as in a container or a headless session without a user manager. `None` when `sudo -n
-/// unshare --mount` is unavailable (required in CI); once the namespace is up, whatever nicely
-/// does is returned.
 #[cfg(target_os = "linux")]
 fn nicely_without_user_bus(e: &Env, args: &[&str]) -> Option<std::process::Output> {
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -1604,7 +1532,6 @@ fn nicely_without_user_bus(e: &Env, args: &[&str]) -> Option<std::process::Outpu
         .args(args)
         .current_dir(&e.dir)
         .output();
-    // No `sudo`, or `sudo` or `unshare` refused: the namespace never came up.
     if !ns_up.exists() {
         assert!(
             std::env::var_os("CI").is_none(),
@@ -1615,7 +1542,6 @@ fn nicely_without_user_bus(e: &Env, args: &[&str]) -> Option<std::process::Outpu
     Some(out.unwrap())
 }
 
-/// A request's stderr lines.
 #[cfg(target_os = "linux")]
 fn stderr_lines(out: &std::process::Output) -> Vec<String> {
     String::from_utf8_lossy(&out.stderr)
@@ -1628,17 +1554,12 @@ fn stderr_lines(out: &std::process::Output) -> Vec<String> {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
-    // Without a systemd user manager the kernel can't hold a task to its grant. The task still
-    // asks the server and runs at its grant, warns once (unless NICELY_CGROUP=0 asked for this),
-    // and shows as unscoped while it runs and in its record.
-    // The server binds its own status port: one picked here and released could be taken first.
     let e = Env::new("unscoped", &["--pool", "4", "--status-http", "127.0.0.1:0"]);
     let addr = e.served_status_addr();
     fn run(key: &str) -> [&str; 8] {
         ["--cpus", "1", "--key", key, "--", "sh", "-c", "touch ran"]
     }
 
-    // 1. No systemd-run on PATH.
     let bin = e.dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).unwrap();
@@ -1653,7 +1574,6 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
     assert_eq!(stderr_lines(&out).len(), 1, "one warning: {out:?}");
     assert_eq!(e.task("no-systemd-run")["unscoped"], true);
 
-    // 2. systemd-run, but no user bus.
     let _ = fs::remove_file(e.dir.join("ran"));
     if let Some(out) = nicely_without_user_bus(&e, &run("no-user-bus")) {
         assert!(out.status.success(), "{out:?}");
@@ -1668,7 +1588,6 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
         );
     }
 
-    // 3. NICELY_CGROUP=0 asks for it: no warning, still marked, here while it runs too.
     let go = e.dir.join("go");
     let held = e
         .nicely(&[
@@ -1701,7 +1620,6 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
     assert!(stderr_lines(&out).is_empty(), "no warning: {out:?}");
     assert_eq!(e.task("cgroup-off")["unscoped"], true);
 
-    // 4. With a user manager the task has its scope and isn't marked.
     let uid = unsafe { libc::getuid() };
     if std::path::Path::new(&format!("/run/user/{uid}/bus")).exists() {
         let out = e
@@ -1714,7 +1632,6 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
     }
 }
 
-/// `GET /v1/status` from a server's `--status-http` listener.
 #[cfg(target_os = "linux")]
 fn http_status(addr: &str) -> serde_json::Value {
     use std::io::Read;
@@ -1802,8 +1719,6 @@ fn docker_task_counts_only_its_label_and_learns_the_next_container_booking() {
         fs::remove_file(e.dir.join("id")).unwrap();
         until(10, "task recorded", || e.records("task").len() >= run);
         let task = &e.records("task")[run - 1];
-        // The labelled peak and learned booking get their own fields; the existing ones keep the
-        // declared floor and the slice-based peak this unsliced run doesn't have.
         assert_eq!(task["docker"], true, "{task}");
         assert_eq!(task["docker_peak_mb"], 400, "{task}");
         assert!(task.get("container_peak_mb").is_none(), "{task}");

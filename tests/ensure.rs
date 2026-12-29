@@ -1,5 +1,3 @@
-//! `nicely ensure`, run by a supervisor every minute: a server answers on the socket afterwards,
-//! started exactly as a wrapper starts one, and a running server is left alone.
 #[path = "support/scrubbed.rs"]
 mod scrubbed;
 use std::fs;
@@ -11,18 +9,14 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
-/// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
 
-/// A runtime, state and config dir with no server in it. Kills every server a test started there.
 struct Env {
     dir: PathBuf,
-    /// A server this test started itself, not through `ensure`.
     server: Option<Child>,
 }
 
 impl Env {
-    /// `serve` is the config file's `serve` line.
     fn new(tag: &str, serve: &str) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("nen-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -35,7 +29,6 @@ impl Env {
         Env { dir, server: None }
     }
 
-    /// Governing is off (no NICELY, no `govern` in the config file): ensure starts a server anyway.
     fn nicely(&self, exe: &Path, args: &[&str]) -> Command {
         let mut c = scrubbed::command(exe);
         c.args(args)
@@ -45,7 +38,6 @@ impl Env {
             .env("XDG_STATE_HOME", &self.dir)
             .env("NICELY_CGROUP", "0")
             .env("NICELY_TEST_MACHINE", MACHINE)
-            // No `mise which nicely` lookup of the user's own default nicely.
             .env("NICELY_TEST_MISE", self.dir.join("no-mise"))
             .current_dir(&self.dir);
         c
@@ -57,7 +49,6 @@ impl Env {
             .unwrap()
     }
 
-    /// The pid of the server holding this socket's lock, if one started.
     fn server_pid(&self) -> Option<i32> {
         fs::read_to_string(self.dir.join("s.lock"))
             .ok()?
@@ -78,8 +69,6 @@ impl Env {
         serde_json::from_str(&fs::read_to_string(self.dir.join("s.identity.json")).ok()?).ok()
     }
 
-    /// Rewrites one field of the running server's identity, as another version's would read,
-    /// without the loaded image's id, so the binary it names is run unverified.
     fn pretend(&self, field: &str, value: &str) {
         let mut id = self.identity().unwrap();
         id[field] = value.into();
@@ -93,11 +82,10 @@ impl Env {
         .unwrap();
     }
 
-    /// Another copy of nicely: a different executable, as another version would be.
     fn other(&self) -> PathBuf {
         let other = self.dir.join("other-nicely");
-        // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other tests'
-        // children forked meanwhile, and exec of the copy fails with ETXTBSY (Linux).
+        // Constraint: copy with a child process, not fs::copy: a write descriptor this process holds
+        // leaks into other tests' forks, and exec of the copy then fails with ETXTBSY (Linux).
         assert!(
             scrubbed::command("cp")
                 .arg(NICELY)
@@ -117,7 +105,6 @@ impl Drop for Env {
             let _ = s.kill();
             let _ = s.wait();
         }
-        // A server ensure started is detached: stop it by its lock.
         if let Some(pid) = self.server_pid() {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
@@ -146,17 +133,14 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
-/// Runs a fixture executable once, untimed. macOS assesses every new executable on its first exec
-/// (XProtect), one at a time across the host: with fresh copies and scripts under load, that
-/// one-off wait reaches tens of seconds. Paying it here keeps it out of the deadlines a test gives
-/// nicely.
+// Constraint: macOS assesses each new executable on its first exec, one at a time across the
+// host, which under load takes tens of seconds; run it once, untimed, before any deadline.
 fn warm(c: &mut Command) {
     assert!(c.stdout(Stdio::null()).status().unwrap().success());
 }
 
-/// Writes an executable script through `sh`, so this process never holds a write descriptor that
-/// another test's fork could inherit (an exec of the script would fail with ETXTBSY, Linux), and
-/// [`warm`]s it: a guard after the shebang makes that run exit at once.
+// Constraint: copy with a child process, not fs::copy: a write descriptor this process holds
+// leaks into other tests' forks, and exec of the copy then fails with ETXTBSY (Linux).
 fn script(path: &Path, body: &str) {
     let (shebang, rest) = body.split_once('\n').unwrap();
     let body = format!("{shebang}\n[ -n \"$ENSURE_TEST_WARM\" ] && exit 0\n{rest}");
@@ -182,7 +166,6 @@ fn ensure_starts_the_configured_server_once_and_then_leaves_it_alone() {
     );
     let pid = e.server_pid().expect("a server holds the socket");
     assert!(alive(pid), "the server exited with ensure");
-    // Started with the config file's `serve` arguments.
     assert_eq!(e.status()["cpus_pool"], 3);
 
     let again = e.ensure();
@@ -204,7 +187,6 @@ fn ensure_neither_retires_nor_runs_another_binarys_older_server() {
     until("the other server listens with an identity", || {
         e.identity().is_some() && e.dir.join("s").exists()
     });
-    // An older version, and its binary says so if anything runs it.
     let ran = e.dir.join("server-binary-ran");
     let fake = e.dir.join("fake-server-binary");
     script(&fake, &format!("#!/bin/sh\ntouch \"{}\"\n", ran.display()));
@@ -222,10 +204,6 @@ fn ensure_neither_retires_nor_runs_another_binarys_older_server() {
     assert_eq!(e.server_pid(), Some(pid));
 }
 
-/// The status address of the server that printed the `nth` (from 1) `nicely: serving` line in its
-/// log. The server binds `127.0.0.1:0` itself: a port picked by the test and released could be
-/// taken before the server binds it. Stderr is unbuffered, so only a line with its newline is
-/// complete.
 fn served_status_addr(e: &Env, nth: usize) -> SocketAddr {
     let mut lines = vec![];
     until("the server serves", || {
@@ -245,7 +223,6 @@ fn served_status_addr(e: &Env, nth: usize) -> SocketAddr {
     url.split_once('/').unwrap().0.parse().unwrap()
 }
 
-/// `GET /v1/status`: its status line and body.
 fn get_status(addr: SocketAddr) -> (String, String) {
     let mut s = TcpStream::connect(addr).expect("connect to status http");
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -260,7 +237,6 @@ fn get_status(addr: SocketAddr) -> (String, String) {
 #[test]
 fn ensure_fails_loudly_when_no_server_can_start() {
     let e = Env::new("fail", "--pool 3");
-    // The socket's directory doesn't exist, so neither a lock nor a server can be made there.
     let sock = e.dir.join("missing/s");
     let out = e
         .nicely(Path::new(NICELY), &["ensure"])
@@ -274,7 +250,6 @@ fn ensure_fails_loudly_when_no_server_can_start() {
         "names the socket: {err}"
     );
 
-    // A server that exits at once (bad arguments in the config file) is a failure too.
     let bad = Env::new("bad", "--no-such-flag");
     let out = bad.ensure();
     assert!(!out.status.success(), "{out:?}");
@@ -293,7 +268,6 @@ fn a_supervisor_running_ensure_keeps_the_status_endpoint_up_across_a_crash() {
     let snap: serde_json::Value = serde_json::from_str(&body).expect("status json");
     assert_eq!(snap["cpus_pool"], 2);
 
-    // The server crashes; the supervisor's next run starts another.
     unsafe { libc::kill(first, libc::SIGKILL) };
     until("the server is gone", || !alive(first));
     ok(&e.ensure());

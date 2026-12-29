@@ -1,4 +1,3 @@
-//! Offline fold over [`EventRecord`]s into per-minute utilisation summaries and reports.
 use std::collections::BTreeMap;
 
 use serde::Serialize;
@@ -12,7 +11,6 @@ const FALLBACK_CPUS_NOMINAL: f64 = 32.0;
 const MIB_PER_GIB: f64 = 1024.0;
 const IDLE_THRESHOLD: f64 = 0.75;
 
-/// Time-window filter for [`FoldState`]: samples satisfy `since_ms <= t < until_ms`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FoldConfig {
     pub since_ms: u64,
@@ -85,7 +83,6 @@ struct WaitSpan {
     shares: Vec<(String, f64)>,
 }
 
-/// Pure observer folding [`EventRecord`]s into per-minute utilisation buckets.
 #[derive(Clone, Debug)]
 pub struct FoldState {
     config: FoldConfig,
@@ -113,17 +110,14 @@ impl FoldState {
         Self::new(FoldConfig::unbounded())
     }
 
-    /// Record one malformed or unreadable JSONL line skipped during input reading.
     pub fn record_skipped_line(&mut self) {
         self.skipped_lines = self.skipped_lines.saturating_add(1);
     }
 
-    /// Number of malformed or unreadable JSONL lines skipped during input reading.
     pub fn skipped_lines(&self) -> u64 {
         self.skipped_lines
     }
 
-    /// Fold one [`EventRecord`] into the observer state.
     pub fn fold_record(&mut self, record: &EventRecord) {
         match record {
             EventRecord::Sample(sample) => self.fold_sample(sample),
@@ -134,8 +128,6 @@ impl FoldState {
                     *self.server_starts.entry(src.to_string()).or_default() += 1;
                 }
             }
-            // Nested tasks live inside their parent's grant; run lifecycle records do not
-            // contribute to utilisation buckets.
             EventRecord::NestedTask(_) | EventRecord::RunStart(_) | EventRecord::RunFinish(_) => {}
         }
     }
@@ -159,14 +151,10 @@ impl FoldState {
         acc.mem_avail_mb_sum += s.mem_avail_mb as f64;
         acc.mem_budget_mb_sum += s.mem_budget_mb as f64;
         acc.cpus_nominal_sum += s.cpus_nominal as f64;
-        // Prefer the non-reclaimable slice sum (emitted by live Linux servers) and fall back to
-        // legacy/synthetic `mem_ours_mb` when absent.
         if let Some(mb) = s.mem_ours_nonreclaimable_mb.or(s.mem_ours_mb) {
             acc.mem_ours_mb_sum += mb as f64;
             acc.mem_ours_mb_count += 1;
         }
-        // Prefer non-reclaimable `daemon_anon_mb` (emitted by live Linux servers) and fall back
-        // to legacy/synthetic `daemon_mem_mb` when absent.
         if let Some(mb) = s.daemon_anon_mb.or(s.daemon_mem_mb) {
             acc.daemon_mem_mb_sum += mb as f64;
             acc.daemon_mem_mb_count += 1;
@@ -252,7 +240,6 @@ impl FoldState {
         }
     }
 
-    /// Materialize the per-minute series for every minute that received at least one `sample`.
     pub fn minute_rows(&self) -> Vec<MinuteRow> {
         if self.samples.is_empty() {
             return Vec::new();
@@ -354,7 +341,6 @@ impl FoldState {
         rows
     }
 
-    /// Build the complete structured report from the folded state.
     pub fn build_report(&self, host: String) -> FoldReport {
         let minutes = self.minute_rows();
         let first_minute_utc = minutes.first().map(|r| r.minute_utc.clone());
@@ -577,7 +563,6 @@ pub struct FoldReport {
     pub window: ReportWindow,
     pub memory_source: MemorySource,
     pub skipped_lines: u64,
-    /// `server_start` events in the window by `args_source` (`unknown` for older servers).
     pub server_starts: BTreeMap<String, u64>,
     pub queued: BucketSummary,
     pub any_running: BucketSummary,
@@ -675,7 +660,6 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 }
 
 fn weekday_abbr(days: i64) -> &'static str {
-    // 1970-01-01 (day 0) was Thursday.
     match (days + 4).rem_euclid(7) {
         0 => "Sun",
         1 => "Mon",
@@ -687,7 +671,6 @@ fn weekday_abbr(days: i64) -> &'static str {
     }
 }
 
-/// Format an epoch minute (`t_ms / 60_000`) as `YYYY-MM-DDTHH:MMZ`.
 pub fn format_minute_utc(minute_epoch: u64) -> String {
     let days = (minute_epoch / 1440) as i64;
     let rem = minute_epoch % 1440;
@@ -697,7 +680,6 @@ pub fn format_minute_utc(minute_epoch: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}Z")
 }
 
-/// Format an epoch hour (`minute_epoch / 60`) as `YYYY-MM-DDTHH:00Z`.
 pub fn format_hour_iso(hour_epoch: u64) -> String {
     let days = (hour_epoch / 24) as i64;
     let hour = hour_epoch % 24;
@@ -705,7 +687,6 @@ pub fn format_hour_iso(hour_epoch: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:00Z")
 }
 
-/// Format an epoch hour (`minute_epoch / 60`) for human output as `Wed 12-09 14:00Z`.
 pub fn format_hour_human(hour_epoch: u64) -> String {
     let days = (hour_epoch / 24) as i64;
     let hour = hour_epoch % 24;
@@ -721,10 +702,6 @@ fn parse_ascii_digits<T: std::str::FromStr>(s: &str, expected_len: usize) -> Opt
     s.parse().ok()
 }
 
-/// Parse an ISO-8601 / RFC 3339 timestamp into Unix epoch milliseconds (UTC).
-///
-/// Accepts `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM[Z|±HH:MM]`, `YYYY-MM-DDTHH:MM:SS[.fff][Z|±HH:MM]`
-/// (with `T`, `t`, or space separator; omitted timezone defaults to UTC).
 pub fn parse_iso_utc_ms(raw: &str) -> Result<u64, String> {
     let s = raw.trim();
     let err = || {
@@ -991,7 +968,6 @@ mod tests {
 
     #[test]
     fn matches_util_self_check_and_measured_fallback() {
-        // Exercises per-minute utilisation folding, using SampleRecord.daemon_mem_mb on minute 1000.
         let t0 = 1_000 * MINUTE_MS;
         let mut fold = FoldState::unbounded();
         for i in 0..12u64 {
@@ -1046,9 +1022,7 @@ mod tests {
         s0.mem_ours_mb = Some(2_304);
         s0.daemon_mem_mb = Some(1_152);
         fold.fold_record(&EventRecord::Sample(s0));
-        // Minute 2001 lacks mem_ours_mb, so it falls back to peak_mb.
         fold.fold_record(&EventRecord::Sample(base_sample(t0 + MINUTE_MS, 0)));
-        // Task overlaps both minutes with peak_mb = 9216 (higher than measured 2304).
         let t = base_task(
             t0 + 2 * MINUTE_MS,
             t0,
@@ -1075,13 +1049,11 @@ mod tests {
         let t0 = 3_000 * MINUTE_MS;
         let mut fold = FoldState::unbounded();
         fold.fold_record(&EventRecord::Sample(base_sample(t0, 0)));
-        // Direct NestedTask variant
         fold.fold_record(&EventRecord::NestedTask(NestedTaskLine {
             t: t0 + 10_000,
             kind: "task".into(),
             fields: serde_json::Map::new(),
         }));
-        // JSON line with kind:"task" + non-empty "parent"
         let parent_task = base_task(t0 + 20_000, t0, t0, 20_000, 1_024, 10_000, &[]);
         let mut nested_val =
             serde_json::to_value(EventRecord::Task(Box::new(parent_task))).unwrap();
@@ -1133,7 +1105,6 @@ mod tests {
         assert!(parse_iso_utc_ms("2025-02-29T00:00:00Z").is_err());
         assert!(parse_iso_utc_ms("2024-02-29T00:00:00Z").is_ok());
         assert!(parse_iso_utc_ms("not-a-date").is_err());
-        // Non-ASCII bytes at slice boundaries and signed digit fields must return Err, never panic.
         for bad in [
             "2026-12-0é",
             "2026-12-08T12:00+0é0",
@@ -1158,7 +1129,7 @@ mod tests {
         fold.fold_record(&EventRecord::Sample(base_sample(t0, 1)));
         let mut legacy = base_task(
             t0 + 50_000,
-            0, // arrival_ms absent on v0.4/v0.5 logs
+            0,
             t0 + 40_000,
             10_000,
             2_048,
@@ -1178,18 +1149,15 @@ mod tests {
         let t0 = 5_100 * MINUTE_MS;
         let mut fold = FoldState::unbounded();
 
-        // Minute 5100: only mem_ours_nonreclaimable_mb set (live Linux server output).
         let mut s0 = base_sample(t0, 1);
         s0.mem_ours_nonreclaimable_mb = Some(2_304);
         fold.fold_record(&EventRecord::Sample(s0));
 
-        // Minute 5101: both set; prefers the non-reclaimable slice measure.
         let mut s1 = base_sample(t0 + MINUTE_MS, 1);
         s1.mem_ours_nonreclaimable_mb = Some(1_152);
         s1.mem_ours_mb = Some(9_216);
         fold.fold_record(&EventRecord::Sample(s1));
 
-        // Minute 5102: only legacy/synthetic mem_ours_mb set; falls back to it.
         let mut s2 = base_sample(t0 + 2 * MINUTE_MS, 1);
         s2.mem_ours_mb = Some(4_608);
         fold.fold_record(&EventRecord::Sample(s2));
@@ -1210,8 +1178,6 @@ mod tests {
 
     #[test]
     fn slice_memory_averages_over_idle_samples_and_idle_minutes_stay_measured() {
-        // Live servers write a sample record every 10 s. A task holding 6_000 MB for the first
-        // 10 s of a minute, idle for the other 50 s, averages to a sixth of it.
         let t0 = 5_200 * MINUTE_MS;
         let mut fold = FoldState::unbounded();
         for i in 0..6 {
@@ -1241,18 +1207,15 @@ mod tests {
         let t0 = 5_000 * MINUTE_MS;
         let mut fold = FoldState::unbounded();
 
-        // Minute 5000: only daemon_anon_mb set (live Linux server output).
         let mut s0 = base_sample(t0, 1);
         s0.daemon_anon_mb = Some(2_304);
         fold.fold_record(&EventRecord::Sample(s0));
 
-        // Minute 5001: both daemon_anon_mb and daemon_mem_mb set; prefers non-reclaimable anon.
         let mut s1 = base_sample(t0 + MINUTE_MS, 1);
         s1.daemon_anon_mb = Some(1_152);
         s1.daemon_mem_mb = Some(9_216);
         fold.fold_record(&EventRecord::Sample(s1));
 
-        // Minute 5002: only legacy/synthetic daemon_mem_mb set; falls back to it.
         let mut s2 = base_sample(t0 + 2 * MINUTE_MS, 1);
         s2.daemon_mem_mb = Some(4_608);
         fold.fold_record(&EventRecord::Sample(s2));
@@ -1277,12 +1240,9 @@ mod tests {
             1,
         )));
 
-        // 1. Crafted running task with duration_ms = u64::MAX must not OOM or hang.
         let extreme_run = base_task(u64::MAX, t0, 1, u64::MAX, 1_024, 60_000, &[]);
         fold.fold_record(&EventRecord::Task(Box::new(extreme_run)));
 
-        // 2. Unrun task with NTP forward jump in `t` must anchor `q_end` to `arrival_ms + wait_ms`
-        //    so wait attribution stays in minute 6000 and does not leak into minute 6001.
         let mut ntp_unrun = base_task(u64::MAX, t0 + 5_000, 0, 0, 0, 0, &[("mem", 5_000)]);
         ntp_unrun.ran = false;
         ntp_unrun.start_ms = None;
@@ -1290,8 +1250,6 @@ mod tests {
         ntp_unrun.wait_ms = 5_000;
         fold.fold_record(&EventRecord::Task(Box::new(ntp_unrun)));
 
-        // 3. Unrun task without arrival_ms/wait_ms anchor whose wait_by spans to u64::MAX must
-        //    still stay bounded to sampled minutes and finish instantaneously.
         let mut fallback_unrun = base_task(u64::MAX, t0 + 5_000, 0, 0, 0, 0, &[("cpu", 5_000)]);
         fallback_unrun.ran = false;
         fallback_unrun.start_ms = None;
@@ -1299,7 +1257,6 @@ mod tests {
         fallback_unrun.wait_ms = 0;
         fold.fold_record(&EventRecord::Task(Box::new(fallback_unrun)));
 
-        // Memory stays O(sampled minutes + tasks), never proportional to the timestamp span.
         assert_eq!(fold.samples.len(), 2);
         assert_eq!(fold.run_spans.len(), 1);
         assert_eq!(fold.wait_spans.len(), 2);
@@ -1308,10 +1265,8 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].ntasks, 1);
         assert_eq!(rows[1].ntasks, 1);
-        // NTP-anchored unrun task attributes "mem" only to minute 6000, not minute 6001.
         assert!((rows[0].cause["mem"] - 1.0).abs() < 1e-9);
         assert!(!rows[1].cause.contains_key("mem"));
-        // Fallback unrun task (wait_ms == 0) spans to t.t = u64::MAX, hitting both sampled minutes.
         assert!((rows[0].cause["cpu"] - 1.0).abs() < 1e-9);
         assert!((rows[1].cause["cpu"] - 1.0).abs() < 1e-9);
     }
@@ -1330,8 +1285,6 @@ mod tests {
             1,
         )));
 
-        // Queued during exact half-open minute [t0, t0 + MINUTE_MS), then ran during exact
-        // half-open minute [t0 + MINUTE_MS, t0 + 2 * MINUTE_MS).
         let task = base_task(
             t0 + 2 * MINUTE_MS,
             t0,
@@ -1345,15 +1298,12 @@ mod tests {
 
         let rows = fold.minute_rows();
         assert_eq!(rows.len(), 3);
-        // Minute 0: wait attribution only, not running.
         assert_eq!(rows[0].ntasks, 0);
         assert!((rows[0].cause["mem"] - 1.0).abs() < 1e-9);
-        // Minute 1: running only, no wait attribution bleeding from q_end == t0 + MINUTE_MS.
         assert_eq!(rows[1].ntasks, 1);
         assert!((rows[1].mem_inslice - 2_048.0 / 18_432.0).abs() < 1e-9);
         assert!((rows[1].cpu_runmean - 1.0 / 32.0).abs() < 1e-9);
         assert!(rows[1].cause.is_empty());
-        // Minute 2: neither waiting nor running bleeding from end == t0 + 2 * MINUTE_MS.
         assert_eq!(rows[2].ntasks, 0);
         assert_eq!(rows[2].mem_inslice, 0.0);
         assert!(rows[2].cause.is_empty());
@@ -1365,15 +1315,7 @@ mod tests {
         let mut fold = FoldState::unbounded();
         fold.fold_record(&EventRecord::Sample(base_sample(t0 + 10_000, 1)));
 
-        let mut legacy = base_task(
-            t0 + 50_000,
-            0, // pre-#45: arrival_ms absent
-            0, // overwritten to None below
-            20_000,
-            2_048,
-            40_000,
-            &[("mem", 10_000)],
-        );
+        let mut legacy = base_task(t0 + 50_000, 0, 0, 20_000, 2_048, 40_000, &[("mem", 10_000)]);
         legacy.start_ms = None;
         legacy.wait_ms = 10_000;
         fold.fold_record(&EventRecord::Task(Box::new(legacy)));
@@ -1382,9 +1324,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].ntasks, 1);
         assert!((rows[0].mem_inslice - 2_048.0 / 18_432.0).abs() < 1e-9);
-        // cpu_ms=40_000 over dur=20_000 -> 2 cores for 20s / 60s = 2/3 core / 32 nominal.
         assert!((rows[0].cpu_runmean - (2.0 / 3.0) / 32.0).abs() < 1e-9);
-        // Wait span reconstructed as [q_end - wait_ms, q_end] = [t0 + 20_000, t0 + 30_000].
         assert!((rows[0].cause["mem"] - 1.0).abs() < 1e-9);
     }
 

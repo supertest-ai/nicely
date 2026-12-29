@@ -1,4 +1,3 @@
-//! CLI options for `nicely bench`, isolated so integration tests can derive the parser's flag list.
 use clap::Parser;
 
 #[derive(Parser)]

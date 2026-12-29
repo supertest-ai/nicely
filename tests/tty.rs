@@ -1,4 +1,3 @@
-//! End-to-end PTY tests of controlling-terminal foreground ownership for wrapped commands.
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
@@ -18,7 +17,6 @@ mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 const TEST_MACHINE_CAPACITY: &str = "cpus=8,mem_avail=16000";
-/// Strict timeout so a SIGTTIN/SIGTTOU or SIGSTOP hang fails fast rather than stalling CI.
 const HANG_TIMEOUT: Duration = Duration::from_secs(10);
 
 static PTY_OPEN_LOCK: Mutex<()> = Mutex::new(());
@@ -52,12 +50,8 @@ impl Env {
             reaper,
         };
         wait_for(&e.dir.join("s"));
-        // Helper script, run as `sh hold [GATE]`, that keeps a wrapped command (CMD) alive until
-        // the test releases gate `GATE` (default `go`) by opening it for writing (`open(gate, "w")`
-        // or [`release`]). It blocks reading a FIFO rather than polling, and runs through `sh`
-        // because macOS scans a just-written executable before its first exec: both take seconds
-        // on a loaded machine. A gate released before `hold` made it is a regular file, so `hold`
-        // returns at once; a gate in a removed temp dir exits 1. [`Env`]'s drop releases leftovers.
+        // Constraint: run through `sh`: macOS scans a just-written executable on its first exec,
+        // which takes seconds on a loaded machine.
         fs::write(
             e.dir.join("hold"),
             "f=\"$(dirname \"$0\")/${1:-go}\"\nmkfifo \"$f\" 2>/dev/null\n[ -e \"$f\" ] || exit 1\n[ -p \"$f\" ] || exit 0\nread _ < \"$f\"\nexit 0\n",
@@ -80,7 +74,6 @@ impl Env {
         c
     }
 
-    /// `program` with this server's nicely environment, run in the test dir.
     fn command(&self, program: &str) -> Command {
         let mut c = scrubbed::command(program);
         c.env("NICELY", "1")
@@ -169,7 +162,6 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        // Wake any `hold` still blocked on a gate, so a failed test leaves no process behind.
         for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             if entry.file_type().is_ok_and(|t| t.is_fifo()) {
                 let _ = fs::OpenOptions::new()
@@ -184,14 +176,10 @@ impl Drop for Env {
     }
 }
 
-/// Releases a `hold` gate: opening it waits for `hold` to open it, so it runs off the calling
-/// thread and a CMD that never gets there fails the test's own wait instead of hanging it.
 fn release(gate: PathBuf) -> thread::JoinHandle<io::Result<()>> {
     thread::spawn(move || fs::write(gate, ""))
 }
 
-/// Streams the lines of a wrapper's stderr off-thread, so a test can wait for one (an event the
-/// wrapper prints, such as seeing CMD stopped) without polling or hanging on a silent wrapper.
 struct Lines(std::sync::mpsc::Receiver<String>);
 
 impl Lines {
@@ -207,8 +195,6 @@ impl Lines {
         Lines(rx)
     }
 
-    /// Waits for a line containing `needle`, failing if the stream ends or stays silent for
-    /// [`HANG_TIMEOUT`].
     fn wait_for(&self, needle: &str) -> String {
         let mut seen = Vec::new();
         loop {
@@ -233,7 +219,6 @@ fn wait_for(p: &Path) {
     }
 }
 
-/// Allocates a POSIX pseudo-terminal `(master, slave)` using libc only.
 fn open_pty() -> (File, File) {
     let _guard = PTY_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
@@ -263,15 +248,13 @@ fn open_pty() -> (File, File) {
     }
 }
 
-/// Configures `c` so the child starts a new session with `slave` as stdin/stdout/stderr and as
-/// its controlling terminal (making the child the foreground process group of the pty).
 fn attach_as_pty_session_leader(c: &mut Command, slave: &File) {
     c.stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave.try_clone().unwrap()));
     unsafe {
         c.pre_exec(|| {
-            // A command the test reaper adopted already leads a session, and setsid() would fail.
+            // Constraint: setsid() fails in a process that already leads a session.
             if libc::getsid(0) != libc::getpid() && libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -283,10 +266,6 @@ fn attach_as_pty_session_leader(c: &mut Command, slave: &File) {
     }
 }
 
-/// Drains a PTY master fd on a background thread using short `poll` timeouts.
-///
-/// Using `poll` ensures `finish()` and `Drop` return promptly and close the cloned master fd even
-/// when a failed child leaves an orphaned descendant holding the slave side open.
 struct PtyDrain {
     stop: Arc<AtomicBool>,
     out: Arc<(Mutex<Vec<u8>>, Condvar)>,
@@ -347,7 +326,6 @@ impl PtyDrain {
         }
     }
 
-    /// Waits until the terminal has shown `needle`, failing after [`HANG_TIMEOUT`] without it.
     fn wait_for(&self, needle: &str) {
         let (out, cv) = &*self.out;
         let (out, res) = cv
@@ -380,8 +358,6 @@ impl Drop for PtyDrain {
     }
 }
 
-/// Kills a spawned PTY child, its process group, and (if available) the PTY's current foreground
-/// process group so no orphaned wrapper or CMD keeps the slave fd open.
 fn kill_pty_tree(child_pid: i32, master: Option<&File>) {
     let my_pgrp = unsafe { libc::getpgrp() };
     if let Some(m) = master {
@@ -398,7 +374,6 @@ fn kill_pty_tree(child_pid: i32, master: Option<&File>) {
     }
 }
 
-/// Waits for `child` up to `timeout`; kills its process group(s) and panics if it hangs.
 fn wait_bounded(
     child: &mut Child,
     master: Option<&File>,
@@ -695,8 +670,6 @@ finally:
     let mut child = c.spawn().unwrap();
     drop(slave);
 
-    // Wait until the controller has resumed the job and released CMD to read stdin,
-    // or stop waiting early if the controller already exited (e.g. assertion failure).
     let t = Instant::now();
     let mut early_status = None;
     while !ready_resume.exists() {
@@ -838,14 +811,12 @@ fn non_tty_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit_code() {
         .parse()
         .unwrap();
 
-    // Externally stop CMD's process group, wait until the wrapper reports it stopped, then resume it.
     assert_eq!(unsafe { libc::killpg(cmd_pgid, libc::SIGSTOP) }, 0);
     stderr.wait_for("stopped by SIGSTOP");
 
     assert_eq!(unsafe { libc::killpg(cmd_pgid, libc::SIGCONT) }, 0);
     let writer = release(go);
 
-    // Wrapper must NOT have stopped itself when CMD stopped; it must exit with CMD's code (42).
     let status = wait_bounded(
         &mut wrapper,
         None,
@@ -885,12 +856,9 @@ fn pty_session_leader_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit
         .unwrap();
     assert_ne!(cmd_pgid, wrapper_pid);
 
-    // Stop CMD's process group directly (as when an external `kill -STOP` or `^Z` hits a command
-    // running under a session-leader PTY with no job-control parent).
     assert_eq!(unsafe { libc::killpg(cmd_pgid, libc::SIGSTOP) }, 0);
     drain.wait_for("stopped by SIGSTOP");
 
-    // A wrapper that wrongly mirrored the stop would stay stopped and time out below.
     assert_eq!(unsafe { libc::killpg(cmd_pgid, libc::SIGCONT) }, 0);
     let writer = release(go);
     master.write_all(b"resumed\n").unwrap();
@@ -919,8 +887,6 @@ fn pty_session_leader_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit
 
 #[test]
 fn wrappers_in_callers_fg_pgrp_never_take_foreground_by_stdio_shape() {
-    // Rows: `nicely ... | x` (stdout a pipe), `x | nicely ...` (stdin a pipe), and two
-    // tty-attached wrappers started by one non-shell parent in its pgrp (`make -j` recipes).
     let script = r#"
 import os, signal, subprocess, sys, time
 
@@ -1006,7 +972,6 @@ finally:
         let mut child = c.spawn().unwrap();
         drop(slave);
 
-        // Queued on the tty until the sibling reads it.
         master.write_all(b"tty-input\n").unwrap();
         master.flush().unwrap();
 
@@ -1032,8 +997,6 @@ finally:
 
 #[test]
 fn ctrl_z_stops_whole_job_and_fg_resumes_it_by_topology() {
-    // Rows: "nested", a wrapper inside a wrapper's CMD, which must never take fg; and "case4",
-    // stderr redirected to a file, where wrapper and CMD share the job's fg pgrp.
     let script = r#"
 import os, signal, subprocess, sys, termios, time
 
@@ -1211,15 +1174,6 @@ finally:
 
 #[test]
 fn cmd_calling_tcsetattr_does_not_stop_on_sigttou_by_launch_shape() {
-    // CMD runs `stty`, which calls `tcsetattr(0, ...)` portably across Linux and macOS and raises
-    // SIGTTOU if CMD is ever backgrounded. Rows, each a PTY session leader:
-    // - "stderr-redirected": `nicely -- python -c 'import readline' 2>/dev/null` (and pytest's
-    //   `_readline_workaround` under libedit / python-build-standalone).
-    // - "shared-pgrp": `sh -c 'a && nicely ... && b'`, a wrapper in the PTY's fg pgrp that does
-    //   not lead it.
-    // - "timeout-pgrp": GNU `timeout`'s model, portably: it leads its own fg pgrp and spawns
-    //   nicely inside that pgrp without setpgid.
-    // - "gnu-timeout": real `timeout N nicely ...`, when `timeout` is on PATH (Linux).
     let timeout_mimic = r#"
 import os, signal, subprocess, sys
 
@@ -1251,7 +1205,6 @@ assert rc == 0, f"timeout-mimic failed: rc={rc}"
         .args(["-c", "command -v timeout >/dev/null 2>&1"])
         .status()
         .is_ok_and(|s| s.success());
-    // Longer than the wait below, so that wait (not `timeout`) is what bounds a hang.
     let limit = (HANG_TIMEOUT * 2).as_secs().to_string();
     let e = Env::new("ttou");
     for row in [
@@ -1305,13 +1258,11 @@ assert rc == 0, f"timeout-mimic failed: rc={rc}"
 
 #[test]
 fn sigterm_to_wrapper_wakes_and_kills_stopped_child() {
-    // SIGTERM sent to nicely must wake a stopped child via SIGTERM + SIGCONT and exit promptly
-    // instead of hanging.
     let e = Env::new("term-stopped");
     let cmd_pid_path = e.dir.join("term-stopped.pid");
     let ready = e.dir.join("term-stopped.ready");
     let stop_script = format!(
-        // No `exec` once ready: macOS can drop a SIGSTOP that lands while CMD is in execve.
+        // Constraint: no `exec` once ready: macOS can drop a SIGSTOP that lands while CMD is in execve.
         "echo $$ > '{}'; touch '{}'; sh '{}' term-stopped-go",
         cmd_pid_path.display(),
         ready.display(),
@@ -1330,7 +1281,6 @@ fn sigterm_to_wrapper_wakes_and_kills_stopped_child() {
         .parse()
         .unwrap();
     assert_eq!(unsafe { libc::kill(cmd_pid, libc::SIGSTOP) }, 0);
-    // The wrapper reports CMD stopped once it is waiting on it, so SIGTERM finds it stopped.
     stderr.wait_for("stopped by SIGSTOP");
 
     assert_eq!(unsafe { libc::kill(sw.id() as i32, libc::SIGTERM) }, 0);
@@ -1483,10 +1433,8 @@ with open(rc_path, "w") as f:
         "expected diagnostic on stderr, got:\n{stderr}"
     );
 
-    // Grant must be released immediately (check `nicely status`).
     e.wait_for_idle_status();
 
-    // Verify task event in events-*.jsonl and grant_end in NICELY_LOG.
     let tasks = e.wait_for_tasks("bg-ttou", 1);
     let ev = &tasks[0];
     assert_eq!(ev["ran"], true, "{ev}");
@@ -1642,7 +1590,6 @@ with open(result_path, "w") as f:
 fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
     let e = Env::new("sigstop-grace");
 
-    // 1. Resumed within the grace period: continues normally and exits with CMD's code.
     {
         let cmd_pid_path = e.dir.join("grace-ok.pid");
         let ready = e.dir.join("grace-ok.ready");
@@ -1656,8 +1603,6 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
         let mut c = e.nicely(&[
             "--cpus", "1", "--key", "grace-ok", "--", "sh", "-c", &script,
         ]);
-        // Longer than this test's own bound on its stop-to-resume step (`Lines::wait_for`), so the
-        // resume always lands within grace, however slow the machine.
         let grace = HANG_TIMEOUT * 3;
         c.env("NICELY_TEST_STOP_GRACE_MS", grace.as_millis().to_string())
             .stdin(Stdio::null())
@@ -1691,13 +1636,12 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
         );
     }
 
-    // 2. Held longer than the grace period: warns, tears down, releases grant, exits 128+SIGSTOP.
     {
         let cmd_pid_path = e.dir.join("grace-exp.pid");
         let ready = e.dir.join("grace-exp.ready");
         let err_path = e.dir.join("grace-exp.err");
         let script = format!(
-            // No `exec` once ready: macOS can drop a SIGSTOP that lands while CMD is in execve.
+            // Constraint: no `exec` once ready: macOS can drop a SIGSTOP that lands while CMD is in execve.
             "echo $$ > '{}'; touch '{}'; sh '{}' grace-exp-go",
             cmd_pid_path.display(),
             ready.display(),
@@ -1726,7 +1670,6 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
             .trim()
             .parse()
             .unwrap();
-        // No wait for the stopped state here: the wrapper may tear CMD down before a poll sees it.
         let stopped_at = Instant::now();
         assert_eq!(unsafe { libc::kill(cmd_pid, libc::SIGSTOP) }, 0);
 
@@ -1750,7 +1693,6 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
             "expected grace warning and teardown on stderr, got:\n{stderr}"
         );
 
-        // Stopped child must actually be gone (reaped), not left alive or stopped.
         let alive = unsafe { libc::kill(cmd_pid, 0) } == 0;
         assert!(
             !alive,
@@ -1772,8 +1714,6 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
 
 #[test]
 fn case4_stopped_teardown_kills_descendants_that_outlive_the_leader() {
-    // Shared-pgrp (non-leader wrapper on a PTY): the leader dies on SIGTERM, but its child
-    // ignores SIGTERM (and the PTY hangup) and is reparented the moment the leader exits.
     let e = Env::new("case4-teardown");
     let (master, slave) = open_pty();
     let drain = PtyDrain::start(master.try_clone().unwrap());
@@ -1787,7 +1727,6 @@ fn case4_stopped_teardown_kills_descendants_that_outlive_the_leader() {
         ),
     )
     .unwrap();
-    // Exit 0 so `wait_bounded` does not kill the PTY's process groups before the check below.
     let cmd = format!(
         "true && '{NICELY}' --cpus 1 -- sh '{}'; echo nicely-rc=$?",
         script.display()
@@ -1826,7 +1765,6 @@ fn case4_stopped_teardown_kills_descendants_that_outlive_the_leader() {
         .trim()
         .parse()
         .unwrap();
-    // Teardown has signalled it by the time nicely exits; its death is asynchronous.
     let deadline = Instant::now() + HANG_TIMEOUT;
     while unsafe { libc::kill(kid, 0) } == 0 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
@@ -1846,8 +1784,6 @@ fn stopped_teardown_does_not_feed_memory_fit_or_duration_history() {
     let e = Env::new("sizing-guard");
     let key = "sigttou:sizing-guard";
 
-    // Step 1: Establish multi-width undeclared history (width 1 and width 2, >= 400 ms each) so
-    // the ranged task has a real auto-fit booking and duration estimate.
     let alloc_py = "import mmap, sys, time; mb = int(sys.argv[1]); dur = float(sys.argv[2]); m = mmap.mmap(-1, mb << 20); m[::4096] = b'x' * len(m[::4096]); time.sleep(dur); m.close()";
     let r1 = e
         .nicely(&[
@@ -1865,7 +1801,6 @@ fn stopped_teardown_does_not_feed_memory_fit_or_duration_history() {
         .unwrap();
     assert!(r2.status.success(), "r2 failed: {r2:?}");
 
-    // Snapshot the exact history file bytes before the stopped run.
     let mem_dir = e.dir.join("nicely").join("mem");
     let hist_files: Vec<PathBuf> = fs::read_dir(&mem_dir)
         .unwrap()
@@ -1880,7 +1815,6 @@ fn stopped_teardown_does_not_feed_memory_fit_or_duration_history() {
     let hist_path = hist_files[0].clone();
     let hist_before = fs::read_to_string(&hist_path).unwrap();
     assert_eq!(
-        // Run lines only: the w1..w2 span also keeps a `fit` line.
         hist_before
             .lines()
             .filter(|l| !l.starts_with("fit "))
@@ -1889,10 +1823,6 @@ fn stopped_teardown_does_not_feed_memory_fit_or_duration_history() {
         "expected 2 recorded runs before stopped run:\n{hist_before}"
     );
 
-    // Step 2: Run the same ranged key in a background pgrp on a PTY where CMD allocates a much
-    // larger 140 MB buffer for > 500 ms and then, still holding it, touches the tty (`tcsetattr`)
-    // -> SIGTTOU teardown. CMD itself holds the peak when it stops, so the wrapper reads it from
-    // CMD as it tears it down rather than racing a sampler to a short-lived child.
     let (master, slave) = open_pty();
     let drain = PtyDrain::start(master.try_clone().unwrap());
     let rc_path = e.dir.join("stopped-sizing.rc");
@@ -1934,15 +1864,12 @@ with open(rc_path, "w") as f:
         .unwrap();
     assert_eq!(stopped_rc, 128 + libc::SIGTTOU);
 
-    // History file on disk must be byte-for-byte unchanged after the stopped run.
     let hist_after = fs::read_to_string(&hist_path).unwrap();
     assert_eq!(
         hist_after, hist_before,
         "stopped teardown must not modify memory history ring"
     );
 
-    // Step 3: Run the same ranged task normally and verify its booking and duration estimate are
-    // identical to what was requested right before the stopped run.
     let r4 = e
         .nicely(&["--cpus", "1..4", "--key", key, "--", "true"])
         .output()
@@ -1993,8 +1920,6 @@ with open(rc_path, "w") as f:
 
 #[test]
 fn case4_crash_reclaim_omits_pgid_and_spares_caller_pgrp() {
-    // Non-leader wrapper on a foreground PTY (Case 4) must omit PGID so crash-reclaim after
-    // SIGKILL never signals the caller's foreground process group (parent or siblings).
     let e = Env::new("case4-reclaim");
     let (master, slave) = open_pty();
     let drain = PtyDrain::start(master.try_clone().unwrap());
@@ -2095,11 +2020,9 @@ open(result_path, "w").write("OK\n")
     assert_eq!(ev["reclaimed"], true, "{ev}");
     assert_eq!(ev["clean"], false, "{ev}");
     e.wait_for_idle_status();
-    // Brief pause so any stray SIGTERM from crash-reclaim would be delivered before checking.
     sleep(Duration::from_millis(100));
 
     fs::write(&reclaimed_ok_path, "1\n").unwrap();
-    // Not joined: whether CMD outlived the reclaim is not what this test checks.
     drop(release(e.dir.join("release_cmd")));
 
     let status = wait_bounded(
@@ -2118,7 +2041,8 @@ fn copy_nicely_other(dir: &Path) -> PathBuf {
     let other_dir = dir.join("other");
     fs::create_dir_all(&other_dir).unwrap();
     let other = other_dir.join("nicely");
-    // Copied by `cp`, not fs::copy, to avoid ETXTBSY when concurrent child processes fork.
+    // Constraint: copy with a child process, not fs::copy: a write descriptor this process holds
+    // leaks into other tests' forks, and exec of the copy then fails with ETXTBSY (Linux).
     assert!(
         scrubbed::command("cp")
             .arg(NICELY)
@@ -2127,8 +2051,8 @@ fn copy_nicely_other(dir: &Path) -> PathBuf {
             .unwrap()
             .success()
     );
-    // Run it once before the test's bounded waits: macOS scans a just-written executable on its
-    // first exec, which on a loaded machine takes longer than those waits allow.
+    // Constraint: macOS assesses each new executable on its first exec, one at a time across the
+    // host, which under load takes tens of seconds; run it once, untimed, before any deadline.
     assert!(
         scrubbed::command(&other)
             .arg("--version")
@@ -2143,9 +2067,6 @@ fn copy_nicely_other(dir: &Path) -> PathBuf {
 
 #[test]
 fn handoff_case4_redirected_stderr_stty_does_not_sigttou() {
-    // Exercises verified_handoff (including macOS POSIX_SPAWN_START_SUSPENDED without
-    // POSIX_SPAWN_SETPGROUP) when the client binary differs from the server binary under
-    // redirected stderr on a controlling PTY (Case 4).
     let e = Env::new("handoff-case4");
     wait_for(&e.dir.join("s.identity.json"));
     let other = copy_nicely_other(&e.dir);
@@ -2207,10 +2128,6 @@ fn handoff_case4_redirected_stderr_stty_does_not_sigttou() {
 
 #[test]
 fn handoff_session_leader_pty_stopped_child_tears_down_without_deadlock() {
-    // Part A: verified_handoff from a session-leader PTY (Case 3, no job-control parent) when CMD
-    // stops on SIGSTOP. On macOS, outer verified_handoff omits WUNTRACED and must propagate
-    // NICELY_NO_JOB_CONTROL so the handed-off wrapper tears down after grace instead of calling
-    // raise(SIGSTOP) and deadlocking.
     let e = Env::new("handoff-stop");
     wait_for(&e.dir.join("s.identity.json"));
     let other = copy_nicely_other(&e.dir);
@@ -2265,10 +2182,6 @@ fn handoff_session_leader_pty_stopped_child_tears_down_without_deadlock() {
     assert_eq!(tasks[0]["stopped_sig"], "SIGSTOP", "{}", tasks[0]);
     e.wait_for_idle_status();
 
-    // Part B: Simulate the macOS verified_handoff process topology directly on both Linux and
-    // macOS — a non-session-leader Case 3 wrapper with a parent in a different pgrp in the same
-    // session, given NICELY_NO_JOB_CONTROL=1. It must tear down the stopped child rather than
-    // mirroring with raise(SIGSTOP), and must strip NICELY_NO_JOB_CONTROL before spawning CMD.
     let (master2, slave2) = open_pty();
     let drain2 = PtyDrain::start(master2.try_clone().unwrap());
     let marker_b = e.dir.join("marker-b.txt");

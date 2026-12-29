@@ -1,16 +1,3 @@
-//! A deterministic simulation of the scheduler (the real `Server`, in virtual time) on the toy
-//! workload of the scheduling benchmark: each moon run of the toy asks for its tasks as their
-//! dependencies finish, with the ranges its moon.yml declares. A task's wall time, CPU time and peak
-//! memory at a width come from the benchmark's sweep: each tool alone, unloaded, on a 24-vCPU Linux
-//! machine, median of its runs at widths 2, 4, 6, 8, 12, 16 and 24 (interpolated between them).
-//! Runs learn history (duration, memory, cores) as the wrapper does. Scenarios follow the
-//! benchmark's: one run; three at once; four 30 s apart; three at once beside 8 cores of outside
-//! load (the pool at its governed share, 16); and the three at once again as first runs, with no
-//! history, alone and beside the outside load; and first runs as a larger repository declares
-//! them (ranges from 4, a dozen one-CPU setup tasks per run) beside 12 cores of outside load. A second table runs scenarios beside live outside load, some of
-//! it background QoS, with the controller fed all of it (v0.4.1) or only what competes, and counts
-//! the competing CPU-seconds starved. `cargo test sim_ -- --nocapture` prints the tables; the second
-//! over 3 seeds.
 use crate::engine::types::{ConnId, EngineConfig, PriorityClass, SchedMode, TaskId};
 use crate::engine::wire::{ClientFrame, MachineSample, WantFrame, WireKind, WirePacket};
 use crate::engine::world::PendingOp;
@@ -19,10 +6,8 @@ use crate::pool::{self, ChargeRule};
 use crate::wrapper::history;
 use std::collections::HashMap;
 
-/// Widths the sweep measured.
 const WIDTHS: [usize; 7] = [2, 4, 6, 8, 12, 16, 24];
 
-/// A tool's medians at WIDTHS: wall s, CPU s, peak MB.
 struct Curve {
     wall: [f64; 7],
     cpu: [f64; 7],
@@ -66,8 +51,6 @@ const MAKE: Curve = Curve {
 };
 
 impl Curve {
-    /// (wall s, CPU s, peak MB) at width `w`: linear between measured widths. One worker does the
-    /// two-worker CPU time alone, with one worker's share of the memory above the base.
     fn at(&self, w: usize) -> (f64, f64, f64) {
         if w <= 1 {
             let per = (self.peak[1] - self.peak[0]) / 2.0;
@@ -80,19 +63,12 @@ impl Curve {
     }
 }
 
-/// How a task behaves at a width.
 #[derive(Clone, Copy)]
 enum Model {
     Tool(&'static Curve),
-    /// Single-threaded: wall = CPU s, peak MB.
     Single(f64, f64),
-    /// `moon run sub:test sub:tsc` inside the grant: tsc on one CPU, sub:test (1..4) on the rest.
     Nest,
-    /// Serial s, then parallel CPU-s spread over its workers (Amdahl): busy below its width on
-    /// average, at its width in the parallel phase.
     Amdahl(f64, f64),
-    /// Rigid at its width: quiet s at a fraction of it, then busy s at all of it (a job that idles
-    /// on I/O, then compiles).
     Burst(f64, f64, f64),
 }
 
@@ -112,8 +88,6 @@ impl Model {
         }
     }
 
-    /// Cores it keeps busy at `t` s, at width `w`, in a run that began at `began` with time factor
-    /// `f`. The burst starts at the same float the simulation schedules it at.
     fn rate(self, w: usize, t: f64, began: f64, f: f64) -> f64 {
         match self {
             Model::Burst(quiet, frac, _) if t < began + quiet * f => frac * w as f64,
@@ -125,9 +99,6 @@ impl Model {
         }
     }
 
-    /// The most cores it keeps busy at once over a window (`PEAK_WINDOW`) at width `w`. The sweep
-    /// measured averages only, so a tool's is taken as its average, which caps it lower than its
-    /// real bursts would.
     fn peak(self, w: usize) -> f64 {
         let (wall, cpu, _) = self.at(w);
         match self {
@@ -138,7 +109,6 @@ impl Model {
     }
 }
 
-/// A task of the toy's moon.yml: name, model, --cpus lo..hi, --mem-per-worker, --mem, deps.
 struct Spec {
     name: &'static str,
     model: Model,
@@ -174,9 +144,6 @@ fn toy() -> Vec<Spec> {
     ]
 }
 
-/// What a scenario came to: each run's finish (s from the start), and over its time the CPU-seconds
-/// left idle while a waiting task's minimum fitted, and CPU-seconds used against granted (the row
-/// also gives them against the pool over the makespan: the machine's utilisation).
 #[derive(Debug)]
 pub(crate) struct Outcome {
     pub pool: usize,
@@ -184,17 +151,11 @@ pub(crate) struct Outcome {
     pub idle_fit: f64,
     pub used: f64,
     pub granted: f64,
-    /// With outside load: CPU-seconds the competing outside work wanted and didn't get.
     pub starved: f64,
-    /// With outside load: the pool's mean over the run, and how many times it changed.
     pub pool_mean: f64,
     pub resizes: usize,
 }
 
-/// Outside load beside the runs, on a machine of `cores` with the controller on: `competing` cores
-/// plus `yielding` cores of background-QoS work, which gets only what nobody else wants (`step`:
-/// from `at` s, `competing` and `yielding` cores). The kernel shares the rest fairly between
-/// governed and competing work.
 #[derive(Clone, Copy)]
 struct Outside {
     cores: usize,
@@ -204,21 +165,14 @@ struct Outside {
     arm: Arm,
 }
 
-/// What the controller is fed.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Arm {
-    /// v0.4.1: all outside load (busy - ours).
     Share,
-    /// Competing outside load only: busy - ours - yielding.
     Subtract,
 }
 
-/// Recorded runs per task name, as the wrapper keeps them.
 pub(crate) type Histories = HashMap<&'static str, Vec<history::Run>>;
 
-/// Runs `starts.len()` toy runs, the i-th starting at `starts[i]` s, on a 24-CPU machine with a
-/// 9000 MB budget, the pool at `pool`, `--sched group` (else `easy`). Learns into `hist`. Each task
-/// takes its sweep's time at its width, times a factor drawn from `rng` (runs vary).
 pub(crate) fn scenario(
     starts: &[f64],
     pool: usize,
@@ -229,9 +183,6 @@ pub(crate) fn scenario(
     scenario_of(toy(), starts, pool, grouped, hist, rng)
 }
 
-/// The toy as a larger repository declares it once most of its tasks are governed: ranges from 4
-/// (`--cpus 4..N`), and a dozen one-CPU setup tasks besides (dependency installs, code
-/// generation), 1.5 s each, single-threaded.
 fn with_setup() -> Vec<Spec> {
     const NAMES: [&str; 12] = [
         "s:a", "s:b", "s:c", "s:d", "s:e", "s:f", "s:g", "s:h", "s:i", "s:j", "s:k", "s:l",
@@ -252,7 +203,6 @@ fn with_setup() -> Vec<Spec> {
     v
 }
 
-/// `scenario` with other tasks than the toy's.
 fn scenario_of(
     specs: Vec<Spec>,
     starts: &[f64],
@@ -264,10 +214,6 @@ fn scenario_of(
     scenario_fed(specs, starts, pool, grouped, hist, rng, None)
 }
 
-/// `scenario_of`, beside `outside` load if given: the controller then gets a sample each second
-/// (the CPU each kind of work got over it) and resizes the pool as it would on a real machine.
-/// A governed task's wall time doesn't stretch under contention: the cost of contention shows as
-/// competing CPU-seconds starved instead.
 fn scenario_fed(
     specs: Vec<Spec>,
     starts: &[f64],
@@ -295,15 +241,14 @@ fn scenario_fed(
     }
     let mut seq = 0u64;
     let mut batch_id = 0u64;
-    // (run, spec index) -> state; sim keys are run * 100 + index, mapped to ConnId/TaskId.
     let mut asked = std::collections::HashSet::new();
     let mut key_to_task: HashMap<u64, (ConnId, TaskId)> = HashMap::new();
-    let mut ends: HashMap<u64, f64> = HashMap::new(); // running: sim_id -> end (s)
-    let mut noise: HashMap<u64, f64> = HashMap::new(); // running: sim_id -> its time factor
-    let mut done: HashMap<u64, f64> = HashMap::new(); // finished: sim_id -> end (s)
-    let mut began: HashMap<u64, f64> = HashMap::new(); // running: sim_id -> start (s)
+    let mut ends: HashMap<u64, f64> = HashMap::new();
+    let mut noise: HashMap<u64, f64> = HashMap::new();
+    let mut done: HashMap<u64, f64> = HashMap::new();
+    let mut began: HashMap<u64, f64> = HashMap::new();
     let (mut next_tick, mut starved, mut pool_s, mut resizes) = (1.0f64, 0.0, 0.0, 0);
-    let mut acc = (0.0f64, 0.0f64, 0.0f64); // CPU-s this second: ours, competing, yielding
+    let mut acc = (0.0f64, 0.0f64, 0.0f64);
     let id = |r: usize, i: usize| (r * 100 + i) as u64;
     let total = starts.len() * specs.len();
     let (mut t, mut idle_fit, mut used, mut granted) = (0.0f64, 0.0, 0.0, 0.0);
@@ -313,7 +258,6 @@ fn scenario_fed(
         batch_id += 1;
         let mut batch: Vec<WirePacket> = Vec::new();
 
-        // Finished tasks give their grants back and record their history.
         let mut finished: Vec<(u64, f64)> = ends
             .iter()
             .filter(|(_, e)| **e <= t)
@@ -365,7 +309,6 @@ fn scenario_fed(
             ends.remove(&sim_id);
             done.insert(sim_id, end);
         }
-        // Runs that have started ask for every task whose dependency is done.
         let mut newly_asked = Vec::new();
         for (r, &st) in starts.iter().enumerate().filter(|(_, st)| **st <= t) {
             for (i, spec) in specs.iter().enumerate() {
@@ -405,7 +348,6 @@ fn scenario_fed(
                 }
             }
         }
-        // A controller sample for each second gone by (folded before scheduling, matching v0.5.0).
         while let Some(o) = outside.filter(|_| next_tick <= t) {
             let before = s.world.pool_cpus;
             let (ours, comp, y) = acc;
@@ -448,8 +390,6 @@ fn scenario_fed(
                     }),
                 },
             });
-            // Fold just the observation through WorldState to track per-second pool_s/resizes
-            // identically when multiple ticks elapse in one step, without running schedule early.
             let pkt = batch.pop().unwrap();
             let mut d = crate::engine::world::WorldDelta::default();
             let facts = crate::engine::session::project_wire(
@@ -472,13 +412,11 @@ fn scenario_fed(
         if !batch.is_empty() {
             step_batch(&mut s, &batch);
         }
-        // Record newly assigned TaskIds for newly asked connections.
         for (sim_id, conn) in newly_asked {
             if let Some(crate::engine::session::ConnRole::Task(tid)) = s.sessions.role_of(conn) {
                 key_to_task.insert(sim_id, (conn, tid));
             }
         }
-        // Scheduling never grants CPUs it doesn't have (a shrunk pool may already owe some).
         assert!(
             s.world.free_mc() >= before_free.min(0),
             "overdrawn: {before_free} -> {}",
@@ -516,7 +454,6 @@ fn scenario_fed(
             s.world.reserved_mem_mb() <= s.world.config.mem_budget_mb,
             "memory over the budget"
         );
-        // A burst starting, the outside's step and the controller's next sample change the rates.
         let bursts = ends
             .keys()
             .filter_map(|id| match specs[*id as usize % 100].model {
@@ -542,7 +479,6 @@ fn scenario_fed(
             "stuck at {t:.1} s with nothing running: {:?}",
             crate::engine::schedule::unified_queue(&s.world)
         );
-        // Until then: CPUs idle while some waiting task's minimum fits them.
         let free = (s.world.free_mc().max(0) / 1000) as usize;
         let free_mem = s.world.free_mem_mb();
         let fits = crate::engine::schedule::unified_queue(&s.world)
@@ -603,7 +539,6 @@ fn scenario_fed(
     }
 }
 
-/// A request as the wrapper makes it: memory and duration from history, as the server takes it.
 fn build_want_frame(run: usize, spec: &Spec, hist: &Histories) -> WantFrame {
     let h = hist.get(spec.name).map(Vec::as_slice).unwrap_or_default();
     let declared = pool::Want {
@@ -648,11 +583,9 @@ fn build_want_frame(run: usize, spec: &Spec, hist: &Histories) -> WantFrame {
     }
 }
 
-/// xorshift64*: a seeded source of variation, so every run of the simulation is the same.
 pub(crate) struct Rng(u64);
 
 impl Rng {
-    /// A run's time factor, uniform in [0.9, 1.1]: the spread of repeated runs in the sweep.
     fn factor(&mut self) -> f64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
@@ -662,8 +595,6 @@ impl Rng {
     }
 }
 
-/// The benchmark's scenarios, after two single runs to learn history (its warm-ups), in order,
-/// sharing history as one machine would; `--sched group`, else `easy`. One seed's variation.
 pub(crate) fn benchmark(grouped: bool, seed: u64) -> Vec<(&'static str, Outcome)> {
     let mut hist = Histories::new();
     let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
@@ -677,7 +608,6 @@ pub(crate) fn benchmark(grouped: bool, seed: u64) -> Vec<(&'static str, Outcome)
         ("iii: four, 30 s apart", run(&[0.0, 30.0, 60.0, 90.0], 24)),
         ("iv: three, outside 8", run(&[0.0; 3], 16)),
     ];
-    // First runs: no task has a duration, so none can backfill on time.
     let mut first = |pool| scenario(&[0.0; 3], pool, grouped, &mut Histories::new(), &mut rng);
     v.push(("v: three, first runs", first(24)));
     v.push(("vi: v, outside 8", first(16)));
@@ -693,7 +623,6 @@ pub(crate) fn benchmark(grouped: bool, seed: u64) -> Vec<(&'static str, Outcome)
     v
 }
 
-/// Seeds the table's medians are over.
 const SEEDS: u64 = 21;
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -736,7 +665,6 @@ fn sim_the_benchmark_scenarios_finish_every_task_within_the_machine() {
             means.insert((grouped, *name), col(&|o| o.finish.iter().sum::<f64>() / n));
         }
     }
-    // The benchmark's finding, kept: run order finishes runs sooner on average than EASY alone.
     for (&(grouped, name), group) in means.iter().filter(|((g, _), _)| *g) {
         let easy = means[&(!grouped, name)];
         assert!(
@@ -746,8 +674,6 @@ fn sim_the_benchmark_scenarios_finish_every_task_within_the_machine() {
     }
 }
 
-/// The widths a 2..8 suite runs at on an 8-CPU machine, run after run, learning as it goes: each
-/// run behaves as its model says, alone, or (`true`) beside a 6-CPU task, so it starts at 2.
 fn widths_over_runs(runs: &[(Model, bool)]) -> Vec<usize> {
     let blocker = Spec {
         name: "blocker",
@@ -857,7 +783,6 @@ fn widths_over_runs(runs: &[(Model, bool)]) -> Vec<usize> {
         .collect()
 }
 
-/// 3 s serial, 20 CPU-s parallel: 1.8 cores on average at 2, but all 8 in its parallel phase.
 const SUITE: Model = Model::Amdahl(3., 20.);
 
 #[test]
@@ -868,8 +793,6 @@ fn sim_a_suite_with_serial_phases_started_narrow_gets_its_width_back() {
 
 #[test]
 fn sim_a_streak_of_no_op_runs_never_holds_a_full_run_narrow() {
-    // Ten no-op builds (0.3 s on one core) leave only themselves in the history; the next real
-    // one starts at its minimum, shows it uses more, and the one after has its width back.
     let noop = Model::Amdahl(0.3, 0.);
     let runs: Vec<_> = (0..10)
         .map(|_| (noop, false))
@@ -883,7 +806,6 @@ const TWENTY: [&str; 20] = [
     "j:n", "j:o", "j:p", "j:q", "j:r", "j:s", "j:t",
 ];
 
-/// Rigid jobs of `model` at `width` CPUs each, one per name.
 fn jobs(names: &[&'static str], width: usize, model: Model) -> Vec<Spec> {
     names
         .iter()
@@ -899,20 +821,14 @@ fn jobs(names: &[&'static str], width: usize, model: Model) -> Vec<Spec> {
         .collect()
 }
 
-/// Rigid jobs keeping `width` CPUs busy for `secs` s each.
 fn backlog(names: &[&'static str], width: usize, secs: f64) -> Vec<Spec> {
     jobs(names, width, Model::Amdahl(0., secs * width as f64))
 }
 
-/// A scenario beside outside load: name, tasks, run starts, the outside, warmed history.
 type Case = (&'static str, Vec<Spec>, Vec<f64>, Outside, bool);
 
-/// Scenarios where background work holds the pool wide, then competing demand arrives: (b) has
-/// granted the cores v0.4.1 kept back for it, so competing work loses more there.
 const COSTLY: [&str; 2] = ["14: 6 yield, +6 comp", "14: 6 yield -> comp"];
 
-/// Each scenario beside outside load, one seed, with the controller fed `arm`; with `quiet`, on a
-/// machine without the background work: (name, outcome).
 fn outside_scenarios(seed: u64, arm: Arm, quiet: bool) -> Vec<(&'static str, Outcome)> {
     let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
     let mut hist = Histories::new();
@@ -970,8 +886,6 @@ fn outside_scenarios(seed: u64, arm: Arm, quiet: bool) -> Vec<(&'static str, Out
             out(24, 6.0, 6.0),
             false,
         ),
-        // Outside demand rising under a full pool, a steady queue, and jobs that idle at 0.3 cores
-        // per CPU granted, then burst to all of it as the outside rises.
         (
             "14: 5->8 comp, 20x1",
             backlog(&TWENTY, 1, 120.0),
@@ -993,9 +907,6 @@ fn outside_scenarios(seed: u64, arm: Arm, quiet: bool) -> Vec<(&'static str, Out
             step(out(14, 3.0, 0.0), 50.0, 9.0),
             false,
         ),
-        // Background work holds the pool wide while twenty 2-minute 1-CPU jobs are granted; at
-        // 90 s, 6 cores of competing demand arrive beside it, or it turns competing itself (a
-        // background job brought to the foreground).
         (
             COSTLY[0],
             backlog(&TWENTY, 1, 120.0),
@@ -1025,7 +936,6 @@ fn outside_scenarios(seed: u64, arm: Arm, quiet: bool) -> Vec<(&'static str, Out
         .collect()
 }
 
-/// Every outside-load scenario over three seeds: prints their medians and asserts the bounds.
 #[test]
 fn sim_discounting_yielding_outside_load_costs_competing_work_what_a_quiet_machine_would() {
     let seeds: u64 = 3;
@@ -1057,8 +967,6 @@ fn sim_discounting_yielding_outside_load_costs_competing_work_what_a_quiet_machi
         }
         for ((a, b), q) in share.iter().zip(&sub).zip(&quiet) {
             let (v041, b, q) = (&a[i].1, &b[i].1, &q[i].1);
-            // The bound: background work gets only CPU nobody else wants, so competing work fares
-            // under (b) exactly as under v0.4.1 on the same machine without the background work.
             assert!(
                 (b.starved - q.starved).abs() < 1e-6 && b.finish == q.finish,
                 "{name}: (b) starved {:.1} CPU-s, v0.4.1 without background work {:.1}",
@@ -1068,7 +976,6 @@ fn sim_discounting_yielding_outside_load_costs_competing_work_what_a_quiet_machi
             if COSTLY.contains(name) {
                 continue;
             }
-            // Elsewhere, discounting yielding work takes no CPU from competing work.
             assert!(
                 b.starved <= v041.starved + 1.0,
                 "{name}: (b) starved {:.1} CPU-s, v0.4.1 {:.1}",
@@ -1076,7 +983,6 @@ fn sim_discounting_yielding_outside_load_costs_competing_work_what_a_quiet_machi
                 v041.starved
             );
             if *name == "ii, 8 yielding" {
-                // Work that yields never shrinks the pool.
                 assert_eq!((b.pool_mean, b.resizes), (24.0, 0), "{name}");
             }
         }
@@ -1085,7 +991,6 @@ fn sim_discounting_yielding_outside_load_costs_competing_work_what_a_quiet_machi
 
 #[test]
 fn sim_a_burst_is_busy_from_the_time_it_was_scheduled_at() {
-    // 13.436 + 20 * 1.0695, less 13.436, over 1.0695, is 19.999999999999996: still quiet by that.
     let (began, f) = (13.436, 1.0695);
     let m = Model::Burst(20.0, 0.3, 20.0);
     assert_eq!(m.rate(4, began + 20.0 * f, began, f), 4.0);
@@ -1101,8 +1006,6 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
         wire::{MachineSample, RootUsage},
     };
 
-    // Five one-worker requests with a learned quarter-core peak arrive on a one-core pool.
-    // Whole-core accounting fits one; fractional accounting fits four and must leave one waiting.
     for (rule, expected_running) in [(ChargeRule::V0Whole, 1usize), (ChargeRule::V1Peak, 4usize)] {
         let mut cfg = EngineConfig::new(1, 16_000);
         cfg.sched = SchedMode::Group;
@@ -1191,10 +1094,6 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
         assert_eq!(granted, expected, "rule={rule:?}");
     }
 
-    // Part 2: Live burst ratchet into debt + repayment under V1Peak.
-    // Two 4-CPU tasks start on a 4-CPU pool at peak_mc=500 each (total 1000 mc <= 4000 mc).
-    // Both burst to 3000 mc -> each ratchets to 3000 mc (total 6000 mc -> 2000 mc involuntary debt).
-    // A 3rd quiet task waits until debt is repaid when task 1 finishes.
     let mut cfg = EngineConfig::new(4, 16_000);
     cfg.sched = SchedMode::Group;
     cfg.charge_rule = ChargeRule::V1Peak;
@@ -1270,7 +1169,6 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
     add_bursty(&mut st, &mut seq, &mut bid, 2, 0);
     assert_eq!(st.world.total_root_charge_mc(), 1000);
 
-    // Tick at 1000ms -> request sample -> deliver burst sample (3000ms CPU each over 1000ms dt!).
     bid += 1;
     seq += 1;
     let effs = engine::step_batch(
@@ -1344,14 +1242,12 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
     assert_eq!(st.world.total_root_charge_mc(), 6000);
     assert_eq!(st.world.debt_mc, 2000, "overflow above pool becomes debt");
 
-    // 3rd task arrives while in debt -> must wait!
     add_bursty(&mut st, &mut seq, &mut bid, 3, 1000);
     assert!(
         st.world.tasks[&TaskId(3)].grant.is_none(),
         "must not admit while in burst debt"
     );
 
-    // Task 1 finishes -> releases 3000 mc, repays all 2000 mc debt, leaves 1000 mc free -> Task 3 starts!
     bid += 1;
     seq += 1;
     let _ = engine::step_batch(

@@ -1,5 +1,3 @@
-//! The server's lifecycle: its identity file, a clean exit on SIGTERM, exiting when idle, and
-//! SHUTDOWN_IF_IDLE, which it honours only with nothing granted or waiting.
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -19,7 +17,6 @@ mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 
-/// The fixed machine every server here runs on, so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
 
 struct Env {
@@ -33,7 +30,6 @@ impl Env {
         Env::on_machine(tag, serve_args, MACHINE)
     }
 
-    /// A server on the fixed machine `machine` (NICELY_TEST_MACHINE).
     fn on_machine(tag: &str, serve_args: &[&str], machine: &str) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("nl-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -49,18 +45,12 @@ impl Env {
         e
     }
 
-    /// Starts a replacement server on the same socket, as a waiting wrapper would.
     fn respawn(&mut self, serve_args: &[&str]) {
         let before = self.serving_lines().len();
         self.server = spawn_server(&self.dir, serve_args, MACHINE, &self.reaper);
         self.listening(before);
     }
 
-    /// The server's `nicely: serving` lines so far. It prints one once its socket listens, after
-    /// it has written its identity. The socket file exists before then, and a connection to it
-    /// is refused, so its existence is no sign of a listening server. A probe connection would
-    /// count as a client and delay an idle exit, so the line is the sign. Stderr is unbuffered,
-    /// so only a line with its newline is complete.
     fn serving_lines(&self) -> Vec<String> {
         fs::read_to_string(self.dir.join("server.stderr"))
             .unwrap_or_default()
@@ -70,16 +60,12 @@ impl Env {
             .collect()
     }
 
-    /// Waits for the server started after `before` serving lines to listen.
     fn listening(&self, before: usize) {
         until(30, "the server listens", || {
             self.serving_lines().len() > before
         });
     }
 
-    /// Asks the server to shut down once it's idle. The server counts a client until it has read
-    /// the end of its connection, which may come after the client has exited, so it answers BUSY
-    /// until then.
     fn retire(&self) {
         let mut reply = String::new();
         until(30, "the server sees its last client go", || {
@@ -93,7 +79,6 @@ impl Env {
         serde_json::from_str(&fs::read_to_string(self.dir.join("s.identity.json")).ok()?).ok()
     }
 
-    /// The wire protocol the server says it speaks.
     fn proto(&self) -> u64 {
         self.identity().unwrap()["protocol"].as_u64().unwrap()
     }
@@ -102,18 +87,17 @@ impl Env {
         let mut c = scrubbed::command(NICELY);
         c.args(args)
             .env("NICELY", "1")
-            .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+            .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("XDG_STATE_HOME", &self.dir)
             .env("NICELY_CGROUP", "0")
-            .env("NICELY_TEST_MACHINE", MACHINE) // a server it starts, if any
+            .env("NICELY_TEST_MACHINE", MACHINE)
             .current_dir(&self.dir);
         self.reaper.adopt(&mut c);
         c
     }
 
-    /// Sends one line and returns the server's one-line reply.
     fn ask(&self, line: &str) -> String {
         let mut s = UnixStream::connect(self.dir.join("s")).unwrap();
         writeln!(s, "{line}").unwrap();
@@ -122,7 +106,6 @@ impl Env {
         reply.trim().to_string()
     }
 
-    /// The server's clock (ms) in the last complete line of its log.
     fn log_t(&self) -> Option<u128> {
         let log = fs::read_to_string(self.dir.join("server.jsonl")).ok()?;
         let last = log
@@ -183,7 +166,7 @@ fn spawn_server(dir: &Path, serve_args: &[&str], machine: &str, reaper: &reap::R
         .env("XDG_STATE_HOME", dir)
         .env("NICELY_LOG", dir.join("server.jsonl"))
         .env("NICELY_TEST_MACHINE", machine)
-        .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+        .env("XDG_CONFIG_HOME", "/nonexistent")
         .stderr(stderr);
     reaper.adopt(&mut command).spawn().unwrap()
 }
@@ -229,14 +212,10 @@ fn sample_over_zero_seconds_is_a_usage_error() {
 
 #[test]
 fn a_server_started_with_the_retired_floor_flag_still_starts() {
-    // `--floor` was a tuned pool floor; the governed share's floor is now half the machine. A
-    // machine's NICELY_SERVE_ARGS may still carry it, so it's accepted and ignored.
     let e = Env::new("floor", &["--pool", "4", "--floor", "2"]);
     assert!(e.identity().is_some());
 }
 
-/// The wrapper's side of `start_server`: wait on `<sock>.start`, then the server lock must be
-/// free, or a replacement it spawns now would find a server "already running" (exit 75).
 fn start_lock_implies_server_lock_free(sock: &Path) {
     let start = fs::File::create(sock.with_extension("start")).unwrap();
     assert_eq!(
@@ -258,8 +237,6 @@ fn start_lock_implies_server_lock_free(sock: &Path) {
 
 fn retire_and_replace(tag: &str, status_http: bool) {
     for round in 0..5 {
-        // The server binds its own status port: one picked here and released could be taken
-        // before the server binds it.
         let mut args = vec!["--pool", "2"];
         if status_http {
             args.extend(["--status-http", "127.0.0.1:0"]);
@@ -269,12 +246,8 @@ fn retire_and_replace(tag: &str, status_http: bool) {
         start_lock_implies_server_lock_free(&e.dir.join("s"));
         assert!(e.exited(30).success());
 
-        // The replacement a waiting wrapper spawns comes up governing. (That a retiring server
-        // frees its status address for it is `shutdown_if_idle_releases_status_http_port_before_bye`
-        // in tests/http_status.rs.)
         e.respawn(&args);
         if status_http {
-            // It serves status over HTTP, at the address its serving line gives.
             let serving = e.serving_lines().pop().unwrap();
             let addr = serving
                 .split_once("status http http://")
@@ -308,7 +281,6 @@ fn sigterm_is_a_clean_exit() {
 fn a_socket_that_cannot_be_bound_is_named_in_the_error() {
     let dir = PathBuf::from("/tmp").join(format!("nl-sockbind-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    // A non-empty directory where the socket belongs can't be removed or bound over.
     fs::create_dir_all(dir.join("s/occupied")).unwrap();
     let sock = dir.join("s");
     let out = scrubbed::command(NICELY)
@@ -400,8 +372,6 @@ fn an_idle_server_exits_by_itself() {
 
 #[test]
 fn a_watcher_doesnt_keep_an_idle_server_up() {
-    // `nicely top` reconnects when its server goes, so watching mustn't block idle exit (or the
-    // upgrade that waits for it).
     let mut e = Env::new("watch", &["--pool", "2", "--idle-exit", "1"]);
     let w = UnixStream::connect(e.dir.join("s")).unwrap();
     writeln!(&w, "WATCH").unwrap();
@@ -415,7 +385,6 @@ fn a_watcher_doesnt_keep_an_idle_server_up() {
 #[test]
 fn a_server_with_idle_exit_disabled_leaves_after_its_socket_is_removed() {
     let mut e = Env::new("gone", &["--pool", "2", "--idle-exit", "0"]);
-    // A wrapper can hold the start lock while it waits for this server to relinquish its socket.
     let starting = fs::File::create(e.dir.join("s.start")).unwrap();
     use std::os::fd::AsRawFd as _;
     assert_eq!(
@@ -463,10 +432,7 @@ fn deleting_the_socket_does_not_interrupt_a_granted_command() {
 
 #[test]
 fn a_connected_client_keeps_an_idle_server_up() {
-    // A wrapper between its connect and its request: the server must not idle-exit under it. Idle
-    // time counts only with no such client connected.
     let mut e = Env::new("conn", &["--pool", "2", "--idle-exit", "1"]);
-    // A task keeps the server busy while the client connects, so it can't idle out first.
     let hold = e
         .nicely(&[
             "--cpus",
@@ -483,7 +449,6 @@ fn a_connected_client_keeps_an_idle_server_up() {
     fs::write(e.dir.join("go"), "").unwrap();
     assert!(hold.wait_with_output().unwrap().status.success());
     let idle_from = now_ms();
-    // The server's own log shows its clock running past twice its idle time, the client connected.
     let t = Instant::now();
     while e.log_t().is_none_or(|t| t < idle_from + 2000) {
         assert!(
@@ -493,13 +458,11 @@ fn a_connected_client_keeps_an_idle_server_up() {
         assert!(t.elapsed() < Duration::from_secs(30), "hang guard: no log");
         sleep(Duration::from_millis(20));
     }
-    // The client is still served.
     writeln!(&c, "STATUS").unwrap();
     let mut reply = String::new();
     BufReader::new(&c).read_line(&mut reply).unwrap();
     assert!(!reply.trim().is_empty(), "no status reply");
     drop(c);
-    // With the client gone, the server idles out as usual.
     assert!(e.exited(60).success());
     e.cleaned_up();
 }
@@ -534,7 +497,6 @@ fn shutdown_if_idle_is_honoured_only_when_nothing_is_granted_or_waiting() {
 
     fs::write(e.dir.join("go"), "").unwrap();
     assert!(hold.wait_with_output().unwrap().status.success());
-    // The grant is returned when the wrapper's socket closes.
     e.retire();
     assert!(e.exited(30).success());
     e.cleaned_up();
@@ -549,7 +511,6 @@ fn a_request_in_another_protocol_is_refused_loudly() {
         reply.contains("99") && reply.contains(env!("CARGO_PKG_VERSION")),
         "{reply}"
     );
-    // Our own protocol is served, told its pid as the server sees it.
     let granted = format!("GRANT 1 0 host_pid={}", std::process::id());
     let own = format!("WANT 1 1 0 0 background 0 g task=t proto={}", e.proto());
     assert_eq!(e.ask(&own), granted);
@@ -558,7 +519,6 @@ fn a_request_in_another_protocol_is_refused_loudly() {
 #[test]
 fn a_nicely_run_that_does_not_say_its_protocol_is_refused_loudly() {
     let e = Env::new("req-proto", &["--pool", "2"]);
-    // A `nicely run` from before it handed off to the server's binary and said its protocol.
     let reply = e.ask("REQ 1 gate");
     assert!(reply.starts_with("ERR protocol"), "{reply}");
     assert!(reply.contains(env!("CARGO_PKG_VERSION")), "{reply}");
@@ -573,7 +533,6 @@ fn a_nicely_run_that_does_not_say_its_protocol_is_refused_loudly() {
 #[test]
 fn status_json_leaves_out_cpus_competing_when_an_older_server_does() {
     let e = Env::new("old-snap", &["--pool", "2"]);
-    // This server's snapshot as one from before cpus_competing, served from a socket of its own.
     let mut old: serde_json::Value = serde_json::from_str(&e.ask("WATCH")).unwrap();
     let snap = old["snapshot"].as_object_mut().unwrap();
     assert!(snap.remove("cpus_competing").is_some(), "{snap:?}");
@@ -581,8 +540,7 @@ fn status_json_leaves_out_cpus_competing_when_an_older_server_does() {
     let l = std::os::unix::net::UnixListener::bind(&fake).unwrap();
     std::thread::spawn(move || {
         let (mut c, _) = l.accept().unwrap();
-        // Read the request first, as a server does: a reply sent and closed before the client
-        // has written `WATCH` makes that write fail with EPIPE.
+        // Constraint: closing before the client has written `WATCH` makes its write fail with EPIPE.
         let mut line = String::new();
         BufReader::new(c.try_clone().unwrap())
             .read_line(&mut line)
@@ -607,7 +565,6 @@ fn status_json_leaves_out_cpus_competing_when_an_older_server_does() {
 #[test]
 fn the_wrapper_says_which_protocol_it_speaks() {
     let e = Env::new("proto-w", &["--pool", "2"]);
-    // A stand-in server on a socket of its own, to see the request as sent.
     let fake = e.dir.join("f");
     let l = std::os::unix::net::UnixListener::bind(&fake).unwrap();
     let seen = std::thread::spawn(move || {
@@ -617,7 +574,6 @@ fn the_wrapper_says_which_protocol_it_speaks() {
             .read_line(&mut line)
             .unwrap();
         writeln!(c, "GRANT 1 0").unwrap();
-        // Hold the connection until the wrapper is done with it.
         let _ = std::io::Read::read_to_end(&mut c, &mut Vec::new());
         line
     });
@@ -640,9 +596,6 @@ fn the_wrapper_says_which_protocol_it_speaks() {
 
 #[test]
 fn nested_records_keep_the_servers_kind_and_timestamp() {
-    // The wire stays additive (see CONTRIBUTING): a line this server doesn't know, as a newer
-    // wrapper may send, is ignored and the connection keeps working; `NESTED <json>` appends a
-    // nested task's fields under the server's own timestamp and kind.
     let e = Env::new("lines", &["--pool", "1"]);
     let mut s = UnixStream::connect(e.dir.join("s")).unwrap();
     writeln!(s, "FROM_A_NEWER_VERSION x=1").unwrap();
@@ -691,8 +644,6 @@ fn a_lazily_started_server_outlives_its_callers_cgroup() {
     let dir = PathBuf::from("/tmp").join(format!("nl-scope-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    // The caller runs in a unit of its own, as a gate's service or a terminal's session would; its
-    // wrapper starts the server.
     let caller = format!("nicely-test-caller-{}", std::process::id());
     let bus = format!("unix:path=/run/user/{}/bus", unsafe { libc::getuid() });
     let out = scrubbed::command("systemd-run")
@@ -700,7 +651,7 @@ fn a_lazily_started_server_outlives_its_callers_cgroup() {
         .args([NICELY, "--cpus", "1", "--", "true"])
         .env("DBUS_SESSION_BUS_ADDRESS", &bus)
         .env("NICELY", "1")
-        .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+        .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("NICELY_SOCK", dir.join("s"))
         .env("XDG_STATE_HOME", &dir)
         .env("NICELY_SERVE_ARGS", "--pool 2")
@@ -717,7 +668,6 @@ fn a_lazily_started_server_outlives_its_callers_cgroup() {
         serde_json::from_str(&fs::read_to_string(dir.join("s.identity.json")).unwrap()).unwrap();
     let pid = id["pid"].as_i64().unwrap() as i32;
     let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
-    // Stopping the caller's unit (if it's still there) kills what's in its cgroup.
     let stopped = scrubbed::command("systemctl")
         .args(["--user", "stop", &format!("{caller}.scope")])
         .env("DBUS_SESSION_BUS_ADDRESS", &bus)
@@ -741,9 +691,6 @@ fn a_lazily_started_server_outlives_its_callers_cgroup() {
 
 #[test]
 fn admission_follows_the_test_machine_not_the_host() {
-    // A fixed machine of 3 CPUs and 400 MB available, under a generous budget: the pool is 3, and
-    // beside a running task one needing 500 MB waits on memory, however much the host has free.
-    // (Alone, an oversized task would be clamped to run by itself.)
     let e = Env::on_machine("machine", &["--mem-budget", "2000"], "cpus=3,mem_avail=400");
     let status = || {
         let out = scrubbed::command(NICELY)
@@ -769,7 +716,6 @@ fn admission_follows_the_test_machine_not_the_host() {
         snap["mem_pressure"], "normal",
         "the host's pressure is not the machine's: {snap}"
     );
-    // Runs until `go`, or until the test's directory is gone.
     let hold = e
         .nicely(&[
             "--cpus",
@@ -824,7 +770,6 @@ fn a_malformed_test_machine_stops_the_server_with_why() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // A hang guard only: a server that ignores the value serves until it's killed.
     let t = Instant::now();
     while server.try_wait().unwrap().is_none() && t.elapsed() < Duration::from_secs(30) {
         sleep(Duration::from_millis(20));
@@ -873,13 +818,11 @@ fn a_lease_gets_its_tokens_through_the_fifo_its_client_made_and_unlinked() {
         &format!("REQ 3 gate proto={}", e.proto()),
         Some(fifo.as_raw_fd()),
     );
-    // The client unlinks its FIFO as soon as it likes: the server holds the descriptor.
     fs::remove_file(&path).unwrap();
     let mut reply = String::new();
     BufReader::new(&s).read_line(&mut reply).unwrap();
     assert_eq!(reply.trim_end(), "GRANT 3");
     assert_eq!(lease::tokens_in(&mut fifo), 2);
-    // While the lease is live: nothing under the runtime directory, the server's own included.
     let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
     let fifos: Vec<_> = [&e.dir, &rt]
         .iter()
@@ -969,11 +912,8 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
     assert!(reply.starts_with("GRANT "));
 
     let mut slow = connect();
-    // The server sends a queued task's wait update on its next 1 s tick, which load can delay well
-    // past 5 s. Wait longer, but still fail rather than hang if the update never comes.
     slow.set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();
-    // The wait update includes the head's task label. Make it larger than a socket buffer.
     let label = "x".repeat(1024 * 1024);
     writeln!(
         slow,
@@ -1046,11 +986,6 @@ fn a_per_user_server_keeps_its_runtime_directory_private() {
     );
 }
 
-/// A process that leads a group of its own and blocks SIGTERM, so a SIGTERM sent to it stays
-/// pending. It writes its pid to `argv[2]` once ready, and on SIGUSR1 writes to `argv[1]` whether
-/// a SIGTERM is pending (`pending` or `none`).
-// SIGUSR1 is blocked and taken with sigwait: a handler with `pause()` loses one that lands
-// between the handler's check and the `pause()` call, as a probe preempted under load can.
 const SIGTERM_PROBE_PY: &str = r#"
 import os, signal, sys
 os.setpgrp()
@@ -1065,7 +1000,6 @@ while True:
     os.rename(sys.argv[1] + ".tmp", sys.argv[1])
 "#;
 
-/// Whether the probe whose pid is `pid` had a SIGTERM pending; kills it.
 fn sigterm_pending(e: &Env, pid: i32) -> bool {
     let report = e.dir.join("sigterm");
     unsafe { libc::kill(pid, libc::SIGUSR1) };
@@ -1076,11 +1010,7 @@ fn sigterm_pending(e: &Env, pid: i32) -> bool {
 
 #[test]
 fn a_pgid_that_is_not_the_clients_own_child_is_never_signalled() {
-    // A client names a process group in PGID, and when it closes without DONE the server stops
-    // that group. A group that isn't led by the client's own child (here a bystander, and across
-    // pid namespaces any number the client's namespace uses) must never be signalled.
     let e = Env::new("pgid-foreign", &["--pool", "2"]);
-    // The bystander is not the test's child.
     let ready = e.dir.join("bystander");
     e.reaper
         .adopt(&mut scrubbed::command("sh"))
@@ -1106,8 +1036,7 @@ fn a_pgid_that_is_not_the_clients_own_child_is_never_signalled() {
         .unwrap();
     assert!(reply.starts_with("GRANT 1 "), "{reply}");
     writeln!(s, "PGID {bystander}").unwrap();
-    drop(s); // no DONE: the server reclaims the grant and stops the task's process group
-    // The grant is held until the stop settles, so an idle server has already acted.
+    drop(s);
     until(30, "the server reclaims the grant", || {
         e.ask("SHUTDOWN_IF_IDLE") != "BUSY"
     });
@@ -1133,9 +1062,6 @@ fn a_pgid_without_a_start_time_read_after_its_client_died_is_not_signalled() {
 }
 
 fn late_pgid_signals_group(e: &Env, with_start: bool) -> bool {
-    // A wrapper killed just after it reports PGID has exited, and its command is reparented, by the
-    // time the server reads the line. A helper holding the connection writes it once the client
-    // has exited, and the client stays an unreaped zombie meanwhile.
     let client_py = r#"
 import os, socket, subprocess, sys, time
 sock, probe, report, ready, with_start = sys.argv[1:]
@@ -1187,6 +1113,6 @@ os._exit(0)
     });
     let command: i32 = fs::read_to_string(&ready).unwrap().parse().unwrap();
     let signalled = sigterm_pending(e, command);
-    assert!(client.wait().unwrap().success()); // reaped only now
+    assert!(client.wait().unwrap().success());
     signalled
 }

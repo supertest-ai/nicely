@@ -1,7 +1,3 @@
-//! Integration tests for `nicely report`.
-//!
-//! Includes a trimmed production fixture (`tests/fixtures/report/events-b01-slice.jsonl`,
-//! 2026-12-10T04:30:00Z..06:30:00Z from a 32-CPU Linux build host with task/run names anonymized).
 #[path = "support/scrubbed.rs"]
 mod scrubbed;
 use std::fs;
@@ -21,7 +17,6 @@ fn run_report(args: &[&str], xdg_state_home: &std::path::Path) -> Output {
         .args(args)
         .env("XDG_STATE_HOME", xdg_state_home)
         .env("HOME", xdg_state_home)
-        // No server: a live one on this machine would be the place to look.
         .env("NICELY_SOCK", xdg_state_home.join("no-server.sock"))
         .output()
         .expect("run nicely report")
@@ -33,7 +28,6 @@ fn reproduces_util_py_on_real_b01_fixture() {
     let fixture = fixture_path();
     let fixture_str = fixture.to_str().unwrap();
 
-    // Human output must match the expected reference figures for the b01-slice fixture.
     let human = run_report(&[fixture_str, "--host", "b01-slice"], tmp.path());
     assert!(
         human.status.success(),
@@ -72,7 +66,6 @@ fn reproduces_util_py_on_real_b01_fixture() {
     let actual_lines: Vec<&str> = out.lines().collect();
     assert_eq!(actual_lines, expected_lines);
 
-    // JSON output carries structured schema 1 data matching the same figures.
     let json_out = run_report(&[fixture_str, "--host", "b01-slice", "--json"], tmp.path());
     assert!(json_out.status.success());
     let doc: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
@@ -92,7 +85,6 @@ fn reproduces_util_py_on_real_b01_fixture() {
     assert_eq!(doc["worst_hours"][0]["hour_utc"], "2026-12-10T05:00Z");
     assert_eq!(doc["minutes"].as_array().unwrap().len(), 120);
 
-    // CSV output emits header + 120 minute rows in chronological order.
     let csv_out = run_report(&[fixture_str, "--csv"], tmp.path());
     assert!(csv_out.status.success());
     let csv = String::from_utf8(csv_out.stdout).unwrap();
@@ -112,7 +104,6 @@ fn window_filter_matches_util_py_and_multi_file_is_order_independent() {
     let fixture = fixture_path();
     let fixture_str = fixture.to_str().unwrap();
 
-    // Window 05:00Z..06:00Z matches the expected filtered figures.
     let win = run_report(
         &[
             fixture_str,
@@ -135,8 +126,6 @@ fn window_filter_matches_util_py_and_multi_file_is_order_independent() {
     assert!(!out.contains("Thu 12-10 04:00Z"));
     assert!(!out.contains("Thu 12-10 06:00Z"));
 
-    // Split fixture into two files and fold in reverse order: human and CSV outputs must match
-    // byte-for-byte, and JSON summaries must agree.
     let raw = fs::read_to_string(&fixture).unwrap();
     let all_lines: Vec<&str> = raw.lines().collect();
     let mid = all_lines.len() / 2;
@@ -167,8 +156,6 @@ fn measured_sample_memory_fields_are_preferred_over_peak_sum() {
     let tmp = tempfile::tempdir().unwrap();
     let log_path = tmp.path().join("events-measured.jsonl");
     let t0: u64 = 1_796_900_000_000 - (1_796_900_000_000 % 60_000);
-    // One minute with measured mem_ours_mb=2048 and daemon_mem_mb=1024, while the running task
-    // has peak_mb=8192 (4x higher). The report must use measured 2048 + 1024 = 3072 MB.
     let sample = serde_json::json!({
         "kind": "sample",
         "t": t0 + 10_000,
@@ -237,7 +224,6 @@ fn measured_sample_memory_fields_are_preferred_over_peak_sum() {
 
 #[test]
 fn with_no_paths_it_reads_the_running_servers_events_where_the_server_keeps_them() {
-    // As on a shared host (ADR 0003): the server's state directory is not the user's.
     let tmp = tempfile::tempdir().unwrap();
     let (server_state, sock) = (tmp.path().join("server"), tmp.path().join("s"));
     let mut server = scrubbed::command(NICELY)
@@ -285,7 +271,6 @@ fn discovers_default_state_dir_and_validates_cli_flags() {
     fs::create_dir_all(&state_nicely).unwrap();
     fs::copy(fixture_path(), state_nicely.join("events-2026-12.jsonl")).unwrap();
 
-    // No explicit paths: discovers events-*.jsonl under $XDG_STATE_HOME/nicely/.
     let auto = run_report(&["--host", "auto", "--json"], tmp.path());
     assert!(
         auto.status.success(),
@@ -295,16 +280,13 @@ fn discovers_default_state_dir_and_validates_cli_flags() {
     let doc: serde_json::Value = serde_json::from_slice(&auto.stdout).unwrap();
     assert_eq!(doc["queued"]["minutes"], 9);
 
-    // --help exits 0.
     let help = run_report(&["--help"], tmp.path());
     assert_eq!(help.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&help.stdout).contains("nicely report"));
 
-    // Mutually exclusive --json --csv exits 64.
     let both = run_report(&["--json", "--csv"], tmp.path());
     assert_eq!(both.status.code(), Some(64));
 
-    // Duplicate --since exits 64.
     let dup = run_report(
         &[
             "--since",
@@ -316,7 +298,6 @@ fn discovers_default_state_dir_and_validates_cli_flags() {
     );
     assert_eq!(dup.status.code(), Some(64));
 
-    // Invalid and non-ASCII timestamps exit 64 (never panic with exit 101).
     for bad in ["yesterday", "2026-12-0é", "2026-12-08T12:00+0é0"] {
         let bad_ts = run_report(&["--since", bad], tmp.path());
         assert_eq!(
@@ -332,7 +313,6 @@ fn discovers_default_state_dir_and_validates_cli_flags() {
         );
     }
 
-    // Non-existent file exits 1.
     let missing = run_report(&["/nonexistent/events.jsonl"], tmp.path());
     assert_eq!(missing.status.code(), Some(1));
 }
@@ -341,11 +321,9 @@ fn discovers_default_state_dir_and_validates_cli_flags() {
 fn tolerates_older_event_record_shapes() {
     let tmp = tempfile::tempdir().unwrap();
     let log_path = tmp.path().join("events-legacy.jsonl");
-    let t0: u64 = 1_700_000_040_000; // aligned to a minute boundary (1700000040000 % 60000 == 0)
+    let t0: u64 = 1_700_000_040_000;
     assert_eq!(t0 % 60_000, 0);
 
-    // 1. Legacy v0.4/v0.5 sample missing mem_backstop, pool_target, pool_reason, pool_dwell,
-    //    cores_yielding, cores_competing_ema.
     let legacy_sample_v04 = serde_json::json!({
         "t": t0 + 10_000,
         "kind": "sample",
@@ -363,8 +341,6 @@ fn tolerates_older_event_record_shapes() {
         "running": 1,
         "queued": 1
     });
-    // 2. Minimal replay.rs-style legacy task missing ran, backfill, wait_by, arrival_ms, oom,
-    //    clean, reclaimed.
     let legacy_task_minimal = serde_json::json!({
         "t": t0 + 30_000,
         "kind": "task",
@@ -385,7 +361,6 @@ fn tolerates_older_event_record_shapes() {
         "exit": 0,
         "peak_mb": 2000
     });
-    // 3. Legacy task with wait_by, wait_ms, and start_ms, but missing arrival_ms and decision fields.
     let legacy_task_wait = serde_json::json!({
         "t": t0 + 50_000,
         "kind": "task",
@@ -409,7 +384,6 @@ fn tolerates_older_event_record_shapes() {
         "peak_mb": 1000
     });
 
-    // 4. A pre-0.10 server_start without args_source, and a current one with it.
     let legacy_start = serde_json::json!({"t": t0, "kind": "server_start", "sched": "fifo"});
     let current_start = serde_json::json!({
         "t": t0 + 1_000, "kind": "server_start", "sched": "group", "args_source": "config"
@@ -443,12 +417,9 @@ fn tolerates_older_event_record_shapes() {
     assert_eq!(doc["any_running"]["minutes"], 1);
     let m0 = &doc["minutes"][0];
     assert_eq!(m0["ntasks"], 2);
-    // peak_mb sum = 2000 + 1000 = 3000 over 8000 MB budget = 0.375.
     assert!((m0["mem_inslice"].as_f64().unwrap() - 3000.0 / 8000.0).abs() < 1e-9);
-    // Wait cause from legacy_task_wait (missing arrival_ms) must be attributed to "mem".
     assert_eq!(doc["wait_cause_share"][0]["cause"], "mem");
     assert!((doc["wait_cause_share"][0]["share"].as_f64().unwrap() - 1.0).abs() < 1e-9);
-    // Server starts fold by args_source; one without it counts as unknown.
     assert_eq!(
         doc["server_starts"],
         serde_json::json!({"config": 1, "unknown": 1})
@@ -471,17 +442,12 @@ fn skips_malformed_and_torn_lines_with_warning_and_json_count() {
 
     let valid_fixture = fs::read(fixture_path()).unwrap();
     let mut bytes = Vec::new();
-    // 1. Torn JSON line (e.g. after SIGKILL/ENOSPC).
     bytes.extend_from_slice(b"{\"kind\":\"sample\",\"t\":17968770\n");
-    // 2. Non-UTF-8 torn bytes.
     bytes.extend_from_slice(b"{\"kind\":\"sample\",\xff\xfe}\n");
-    // 3. Known typed kind with wrong field type (must NOT be silently swallowed as NestedTask).
     bytes.extend_from_slice(
         b"{\"kind\":\"sample\",\"t\":1796877000000,\"mem_backstop\":\"not-a-bool\"}\n",
     );
-    // 4. Unknown kind (must NOT be silently swallowed as NestedTask).
     bytes.extend_from_slice(b"{\"kind\":\"unknown_future_kind\",\"t\":1796877000000}\n");
-    // Followed by the full valid fixture.
     bytes.extend_from_slice(&valid_fixture);
     fs::write(&log_path, bytes).unwrap();
 
@@ -505,7 +471,6 @@ fn skips_malformed_and_torn_lines_with_warning_and_json_count() {
     assert_eq!(doc["queued"]["minutes"], 9);
     assert_eq!(doc["any_running"]["minutes"], 29);
 
-    // Human mode also succeeds and warns on stderr.
     let human_out = run_report(&[log_path.to_str().unwrap(), "--host", "torn"], tmp.path());
     assert!(human_out.status.success());
     let human_stderr = String::from_utf8_lossy(&human_out.stderr);
@@ -561,8 +526,6 @@ fn handles_pre45_task_without_start_ms_or_ran_and_escapes_crafted_csv_causes() {
         "queued": 1
     });
 
-    // Pre-#45 legacy task: no `ran`, no `start_ms`, no `arrival_ms`, with `t` and `duration_ms > 0`
-    // and normal `wait_by` keys (`cpu`, `mem`, `reservation`).
     let pre45_task = serde_json::json!({
         "t": t0 + 50_000,
         "kind": "task",
@@ -584,7 +547,6 @@ fn handles_pre45_task_without_start_ms_or_ran_and_escapes_crafted_csv_causes() {
         "peak_mb": 1600
     });
 
-    // Minute 1 task with crafted `wait_by` key containing `,`, `"`, `\n`, and leading `=`.
     let crafted_task = serde_json::json!({
         "t": t0 + 110_000,
         "kind": "task",
@@ -615,7 +577,6 @@ fn handles_pre45_task_without_start_ms_or_ran_and_escapes_crafted_csv_causes() {
     )
     .unwrap();
 
-    // JSON verifies pre-#45 legacy task is counted in running utilisation and wait attribution.
     let json_out = run_report(
         &[log_path.to_str().unwrap(), "--host", "h", "--json"],
         tmp.path(),
@@ -631,8 +592,6 @@ fn handles_pre45_task_without_start_ms_or_ran_and_escapes_crafted_csv_causes() {
     assert!((doc["minutes"][0]["mem_inslice"].as_f64().unwrap() - 1600.0 / 8000.0).abs() < 1e-9);
     assert!((doc["minutes"][0]["cause"]["reservation"].as_f64().unwrap() - 0.5).abs() < 1e-9);
 
-    // CSV verifies normal causes stay unquoted/parity-identical and crafted key is RFC 4180 escaped
-    // on a single physical line with formula prefix neutralized.
     let csv_out = run_report(&[log_path.to_str().unwrap(), "--csv"], tmp.path());
     assert!(csv_out.status.success());
     let csv = String::from_utf8(csv_out.stdout).unwrap();

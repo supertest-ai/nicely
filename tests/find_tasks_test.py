@@ -1,9 +1,3 @@
-"""Unit tests for skills/configuring-tasks/scripts/find-tasks: python3 tests/find_tasks_test.py
-
-Stdlib only, and runs on Python 3.9 (macOS's /usr/bin/python3) as the script must.
-CI and tools/verify.sh run this file directly.
-"""
-
 import importlib.machinery
 import importlib.util
 import io
@@ -66,7 +60,6 @@ class Classify(unittest.TestCase):
 
     def test_compound_commands_take_their_heaviest_part(self):
         self.check("cd web && cargo build", "HEAVY", "-j {cpus}")
-        # nicely governs only its own command: the part after && is still unwrapped.
         self.check("nicely --cpus 1 -- true && cargo build", "HEAVY", "-j {cpus}")
         self.check("sh -c 'cargo test'", "HEAVY", CARGO_TEST)
         self.check("RUST_LOG=info cargo build", "HEAVY", "-j {cpus}")
@@ -95,7 +88,6 @@ class Suggest(unittest.TestCase):
         self.assertEqual(ft.suggest("npm ci", None), "nicely --cpus 1 -- npm ci")
 
     def test_the_heavy_command_is_wrapped_in_place(self):
-        # Assignments, `exec`, a `cd` before it and the script's arguments keep their meaning.
         self.assertEqual(
             ft.suggest("RUST_LOG=warn pytest tests/", "k"),
             "RUST_LOG=warn nicely --cpus 1..8 --key k -- pytest -n {cpus} tests/",
@@ -241,7 +233,6 @@ class Main(unittest.TestCase):
             os.makedirs(os.path.join(d, "node_modules", "x"))
             with open(os.path.join(d, "node_modules", "x", "package.json"), "w") as f:
                 f.write('{"scripts": {"t": "jest"}}')
-            # A nested checkout (a worktree, a vendored repository) is its own repository.
             os.makedirs(os.path.join(d, "wt"))
             with open(os.path.join(d, "wt", ".git"), "w") as f:
                 f.write("gitdir: elsewhere\n")
