@@ -819,7 +819,7 @@ mod tests {
         let fresh = src
             .path()
             .join(format!("inputs-2023-11-14-{}-1-9.jsonl", dead_pid()));
-        std::fs::copy(&segment, &fresh).unwrap();
+        std::fs::write(&fresh, &source).unwrap();
         let report = export_segment(&fresh, out.path(), &mut Scrubber::with_key([1; 32]));
         assert_eq!(report.reason, Some("segment_open"));
         std::fs::remove_file(&fresh).unwrap();
