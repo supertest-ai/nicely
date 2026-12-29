@@ -188,8 +188,12 @@ pub struct TaskRecord {
     pub mem_budget_mb: Option<usize>,
     #[serde(default)]
     pub mem_floor_cpus: Option<usize>,
+    /// The CPU share the grant was sized by (unrelated to `share_name`).
     #[serde(default)]
     pub share: Option<usize>,
+    /// The `nicely serve --share` booking it joined (omitted when it joined none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_name: Option<String>,
     #[serde(default)]
     pub cap: Option<usize>,
     #[serde(default)]
@@ -309,6 +313,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         mem_budget_mb: ctx.map(|c| c.decision.mem_budget_mb),
         mem_floor_cpus: ctx.map(|c| c.mem_floor_cpus),
         share: ctx.and_then(|c| c.share),
+        share_name: (w.config.joined_share(t.want.share.as_deref())).map(str::to_string),
         cap: ctx.map(|c| c.cap),
         cap_reason: ctx.map(|c| c.cap_reason.as_str().to_string()),
         hist_peak_mc: ctx.and_then(|c| c.decision.hist_peak_mc),

@@ -975,6 +975,7 @@ mod tests {
             mem_budget_mb: None,
             mem_floor_cpus: None,
             share: None,
+            share_name: None,
             cap: None,
             cap_reason: None,
             hist_peak_mc: None,

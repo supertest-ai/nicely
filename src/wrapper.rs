@@ -40,6 +40,7 @@
 //! exports it to CMD, so everything under one run shares it.
 mod docker;
 mod handoff;
+mod share;
 mod slice;
 mod watch;
 use handoff::hand_off;
@@ -478,8 +479,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     };
     let task_id = resolve_task_id(nested, std::env::var("NICELY_TASK_ID").ok().as_deref());
     let tags = labels::tags();
-    let share_key =
-        (options.share.as_deref()).map_or_else(String::new, |n| format!(" share={}", enc(n)));
+    let share_key = share::want_key(options.share.as_deref(), nested);
     let (stream, grant_reply) = match conn {
         Ok(mut s) => {
             let w = &want;

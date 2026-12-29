@@ -3,6 +3,23 @@
 Release notes for each version are on the [GitHub releases page](https://github.com/supertest-ai/nicely/releases).
 This file collects what the next release changes, so its notes are complete when it is tagged.
 
+## Unreleased
+
+### Features
+
+- **Task events and `nicely status --json` task entries record the `--share` a task joined as
+  `share_name`,** so share membership can be audited from events alone. It is omitted when the
+  task joined none, including a name the server wasn't started with. The existing `share` field,
+  the CPU share a grant was sized by, is unchanged.
+
+### Fixes
+
+- **A nested wrapper given `--share` now says on stderr that it ignores it.** A nested task runs
+  inside its parent's grant and never queues on the server, so the share's cap never held it; it
+  did so silently before. Put `--share` on the outermost `nicely`.
+- **`nicely status | head -1` no longer panics with "failed printing to stdout: Broken pipe".**
+  Status ends quietly when the reader goes, as `cat` does.
+
 ## 0.12.0
 
 ### Features

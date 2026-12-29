@@ -315,6 +315,9 @@ pub struct TaskView {
     /// Unique per-task identifier matching `NICELY_TASK_ID` and `--label=nicely.task=<id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// The `nicely serve --share` booking it joined (omitted when it joined none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_name: Option<String>,
 }
 
 /// One line of a WATCH stream.
