@@ -1,10 +1,5 @@
-//! Queue admission rules for FIFO and EASY/group scheduling.
 use super::*;
 
-/// Bounded completion horizon projected for a running task that has overrun its
-/// duration estimate (`expected_end <= now`). Prevents an overrunning task from
-/// clearing `shadow_mono_ms` to `None` and starving short backfill candidates
-/// while bounding how long backfill admitted under this rule can delay the head.
 pub(crate) const OVERRUN_SHADOW_HORIZON_MS: u64 = 10_000;
 
 fn fifo_min_needs(inp: &DecideInput, t: &TaskState) -> (usize, usize, usize) {
@@ -149,7 +144,6 @@ pub(super) fn plan_fifo_walk(
                         need_mem: need_host_mem,
                     });
                     block_fifo_tail(w, q, &queue[idx + 1..], *room, plan);
-                    // Strict FIFO stop (reverses parked #39 L1): Grow takes 0 when head is blocked.
                     *grow_cap = Some((0, 0));
                     return;
                 }
@@ -201,7 +195,6 @@ pub(super) fn plan_easy_walk(
     let container_budget = w.container_budget_mb();
     let mut rest = queue;
 
-    // Also include tasks/leases already planned in earlier iterations of this loop!
     let mut running_ends_base: Vec<RunningEnd> = Vec::new();
     for (&tid, t) in &w.tasks {
         let Some(g) = t.grant else { continue };
@@ -231,10 +224,6 @@ pub(super) fn plan_easy_walk(
             cmem_mb: t.cmem_vm_mb,
         });
     }
-    // Running/opening/closing root leases have unknown end (order = 2, 39-12 / L7!).
-    // Note: live leases do NOT promise to release tokens before the head, so they are NOT counted
-    // as releasing before a reservation unless they already exited (ADR §3: if a lease holds tokens
-    // so the head cannot fit even after all running tasks end, no backfill or Grow is allowed!).
     while let Some((&head, tail)) = rest.split_first() {
         if let QueueId::Task(tid) = head {
             let t = &w.tasks[&tid];
@@ -262,8 +251,6 @@ pub(super) fn plan_easy_walk(
             _ => 0,
         };
 
-        // Host-memory budget reduction (MB) while any container-memory task is booked against the
-        // macOS Docker VM (`base_budget - active_vm_budget`; 0 when no VM budget drop applies).
         let vm_host_budget_drop = w
             .config
             .mem_budget_mb
@@ -273,12 +260,8 @@ pub(super) fn plan_easy_walk(
         #[derive(Clone, Copy)]
         struct TimelinePoint {
             at: Option<u64>,
-            /// True when `at` is a synthetic bounded horizon for an overrun running task rather
-            /// than an observed future estimate; never coalesced with other timeline points.
             overrun: bool,
             mc: i64,
-            /// Signed budget headroom (`budget - reserved_mem`); negative while in host_mem_debt_mb
-            /// so released memory repays debt before raising projected free memory.
             budget_free_mb: i64,
             avail_free_mb: usize,
             reserved_mem_mb: usize,
@@ -295,7 +278,6 @@ pub(super) fn plan_easy_walk(
             }
         }
 
-        // Build dual timelines (`honoured` vs `real`), ported verbatim from v0.5.0 in millicores!
         let head_arrival_mono_ms = match head {
             QueueId::Task(tid) => w.tasks[&tid].arrival_mono_ms,
             QueueId::Lease(lid) => w.leases[&lid].arrival_mono_ms,
@@ -310,11 +292,6 @@ pub(super) fn plan_easy_walk(
             mem_mb: usize,
             cmem_mb: usize,
         }
-        // Disable synthetic overrun projection for this head whenever any overrunning task has
-        // already sent DONE (awaiting EOF) or was itself backfilled while this head was queued.
-        // Reverting all `r.order == 0` tasks uniformly to baseline `(eff_order = 0, at = None)`
-        // prevents relative-order inversions against older overruns, long future completions, or
-        // unknown-duration tasks, and prevents chained backfill overruns behind a long overrun.
         let suppress_overrun_horizon = running_ends_base.iter().any(|r| {
             r.order == 0
                 && (r.done
@@ -468,9 +445,6 @@ pub(super) fn plan_easy_walk(
             (&shown.1, &other.1)
         else {
             if !can_head_be_helped(w, head, PolicyBounds::EasyOrGroup) {
-                // Waiting for running nicely work to end cannot make the head fit (e.g. outside
-                // memory usage keeps `mem_avail + releasable < need`). Leave the head queued at
-                // the front without blocking tasks behind it or Grow.
                 if let QueueId::Task(tid) = head {
                     let t = &w.tasks[&tid];
                     let inp = task_decide_input(w, t, PolicyBounds::EasyOrGroup, *room, 0, None);
@@ -491,9 +465,6 @@ pub(super) fn plan_easy_walk(
                 rest = tail;
                 continue;
             }
-            // Head CAN be helped by waiting (waiting on lease, pending kill, sampled RSS,
-            // memory-pressure backstop, or initial container probe): block everyone behind and
-            // allow NO backfill or Grow (39-12/L7).
             match head {
                 QueueId::Task(tid) => {
                     let t = &w.tasks[&tid];
@@ -552,7 +523,6 @@ pub(super) fn plan_easy_walk(
         };
 
         if *k == 0 {
-            // Head starts NOW!
             match head {
                 QueueId::Task(tid) => {
                     let t = &w.tasks[&tid];
@@ -607,7 +577,6 @@ pub(super) fn plan_easy_walk(
             continue;
         }
 
-        // Head waits with a reservation at `shown.0[*k].at`.
         let (head_min_mc, head_min_mem, head_min_cpus, head_min_cmem_vm) = match head {
             QueueId::Task(tid) => {
                 let t = &w.tasks[&tid];
@@ -725,7 +694,6 @@ pub(super) fn plan_easy_walk(
                                 && cmem_ok)
                     };
 
-                    // Widest overall, OR widest within what every guard it runs past leaves.
                     let cand_uses_cmem_vm = widest.cmem_vm_mb > 0;
                     let (lim_mc, lim_mem, lim_cmem) = guards
                         .iter()
@@ -867,8 +835,6 @@ pub(super) fn plan_easy_walk(
                     }
                 }
                 QueueId::Lease(lid) => {
-                    // Leases have unknown end -> can only backfill into what BOTH guards leave
-                    // (spare if same/older run, unused if younger), debiting BOTH guards! (39-2/5/10/14)
                     let l = &w.leases[&lid];
                     let credit_mc = if l.class == PriorityClass::Interactive {
                         w.reserve_mc()
@@ -896,9 +862,6 @@ pub(super) fn plan_easy_walk(
             }
         }
 
-        // Lease growth after the queue walk is capped by the fewest unused CPUs and the least
-        // unused memory at either guard. A running lease therefore never grows into what the head
-        // has reserved. Scenarios 39-3, 39-17 and 39-18 cover this cap.
         *grow_cap = Some(grow::unused(&guards));
         return;
     }

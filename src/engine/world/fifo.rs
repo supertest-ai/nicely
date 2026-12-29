@@ -1,10 +1,8 @@
-//! Settle the results of asynchronous FIFO operations.
 use super::*;
 
 impl WorldState {
     pub(super) fn apply_fifo_made(&mut self, op: OpId, lease: LeaseId, delta: &mut WorldDelta) {
         let Some(PendingOp::MakeFifo { tokens, .. }) = self.pending_ops.remove(&op) else {
-            // Late FifoMade for an unknown/stale op: still close the adopted FIFO!
             let rm_op = self.alloc_op();
             self.pending_ops
                 .insert(rm_op, PendingOp::RemoveFifo { lease });
@@ -26,8 +24,6 @@ impl WorldState {
 
         match phase {
             LeasePhase::Closing(_) => {
-                // Rule 2: lease disconnected while MakeFifo was unresolved -> suppress GRANT,
-                // immediately emit RemoveFifo, and hold charge until FifoRemoved settles.
                 let rm_op = self.alloc_op();
                 self.pending_ops
                     .insert(rm_op, PendingOp::RemoveFifo { lease });
@@ -44,14 +40,12 @@ impl WorldState {
             } if expected_op == op => {
                 let extra = tokens.saturating_sub(1);
                 if extra == 0 {
-                    // 1-token lease: no initial PutTokens needed; send GRANT immediately.
                     if let Some(l) = self.leases.get_mut(&lease) {
                         l.phase = LeasePhase::Active;
                         l.grant_sent = true;
                     }
                     delta.immediate_grants.push((conn, lease, 1));
                 } else {
-                    // Multi-token lease: enqueue initial PutTokens tracked in pending_ops.
                     let source = match owner {
                         Some(o) => TokenSource::BorrowedFrom(o),
                         None => TokenSource::PoolRoot(lease),
@@ -114,7 +108,6 @@ impl WorldState {
             Some(LeasePhase::SetupPut {
                 op: expected_op, ..
             }) if expected_op == op => {
-                // Active initial setup completing: credit delivered bytes and send GRANT!
                 let granted_tokens = 1 + delivered;
                 if let Some(l) = self.leases.get_mut(&target) {
                     l.issued_explicit += delivered;
@@ -128,7 +121,6 @@ impl WorldState {
                 );
             }
             Some(LeasePhase::Active) => {
-                // Disjoint active branch (includes live spliced/reparented children and promoted roots).
                 if let Some(l) = self.leases.get_mut(&target) {
                     l.issued_explicit += delivered;
                 }
@@ -139,8 +131,6 @@ impl WorldState {
                 }
             }
             Some(LeasePhase::Closing(_)) => {
-                // Disjoint closing branch: do NOT recreate parent.lent_bytes[target]; settle all
-                // `requested` bytes into `target`'s closing FIFO teardown ledger.
                 if let Some(l) = self.leases.get_mut(&target)
                     && let LeasePhase::Closing(ref mut cs) = l.phase
                 {
@@ -150,7 +140,6 @@ impl WorldState {
                 self.try_finalize_closing_lease(target, delta);
             }
             _ => {
-                // Target already retired: return all `requested` bytes to live source/pool.
                 self.return_tokens_to_source(source, requested, delta);
             }
         }
@@ -242,8 +231,6 @@ impl WorldState {
         let source = self.leases[&lease]
             .owner
             .map_or(TokenSource::PoolRoot(lease), |owner| {
-                // These tokens were already counted as delivered to this subtree. Move that
-                // reservation back into the write so only the delivered bytes are credited again.
                 self.debit_lease_lend(owner, lease, n);
                 TokenSource::BorrowedFrom(owner)
             });
@@ -322,7 +309,6 @@ impl WorldState {
                 true
             }
             Some(l) => {
-                // Lease is already closing: teardown (`FifoRemoved`) owns its remaining charge.
                 if l.taker_armed == Some(op) {
                     l.taker_armed = None;
                 }
@@ -340,9 +326,6 @@ impl WorldState {
             TakePurpose::TransferToChild { .. }
             | TakePurpose::FundChildImplicit { .. }
             | TakePurpose::RestoreToOwner => {
-                // Keep `n` bytes charged as unassigned in-transit tokens so Layer 3 evaluates
-                // projected subtree holdings (`current_held + in_transit`) against queue demand
-                // before routing (ADR §3 queue-first settlement!).
                 delta.taken_for_routing.push((accounting_owner, purpose, n));
             }
         }

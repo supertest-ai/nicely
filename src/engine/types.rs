@@ -1,12 +1,9 @@
-//! Strongly typed identifiers, configuration, and value objects for the pure engine.
-//! No IO, OS calls, or wall/monotonic clock sources may appear anywhere in `src/engine/`.
 use serde::{Deserialize, Serialize};
 
 use crate::pool::ChargeRule;
 
 macro_rules! id_type {
-    ($name:ident, $doc:expr) => {
-        #[doc = $doc]
+    ($name:ident) => {
         #[derive(
             Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
         )]
@@ -15,35 +12,21 @@ macro_rules! id_type {
     };
 }
 
-id_type!(
-    ConnId,
-    "Monotonic connection identifier issued by the acceptor."
-);
-id_type!(
-    TaskId,
-    "Monotonic task identifier bound to a WANT connection."
-);
-id_type!(
-    LeaseId,
-    "Monotonic lease identifier bound to a REQ connection."
-);
-id_type!(
-    WatcherId,
-    "Monotonic watcher identifier bound to a WATCH connection."
-);
-id_type!(
-    OpId,
-    "Monotonic identifier for an asynchronous stateful effect."
-);
+id_type!(ConnId);
+id_type!(TaskId);
+id_type!(LeaseId);
+id_type!(WatcherId);
+id_type!(OpId);
 
-/// The kernel-verified uid of a connection's peer (`SO_PEERCRED`), read once at the socket edge
-/// (ADR 0002 §3). Never a value a client reports.
+impl ConnId {
+    pub const UNISSUED: ConnId = ConnId(0);
+}
+
+// Constraint: only the kernel's `SO_PEERCRED` uid is trustworthy; a client can report any uid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct UserId(pub u32);
 
-/// Logical run identifier: the `WANT`'s group, else a run of the task's own, scoped by the user
-/// who asked, so two users who pick the same group don't share a run (ADR 0002 §3).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(from = "RunIdRepr")]
 pub struct RunId {
@@ -53,7 +36,6 @@ pub struct RunId {
 }
 
 impl RunId {
-    /// The run of a task with this `WANT` group (empty: none) from `user`.
     pub fn for_task(user: Option<UserId>, group: &str, task: TaskId) -> Self {
         let group = if group.is_empty() {
             format!("task-{}", task.0)
@@ -64,9 +46,8 @@ impl RunId {
     }
 }
 
-/// A trace from before runs were scoped by user names a run by its group alone.
-// shortcut: only an input log's first segment (a server_start header, which has no version gate)
-// needs this; remove it once no retained inputs predate scoped runs (inputs are kept 14 days).
+// Constraint: input logs on disk from before runs were scoped by user name a run by its group
+// alone, and the first segment's `server_start` header has no version gate; inputs are kept 14 days.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RunIdRepr {
@@ -87,14 +68,12 @@ impl From<RunIdRepr> for RunId {
     }
 }
 
-/// Process identity resistant to PID reuse: `(pid, start_time_ticks)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ProcKey {
     pub pid: i32,
     pub start_time: u64,
 }
 
-/// An active owner of pool capacity in the token-ownership tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OwnerId {
@@ -102,7 +81,6 @@ pub enum OwnerId {
     Lease(LeaseId),
 }
 
-/// An entry in the unified priority queue (either a waiting task or a waiting top-level lease).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueId {
@@ -119,7 +97,6 @@ impl From<QueueId> for OwnerId {
     }
 }
 
-/// Scheduling policy chosen by `--sched`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SchedMode {
@@ -138,7 +115,6 @@ impl SchedMode {
     }
 }
 
-/// Where `nicely serve` got its command-line arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServeArgsSource {
@@ -169,7 +145,6 @@ impl ServeArgsSource {
     }
 }
 
-/// Priority class name and weight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PriorityClass {
@@ -196,7 +171,6 @@ impl PriorityClass {
         }
     }
 
-    /// Lower rank goes first (0 = interactive, 1 = gate, 2 = background).
     pub fn rank(self) -> u8 {
         match self {
             Self::Interactive => 0,
@@ -205,7 +179,6 @@ impl PriorityClass {
         }
     }
 
-    /// Water-filling weight for leases (matching v0.5.0: interactive 4, gate 2, background 1).
     pub fn weight(self) -> u32 {
         match self {
             Self::Interactive => 4,
@@ -215,7 +188,6 @@ impl PriorityClass {
     }
 }
 
-/// Why the feedback pool controller chose its current target (#45-14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PoolReason {
@@ -236,7 +208,6 @@ impl PoolReason {
     }
 }
 
-/// How an EASY / group backfill was admitted behind a reserved head (#45).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackfillKind {
@@ -255,24 +226,17 @@ impl BackfillKind {
     }
 }
 
-/// Default memory budget fraction (`3/4`, rounded down) applied to host RAM (minus any active
-/// Docker VM while a container task is booked) and to Docker VM total RAM.
 pub const DEFAULT_MEM_BUDGET_NUM: usize = 3;
 pub const DEFAULT_MEM_BUDGET_DEN: usize = 4;
 
-/// Applies the default memory budget fraction (`3/4`, rounded down) to `mem_mb`.
 pub const fn default_mem_fraction_mb(mem_mb: usize) -> usize {
     mem_mb.saturating_mul(DEFAULT_MEM_BUDGET_NUM) / DEFAULT_MEM_BUDGET_DEN
 }
 
-/// Container memory budget (MB) derived from the VM's total RAM (`3/4`); dockerd, the VM kernel
-/// and page cache need the rest.
 pub fn container_budget_from_vm_mb(vm_mem_mb: usize) -> usize {
     default_mem_fraction_mb(vm_mem_mb)
 }
 
-/// Default `--mem-budget` (MB): 3/4 of `min(physical RAM, ceiling memory.max)` on every OS.
-/// An explicit `--mem-budget` always wins.
 pub fn default_mem_budget_mb(
     phys_mb: usize,
     ceiling_limit_mb: Option<usize>,
@@ -284,14 +248,12 @@ pub fn default_mem_budget_mb(
     })
 }
 
-/// Default seconds an oversize task lets other work run before draining the machine to run alone.
 pub const DEFAULT_ALONE_GRACE_S: u64 = 600;
 
 pub const fn default_alone_grace_s() -> u64 {
     DEFAULT_ALONE_GRACE_S
 }
 
-/// Which budget(s) an oversize task exceeds at its lowest width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OversizeKind {
@@ -312,9 +274,6 @@ pub enum OversizeKind {
 }
 
 impl OversizeKind {
-    /// Shared text naming what the job asked for at its lowest width, the machine's budget, and
-    /// that it runs alone. Used identically by the wrapper's grant-time warning and the server's
-    /// status/wait reason.
     pub fn summary(self) -> String {
         match self {
             Self::HostMem {
@@ -348,7 +307,6 @@ impl OversizeKind {
     }
 }
 
-/// Why a waiting task is blocked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockReason {
@@ -359,7 +317,6 @@ pub enum BlockReason {
     Reservation,
     Backstop,
     Priority,
-    /// Its `--share` already runs as many members as it allows.
     Share,
     Unknown,
 }
@@ -380,7 +337,6 @@ impl BlockReason {
     }
 }
 
-/// Engine configuration frozen at server start (recorded in `ServerStartHeader` and `server_start`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EngineConfig {
     pub version: String,
@@ -395,45 +351,29 @@ pub struct EngineConfig {
     pub queue_aware_growth: bool,
     pub baseline: f64,
     pub mem_budget_mb: usize,
-    /// Physical host RAM (MB) when known at server start; used with the default budget fraction to
-    /// compute `floor(3/4 * (physical - vm_mem_mb))` while a macOS container-memory task is booked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_phys_mb: Option<usize>,
-    /// True when `--mem-budget` was passed explicitly (stays fixed even when a macOS container
-    /// task is booked against a Docker VM).
     #[serde(default)]
     pub mem_budget_explicit: bool,
     #[serde(default)]
     pub initial_mem_avail_mb: usize,
-    /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_cgroup: Option<String>,
-    /// Initial `memory.max` (MB) of `mem_ceiling_cgroup` at server start (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
-    /// True when the runtime can lazily probe a container VM (`docker info`) on the first
-    /// `--container-mem` task (macOS, or debug builds with `NICELY_TEST_DOCKER`).
     #[serde(default)]
     pub container_vm_probe_enabled: bool,
-    /// Initial macOS container VM RAM (MB) when already known at start (`None` in normal lazy mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
     pub idle_exit_s: u64,
-    /// Seconds an oversize task lets other work run before draining the machine to run alone.
     #[serde(default = "default_alone_grace_s")]
     pub alone_grace_s: u64,
-    /// `--refuse-oversize-vm`: refuse a task whose container memory at its minimum width exceeds
-    /// the Docker VM budget, instead of letting it wait to run alone.
     #[serde(default)]
     pub refuse_oversize_vm: bool,
-    /// A supervisor owns this server: it never idle-exits and refuses `SHUTDOWN_IF_IDLE`.
     #[serde(default)]
     pub supervised: bool,
-    /// Error from binding `--status-http` when an unsupervised server kept governing without HTTP
-    /// status (absent when `--status-http` wasn't requested or bound cleanly).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_http_error: Option<String>,
-    /// Where `nicely serve` got its command-line arguments (absent in older traces).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args_source: Option<ServeArgsSource>,
     pub governed_share_floor: usize,
@@ -441,20 +381,14 @@ pub struct EngineConfig {
     pub grow_dwell: u32,
     pub band: usize,
     pub ema_alpha: f64,
-    /// Standing bookings from `nicely serve --share`, already taken off `mem_budget_mb`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<ShareConfig>,
 }
 
-/// One standing booking for work nicely can't measure per task, such as the builds Docker's
-/// embedded BuildKit runs in its own cgroup (`--share NAME:MEM:MAX`, ADR 0005). Its memory comes
-/// off the host budget once, whether or not a member runs, and at most `max_running` tasks that
-/// join it with `--share NAME` run at once.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareConfig {
     pub name: String,
     pub mem_mb: usize,
-    /// How many of its members may hold a grant at once.
     pub max_running: usize,
 }
 
@@ -487,7 +421,6 @@ impl EngineConfig {
             args_source: None,
             governed_share_floor: (cpus_nominal / 2).max(1),
             shrink_dwell: 5,
-            // 15, not 5: 5 cost Orchestra 6% more wait in replay (four-host table in the PR #148 body).
             grow_dwell: 15,
             band: 2,
             ema_alpha: 0.095,
@@ -495,8 +428,6 @@ impl EngineConfig {
         }
     }
 
-    /// Takes `shares` off the memory budget once. Refuses a name given twice, and shares that would
-    /// leave no budget for anything else.
     pub fn book_shares(&mut self, shares: Vec<ShareConfig>) -> Result<(), String> {
         for (i, s) in shares.iter().enumerate() {
             if shares[..i].iter().any(|o| o.name == s.name) {
@@ -517,14 +448,11 @@ impl EngineConfig {
         Ok(())
     }
 
-    /// The share a task asking to join `name` is a member of: none when it names a share this
-    /// server wasn't started with, which makes it an ordinary task.
     pub fn joined_share<'a>(&self, name: Option<&'a str>) -> Option<&'a str> {
         name.filter(|n| self.shares.iter().any(|s| s.name == *n))
     }
 }
 
-/// Startup header used by legacy traces and the historical events converter.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ServerStartHeader {
     pub trace_schema_version: u32,

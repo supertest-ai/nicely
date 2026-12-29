@@ -1,7 +1,3 @@
-//! Layer 4 — Pure Effect, Typed EventRecord, and Snapshot Projections (ADR 0001 §1, §6, §7).
-//!
-//! Consumes `&WorldState`, `&WorldDelta`, `&CommitDelta`, and `&SchedulePlan`, and produces a
-//! canonical `Vec<Effect>`. Replay compares serialized `Vec<Effect>` intents byte for byte.
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
@@ -23,7 +19,6 @@ use snapshot_view::container_status_fields;
 pub use snapshot_view::{build_http_status, build_snapshot};
 pub use task_record::{TaskRecord, build_task_record};
 
-/// Exhaustive set of IO intents executed by the thin runtime handlers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "effect", rename_all = "snake_case")]
 pub enum Effect {
@@ -43,21 +38,17 @@ pub enum Effect {
     StopSlice {
         peer: ProcKey,
     },
-    /// Kill a closed task's slice through the `cgroup.kill` handle kept under `conn`, then answer
-    /// `KillDone` once the slice is empty or gone (ADR 0002 §4).
     KillSlice {
         op: OpId,
         target: OwnerId,
         conn: ConnId,
     },
-    /// Close any kill handle kept under `conn`: the engine refused it.
     DropKillHandle {
         conn: ConnId,
     },
     MakeFifo {
         op: OpId,
         lease: LeaseId,
-        /// The lease's connection, which sent the FIFO's descriptor with its `REQ`.
         conn: ConnId,
         tokens: usize,
     },
@@ -84,8 +75,6 @@ pub enum Effect {
         run_pids: Vec<RunId>,
         #[serde(default)]
         sample_daemon_mem: bool,
-        /// Each task's validated slice directory, read instead of one built from a uid (ADR 0002
-        /// §6).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         task_cgroups: Vec<(OwnerId, String)>,
     },
@@ -117,8 +106,6 @@ pub enum Effect {
     },
 }
 
-/// Strongly typed records written to monthly `events-YYYY-MM.jsonl`.
-/// Every `#45` field is always present (explicitly `null` when unknown), enforced by the compiler.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventRecord {
@@ -127,7 +114,6 @@ pub enum EventRecord {
     RunFinish(RunFinishRecord),
     Sample(SampleRecord),
     Task(Box<TaskRecord>),
-    /// Normalized nested task record: always serializes with `"kind": "task"` and `"parent"`!
     #[serde(untagged)]
     NestedTask(NestedTaskLine),
 }
@@ -216,14 +202,10 @@ pub struct ServerStartRecord {
     pub feedback: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_aware_growth: Option<bool>,
-    /// `Some(true)` for `nicely serve --supervised`, which never idle-exits whatever `idle_exit_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervised: Option<bool>,
-    /// Error from binding `--status-http` when an unsupervised server kept governing without HTTP
-    /// status (absent when `--status-http` wasn't requested or bound cleanly).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_http_error: Option<String>,
-    /// Where `nicely serve` got its arguments (`config`, `env_fallback`, `built_in`, `explicit_argv`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args_source: Option<String>,
     #[serde(default)]
@@ -236,13 +218,10 @@ pub struct ServerStartRecord {
     pub mem_phys_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_budget_explicit: Option<bool>,
-    /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_cgroup: Option<String>,
-    /// `memory.max` (MB) of `mem_ceiling_cgroup` at server start (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
-    /// Container VM memory budget (MB), reserved (MB), and VM RAM (MB) at start (omitted when off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_budget_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,8 +253,6 @@ pub struct RunStartRecord {
     pub t: u64,
     #[serde(default)]
     pub group: String,
-    /// The kernel-verified uid of the run's user. Stays on this host: never in `/v1/status`
-    /// (ADR 0002 §7, §10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<UserId>,
     #[serde(default)]
@@ -291,8 +268,6 @@ pub struct RunFinishRecord {
     pub t: u64,
     #[serde(default)]
     pub group: String,
-    /// The kernel-verified uid of the run's user. Stays on this host: never in `/v1/status`
-    /// (ADR 0002 §7, §10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<UserId>,
     #[serde(default)]
@@ -336,18 +311,12 @@ pub struct SampleRecord {
     pub cores_yielding: f64,
     #[serde(default)]
     pub cores_competing_ema: f64,
-    /// Cores that active `--unmeasured` bookings subtracted from `cores_outside` before it fed
-    /// the feedback controller (#164). Telemetry only; absent from older servers' logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unmeasured_credit: Option<f64>,
-    /// When `nicely retire --when-idle` asked the server to leave at its first idle moment (Unix
-    /// ms). Present only while a retire is pending; absent from older servers' logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retire_requested_ms: Option<u64>,
     #[serde(default)]
     pub mem_budget_mb: usize,
-    /// Unadjusted base host memory budget (`config.mem_budget_mb`), emitted only when a container
-    /// VM is present so logs that begin with a `sample` record can reconstruct the base budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_budget_base_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -358,18 +327,10 @@ pub struct SampleRecord {
     pub mem_reserved_mb: usize,
     #[serde(default)]
     pub mem_avail_mb: usize,
-    /// Measured governed in-slice memory in use (MB); recognised on deserialization by `nicely report`
-    /// and not yet emitted by `nicely serve`. Local only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ours_mb: Option<u64>,
-    /// Measured container daemon (e.g. `docker.service`) memory in use (MB); recognised on
-    /// deserialization by `nicely report` and not yet emitted by `nicely serve`. Local only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_mem_mb: Option<u64>,
-    /// Sum of running tasks' non-reclaimable Linux cgroup slice memory (MB, from `memory.stat`): 0
-    /// when idle on a host that delegates the memory controller; omitted on macOS, without
-    /// delegation, or while any running task has no slice reading (e.g. `NICELY_CGROUP=0`).
-    /// Telemetry only; stays local.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ours_nonreclaimable_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -378,19 +339,12 @@ pub struct SampleRecord {
     pub container_reserved_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
-    /// Non-reclaimable anonymous memory (MB, from `memory.stat` `anon`) summed across the
-    /// configured or default Linux daemon cgroups (absent on macOS or when unreadable). Local only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_anon_mb: Option<u64>,
-    /// Current host swap space used (bytes), omitted when unavailable. Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_used_bytes: Option<u64>,
-    /// Host swap-in rate over the last sample interval (bytes/s); omitted on startup, counter
-    /// reset, non-positive elapsed time, or unavailable counters. Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_in_bytes_per_sec: Option<f64>,
-    /// Host swap-out rate over the last sample interval (bytes/s); omitted under the same rules
-    /// as `swap_in_bytes_per_sec`. Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_out_bytes_per_sec: Option<f64>,
     #[serde(default)]
@@ -405,14 +359,10 @@ pub struct SampleRecord {
     pub running: usize,
     #[serde(default)]
     pub queued: usize,
-    /// The `nicely run` leases holding tokens at this sample, each with its token count and booked
-    /// memory. Successive samples record how each lease's tokens and memory changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leases: Vec<crate::snapshot::LeaseView>,
 }
 
-/// Nested task record normalized at Layer 4: server-owned `t` and `kind: "task"`, preserving
-/// legacy fields while filling every missing `#45` key with explicit `null` (#45-11).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NestedTaskLine {
     pub t: u64,
@@ -421,7 +371,6 @@ pub struct NestedTaskLine {
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Canonical `#45` keys ensured present (with `null` if omitted by an older wrapper).
 const NESTED_NULL_FILL_KEYS: &[&str] = &[
     "arrival_ms",
     "start_ms",
@@ -451,8 +400,6 @@ const NESTED_NULL_FILL_KEYS: &[&str] = &[
 
 pub fn normalize_nested_record(t_ms: u64, user: Option<UserId>, raw: RawNested) -> NestedTaskLine {
     let mut fields = raw.fields;
-    // Server always owns `t` and `kind: "task"` (tests/lifecycle.rs:360), and `uid`: the
-    // reporting connection's, from the kernel.
     fields.remove("t");
     fields.remove("kind");
     fields.remove("uid");
@@ -559,7 +506,6 @@ fn enc_wait(s: &str) -> String {
     out
 }
 
-/// Formats the plain-text `STATUS` response matching v0.5.0.
 pub fn format_status_text(w: &WorldState) -> String {
     let free_cpus = w.free_mc() / 1000;
     let granted_leases: usize = w
@@ -606,7 +552,6 @@ pub fn format_status_text(w: &WorldState) -> String {
     )
 }
 
-/// Layer 4 projection: converts committed transitions and deltas into canonical `Vec<Effect>`.
 pub fn project_effects(
     w: &mut WorldState,
     sessions: &SessionState,
@@ -616,7 +561,6 @@ pub fn project_effects(
 ) -> Vec<Effect> {
     let mut effects = Vec::new();
 
-    // 0. Emit `server_start` record once (#45-15).
     if !w.emitted_server_start {
         w.emitted_server_start = true;
         let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
@@ -671,7 +615,6 @@ pub fn project_effects(
         });
     }
 
-    // 1. Protocol errors.
     for (conn, message) in &delta.protocol_errors {
         effects.push(Effect::Send {
             conn: *conn,
@@ -685,7 +628,6 @@ pub fn project_effects(
         effects.push(Effect::Close { conn });
     }
 
-    // 2. Immediate teardown/cancellation effects from Layer 2.
     if let Some(op) = delta.probe_container_vm {
         effects.push(Effect::ProbeContainerVm { op });
     }
@@ -745,7 +687,6 @@ pub fn project_effects(
         });
     }
 
-    // 2b. Task arrival ("want") and OOM ("oom") debug + watch events.
     for &tid in &delta.arrived_tasks {
         if let Some(t) = w.tasks.get(&tid) {
             let group = if t.want.group.is_empty() {
@@ -780,7 +721,6 @@ pub fn project_effects(
         let (run, task) = w
             .tasks
             .get(&tid)
-            // The wrapper can report OOM and disconnect in the same batch.
             .or_else(|| delta.sealed_tasks.iter().find(|t| t.id == tid))
             .map(|t| (t.want.run.clone(), t.want.task.clone()))
             .unwrap_or_default();
@@ -801,7 +741,6 @@ pub fn project_effects(
         effects.push(Effect::Publish { line: watch_line });
     }
 
-    // 2c. Refusals committed by Layer 3b.
     for (conn, message, t) in &commit.refused {
         effects.push(Effect::Send {
             conn: *conn,
@@ -815,7 +754,6 @@ pub fn project_effects(
         }));
     }
 
-    // 3. Committed Layer 3 effects (canonical order: task grants -> make fifos -> takes -> puts).
     for gt in &commit.granted_tasks {
         effects.push(Effect::Send {
             conn: gt.conn,
@@ -867,9 +805,7 @@ pub fn project_effects(
         effects.push(Effect::Publish { line: watch_line });
     }
     for &(op, lease, tokens) in &commit.make_fifos {
-        // A lease just admitted is always known. Were it not, `ConnId(0)` names no connection
-        // (ids start at 1): the handler finds no descriptor and fails the op into its rollback.
-        let conn = w.leases.get(&lease).map_or(ConnId(0), |l| l.conn);
+        let conn = w.leases.get(&lease).map_or(ConnId::UNISSUED, |l| l.conn);
         effects.push(Effect::MakeFifo {
             op,
             lease,
@@ -884,7 +820,6 @@ pub fn project_effects(
         effects.push(Effect::PutTokens { op, lease, n });
     }
 
-    // 4. Records (runs started/finished, nested records, sealed tasks, pool resize debug log).
     for r in &delta.started_runs {
         effects.push(Effect::Record {
             record: Box::new(EventRecord::RunStart(RunStartRecord {
@@ -967,7 +902,6 @@ pub fn project_effects(
         effects.push(Effect::Publish { line: watch_line });
     }
 
-    // 5. Status & new watchers (snapshot-first ordering preserved!).
     for &conn in &delta.status_requests {
         effects.push(Effect::Send {
             conn,
@@ -988,7 +922,6 @@ pub fn project_effects(
         }
     }
 
-    // 6. Periodic 10 s sample record (on accepted sample).
     if delta.accepted_sample {
         let due = w
             .last_sample_record_wall_ms
@@ -1001,8 +934,6 @@ pub fn project_effects(
         }
     }
 
-    // 7. 1 s Tick duties: request machine sample, publish snapshot & WAIT lines, debug state line,
-    //    and check idle-exit timeout.
     if delta.tick_received {
         if w.last_sample_op.is_none() {
             let roots = w.sample_roots();
@@ -1065,7 +996,6 @@ pub fn project_effects(
             }
         }
 
-        // Preserve `NICELY_LOG` periodic state line with `t` (tests/lifecycle.rs:201).
         let state_ev = serde_json::json!({
             "t": w.now_wall_ms,
             "ev": "state",
@@ -1078,7 +1008,6 @@ pub fn project_effects(
             line: state_ev.to_string(),
         });
 
-        // Idle exit check (exempts WATCHers and SHUTDOWN_IF_IDLE requesters!).
         if w.lifecycle == ServerLifecycle::Running
             && w.is_idle()
             && sessions.non_exempt_count() == 0
@@ -1104,7 +1033,6 @@ pub fn project_effects(
         }
     }
 
-    // 8-9. Leave requests, a pending retire, and draining.
     leave::leave_effects(w, sessions, delta, &mut effects);
 
     effects
@@ -1257,7 +1185,6 @@ mod tests {
             orig_arrival_ms: None,
         };
 
-        // Two running tasks (one with explicit thread, one inheriting from RunState).
         w.tasks.insert(
             TaskId(1),
             make_task(
@@ -1280,7 +1207,6 @@ mod tests {
                 2_000,
             ),
         );
-        // Two queued tasks (oldest waited 4.5s, second waited 1.5s, duplicate thread:zeta).
         w.tasks.insert(
             TaskId(3),
             make_task(3, "g3", Some("thread:alpha"), 5_500, None, 0),
@@ -1321,7 +1247,6 @@ mod tests {
         use crate::engine::wire::{MachineSample, WireKind, WirePacket};
         use crate::engine::{self, EngineState};
 
-        // Without a ceiling, all three JSON surfaces omit ceiling fields.
         let mut plain = EngineState::new(EngineConfig::new(8, 16_000), 1_700_000_000_000);
         let effs = engine::step(
             &mut plain,
@@ -1357,7 +1282,6 @@ mod tests {
         assert!(http_json.get("mem_ceiling_cgroup").is_none(), "{http_json}");
         assert!(http_json.get("mem_ceiling_mb").is_none(), "{http_json}");
 
-        // With a ceiling at start: reported in server_start, snapshot, and HTTP status.
         let mut cfg = EngineConfig::new(8, 18_432);
         cfg.initial_mem_avail_mb = 12_000;
         cfg.mem_ceiling_cgroup = Some("/user.slice/user-900.slice".into());
@@ -1407,7 +1331,6 @@ mod tests {
         assert_eq!(http.mem_ceiling_mb, Some(24_576));
         assert_eq!(http.mem_avail_mb, 12_000);
 
-        // Runtime change in ceiling memory.max updates live status and free_mem_mb.
         let sample_op = effs
             .iter()
             .find_map(|e| match e {
@@ -1462,7 +1385,6 @@ mod tests {
         );
         assert_eq!(http.mem_ceiling_mb, Some(16_384));
 
-        // If memory.max is lifted to `max` at runtime, ceiling fields are omitted in status JSON.
         let effs = engine::step(
             &mut state,
             &WirePacket {
@@ -1527,7 +1449,6 @@ mod tests {
         use crate::engine::wire::{MachineSample, WireKind, WirePacket};
         use crate::engine::{self, EngineState};
 
-        // Off: container_* fields omitted everywhere.
         let mut plain = EngineState::new(EngineConfig::new(8, 16_000), 1_700_000_000_000);
         let effs = engine::step(
             &mut plain,
@@ -1575,7 +1496,6 @@ mod tests {
         }
         assert!(!format_status_text(&plain.world).contains("container_"));
 
-        // On: 8192 MB VM -> 6144 MB container budget.
         let mut cfg = EngineConfig::new(8, 16_000);
         cfg.container_vm_mem_mb = Some(8_192);
         let mut state = EngineState::new(cfg, 1_700_000_000_000);
@@ -1623,7 +1543,6 @@ mod tests {
         assert!(text.contains("container_reserved_mb=0"), "{text}");
         assert!(text.contains("container_vm_mem_mb=8192"), "{text}");
 
-        // Sample disables container VM (Docker stopped) -> fields omitted again.
         let op = effs
             .iter()
             .find_map(|e| match e {
@@ -1701,7 +1620,6 @@ mod tests {
             Some("0123456789abcdef")
         );
 
-        // The full malformed-string matrix is in engine::wire; here one bad string and a non-string.
         for bad in [serde_json::json!("bad id"), serde_json::json!(12345)] {
             let norm = normalize_nested_record(
                 1_700_000_000_000,
@@ -1749,7 +1667,6 @@ mod tests {
             )
         };
 
-        // Admit an 8-CPU task at t=0.
         step(
             &mut state,
             0,
@@ -1800,7 +1717,6 @@ mod tests {
             },
         );
 
-        // Before any sample, all new optional fields are absent and omitted from JSON.
         let before = build_snapshot(&state.world, &SchedulePlan::default());
         assert_eq!(before.cores_busy_peak, None);
         assert_eq!(before.running.len(), 1);
@@ -1817,7 +1733,6 @@ mod tests {
             );
         }
 
-        // Sample 1 at t=1s: burst of 8.4 cores, 1500 MB RSS, host busy 9.2 cores.
         let tick1 = step(&mut state, 1_000, WireKind::Tick);
         let op1 = tick1
             .iter()
@@ -1867,7 +1782,6 @@ mod tests {
         assert_eq!(s1.running[0].current_mb, Some(1_500));
         assert_eq!(s1.running[0].peak_mb, 1_500);
 
-        // Sample 2 at t=2s: idle waiting on network (0.3 cores), RSS dropped to 420 MB, host busy 1.1.
         let tick2 = step(&mut state, 2_000, WireKind::Tick);
         let op2 = tick2
             .iter()
@@ -1917,7 +1831,6 @@ mod tests {
         assert_eq!(tv.cores_peak, Some(8.4));
         assert_eq!(tv.current_mb, Some(420));
         assert_eq!(tv.peak_mb, 1_500);
-        // Mean is (8400 + 300) / 2000 = 4.35, strictly between now and peak.
         let mean = tv.cores.expect("mean cores present");
         assert!(
             mean > tv.cores_now.unwrap() && mean < tv.cores_peak.unwrap(),
@@ -2010,8 +1923,6 @@ mod tests {
         open_task(&mut state, &mut step, 1, 0, "docker:build", true);
         open_task(&mut state, &mut step, 2, 0, "api:test", false);
 
-        // Before daemon memory is observed, unmeasured task still carries unmeasured=true
-        // and omits daemon fields; measured task omits unmeasured too.
         let s0 = build_snapshot(&state.world, &SchedulePlan::default());
         let unm0 = s0
             .running
@@ -2025,7 +1936,6 @@ mod tests {
         assert_eq!(unm0.daemon_shared, None);
         assert_eq!(reg0.unmeasured, None);
 
-        // Sample 1: daemon baseline 200 MB.
         let do_sample = |s: &mut EngineState,
                          step: &mut dyn FnMut(&mut EngineState, u64, WireKind) -> Vec<Effect>,
                          mono_ms: u64,
@@ -2084,7 +1994,7 @@ mod tests {
         };
 
         do_sample(&mut state, &mut step, 1_000, Some(200));
-        do_sample(&mut state, &mut step, 2_000, Some(550)); // +350 MB delta, lone unmeasured task
+        do_sample(&mut state, &mut step, 2_000, Some(550));
         let s2 = build_snapshot(&state.world, &SchedulePlan::default());
         let unm2 = s2
             .running
@@ -2099,7 +2009,6 @@ mod tests {
         assert_eq!(reg2.daemon_current_mb, None);
         assert_eq!(reg2.daemon_shared, None);
 
-        // Second --unmeasured task joins; daemon drops to 380 MB (+180 MB for task 1), shared=2.
         open_task(&mut state, &mut step, 3, 2_500, "docker:push", true);
         do_sample(&mut state, &mut step, 3_000, Some(380));
         let s3 = build_snapshot(&state.world, &SchedulePlan::default());
@@ -2115,8 +2024,6 @@ mod tests {
 
     #[test]
     fn event_record_deserialization_tolerates_legacy_shapes_and_never_swallows_known_kinds() {
-        // Legacy sample missing mem_backstop, pool_target, pool_reason, pool_dwell,
-        // cores_yielding, cores_competing_ema, cpus_granted, running, queued.
         let legacy_sample = r#"{"t":1700000001000,"kind":"sample","cpus_nominal":8,"cpus_pool":8,"mem_budget_mb":7808,"cores_busy":1.5,"cores_ours":1.0,"mem_avail_mb":16000,"load1":0.5,"pressure":"normal"}"#;
         match serde_json::from_str::<EventRecord>(legacy_sample).unwrap() {
             EventRecord::Sample(s) => {
@@ -2128,7 +2035,6 @@ mod tests {
             other => panic!("expected Sample, got {other:?}"),
         }
 
-        // Legacy task shape (as in replay.rs) missing ran, backfill, arrival_ms, wait_by, oom, clean, reclaimed.
         let legacy_task = r#"{"t":1700000005000,"kind":"task","run":"r","task":"a","group":"g1","class":"gate","cpus_min":1,"cpus_max":1,"mem_per_worker_mb":0,"mem_fixed_mb":7000,"width":1,"wait_ms":0,"duration_ms":3000,"start_ms":1700000002000,"est_ms":3000,"cpu_ms":1000,"exit":0,"peak_mb":500}"#;
         match serde_json::from_str::<EventRecord>(legacy_task).unwrap() {
             EventRecord::Task(t) => {
@@ -2141,8 +2047,6 @@ mod tests {
             other => panic!("expected Task, got {other:?}"),
         }
 
-        // Pre-#45 legacy task missing both `ran` and `start_ms` (with t > 0 and duration_ms > 0)
-        // must infer `ran = true`; explicit `ran: false` or absent duration_ms stays `false`.
         let pre45_task = r#"{"t":1700000005000,"kind":"task","run":"r","task":"a","group":"g1","class":"gate","cpus_min":1,"cpus_max":1,"mem_per_worker_mb":0,"mem_fixed_mb":7000,"width":1,"wait_ms":1000,"duration_ms":3000,"est_ms":3000,"cpu_ms":1000,"exit":0,"peak_mb":500}"#;
         match serde_json::from_str::<EventRecord>(pre45_task).unwrap() {
             EventRecord::Task(t) => {
@@ -2163,7 +2067,6 @@ mod tests {
             other => panic!("expected Task, got {other:?}"),
         }
 
-        // Malformed known kinds and unknown kinds must error, never fall back to NestedTask.
         for bad in [
             r#"{"t":1700000001000,"kind":"sample","mem_backstop":"not-a-bool"}"#,
             r#"{"kind":"sample","cpus_nominal":8}"#,
@@ -2177,7 +2080,6 @@ mod tests {
             );
         }
 
-        // Nested task (kind:"task" + non-empty parent) still routes to NestedTask and roundtrips kind:"task".
         let nested =
             r#"{"t":1700000005000,"kind":"task","parent":"outer","task":"inner","peak_mb":null}"#;
         let parsed: EventRecord = serde_json::from_str(nested).unwrap();

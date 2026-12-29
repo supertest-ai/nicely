@@ -1,14 +1,3 @@
-//! Layered pure-step server engine (ADR 0001).
-//!
-//! Layers:
-//! - L0 (`wire`): strongly typed `WirePacket`s parsed once at the OS/socket boundary.
-//! - L1 (`session`): connection role binding and typed `DomainFact` projection.
-//! - L2 (`world`): passive carried world facts (`WorldState`), ownership tree, `PendingOps`, `Ctl`.
-//! - L3 (`schedule`): pure ephemeral `SchedulePlan` projection + atomic commit.
-//! - L4 (`effect`): typed `Effect`s, `EventRecord` structs, and `Snapshot` projection.
-//!
-//! No IO, OS calls, or clocks are permitted anywhere in `src/engine/` (enforced by unit test).
-
 pub mod effect;
 #[cfg(test)]
 mod proptests;
@@ -26,8 +15,6 @@ use crate::engine::types::{EngineConfig, ServerStartHeader};
 use crate::engine::wire::WirePacket;
 use crate::engine::world::{ServerLifecycle, WorldDelta, WorldState};
 
-/// Complete deterministic engine state (Layer 1 session table + Layer 2 world facts).
-/// Derived scheduling state (Layer 3 `SchedulePlan`) is NEVER carried here.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EngineState {
     pub sessions: SessionState,
@@ -47,15 +34,11 @@ impl EngineState {
     }
 }
 
-/// Steps one single `WirePacket` through Layers 0 -> 1 -> 2 -> 3 -> 3b -> 4.
 #[cfg(test)]
 pub fn step(state: &mut EngineState, pkt: &WirePacket) -> Vec<Effect> {
     step_batch(state, std::slice::from_ref(pkt))
 }
 
-/// Steps a batch of `WirePacket`s sharing one `batch_id`:
-/// all packets fold passively through Observation (Layers 0–2), then Action (Layer 3),
-/// Commit (Layer 3b), and Outputs (Layer 4) run once.
 pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> {
     if batch.is_empty() || state.world.lifecycle == ServerLifecycle::Exited {
         return Vec::new();
@@ -65,7 +48,6 @@ pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> 
     let protocol = state.world.config.protocol;
     let pid = state.world.config.pid;
 
-    // Observation (Layers 0 -> 1 -> 2): passive fold, never emits control decisions.
     let mut had_live_fact = false;
     for pkt in batch {
         state.world.now_mono_ms = state.world.now_mono_ms.max(pkt.mono_ms);
@@ -99,8 +81,6 @@ pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> 
         }
     }
 
-    // If every packet in the batch targeted a dead/unknown entity or OpId, emit only mandatory
-    // orphan FIFO cleanups (if any) and do not mutate scheduling state or emit unrelated effects.
     if !had_live_fact {
         let mut cleanup = Vec::new();
         for &(op, lease) in &delta.immediate_remove_fifos {
@@ -109,18 +89,13 @@ pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> 
         return cleanup;
     }
 
-    // Action (Layer 3): pure ephemeral projection from immutable `&WorldState`.
     let plan = schedule::project_schedule(&state.world, &delta);
 
-    // Commit (Layer 3b): synchronously commit pending claims, OpIds, past_head, grant context.
     let commit = schedule::commit_plan(&mut state.world, &plan);
 
-    // Outputs (Layer 4): project canonical `Vec<Effect>`.
     effect::project_effects(&mut state.world, &state.sessions, &delta, &plan, &commit)
 }
 
-/// Deterministic replay: rebuilds `EngineState` from `header`, groups consecutive packets by
-/// `batch_id`, and returns the canonical `Vec<Effect>` emitted for each batch.
 #[cfg(test)]
 pub fn replay(
     header: &ServerStartHeader,

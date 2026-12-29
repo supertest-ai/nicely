@@ -1,7 +1,3 @@
-//! Layer 2 — World Model (carried facts).
-//! The ONLY mutable domain state carried across steps. Holds tasks, leases, the token-ownership
-//! tree, pending async operations (`OpId`), `Ctl`, latest machine facts, `wait_by`, `past_head`,
-//! and grant contexts. Never stores derived scheduling decisions (`head`, `reservation`, `spares`).
 mod fifo;
 mod leases;
 mod leave;
@@ -21,27 +17,18 @@ use crate::engine::types::{
 use crate::engine::wire::{LeaveOutcome, MachineSample, RawNested, WantFrame};
 use crate::pool::{CapReason, ChargeRule, DecideInput, Grant, ceil50};
 
-/// Oldest original arrival a re-asked WANT's `arrived_ms=` may claim, before this server's start.
 pub const REQUEUE_MAX_AGE_MS: u64 = 24 * 3_600_000;
 
-/// Non-yielding busy fraction of `cpus_nominal` at or above which competing load feeds `Ctl`.
-/// Must stay below `1.0` so macOS (which lacks CPU PSI) still triggers CPU feedback.
+// Constraint: macOS has no CPU PSI, so only this fraction, which must stay below 1.0, triggers CPU
+// feedback there.
 pub(crate) const FEEDBACK_BUSY_FRACTION: f64 = 0.75;
-/// Linux CPU PSI `some avg10` percentage at or above which competing load feeds `Ctl` even below
-/// `FEEDBACK_BUSY_FRACTION`.
 pub(crate) const FEEDBACK_PSI_CPU_PCT: f64 = 10.0;
-/// Minimum task runtime (ms) before live `V1Peak` `charge_mc` is allowed to decay below grant/peak.
 pub(crate) const CHARGE_DECAY_WARMUP_MS: u64 = 30_000;
-/// Trailing window (ms) over which `V1Peak` live CPU samples are retained for charge decay.
 pub(crate) const CHARGE_DECAY_WINDOW_MS: u64 = 30_000;
-/// Headroom multiplier numerator applied to the rolling peak (`5/4 = 1.25×`).
 pub(crate) const CHARGE_DECAY_HEADROOM_NUM: u64 = 5;
-/// Headroom multiplier denominator applied to the rolling peak (`5/4 = 1.25×`).
 pub(crate) const CHARGE_DECAY_HEADROOM_DEN: u64 = 4;
-/// Minimum millicores a decayed `V1Peak` task retains (capped at its grant width).
 pub(crate) const CHARGE_DECAY_FLOOR_MC: u64 = 250;
 
-/// Pool-size feedback controller fed one competing-load sample per accepted interval.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ctl {
     pub nominal: usize,
@@ -85,11 +72,9 @@ impl Ctl {
             .clamp(self.floor as f64, self.nominal as f64) as usize
     }
 
-    /// Classifies why the controller wants its target relative to `pool` (#45-14).
     pub fn classify_reason(&self, pool: usize) -> PoolReason {
         let raw = (self.nominal as f64 - self.ambient).round();
         let t = self.target();
-        // A binding floor says `floor` even when the floor equals nominal (e.g. 1 CPU, 1 competing).
         if raw <= self.floor as f64 && self.ambient > 0.0 {
             if t != pool && self.dir == 0 {
                 return PoolReason::BandHold;
@@ -108,7 +93,6 @@ impl Ctl {
         PoolReason::CompetingShare
     }
 
-    /// Feeds one competing-load measurement and returns a new pool size once dwell completes.
     pub fn step(&mut self, competing: f64, pool: usize) -> Option<usize> {
         self.recent.push_back((competing - self.baseline).max(0.0));
         if self.recent.len() > 5 {
@@ -147,7 +131,6 @@ impl Ctl {
     }
 }
 
-/// Pure monotonic-ms wait-time accounting per blocking reason.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitSplitMs {
     pub by: BTreeMap<BlockReason, u64>,
@@ -175,7 +158,6 @@ impl WaitSplitMs {
     }
 }
 
-/// Immutable admission decision snapshot persisted at grant commit time for `#45` records.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GrantContext {
     pub decision: DecideInput,
@@ -192,34 +174,24 @@ pub struct GrantContext {
     pub pred_knee: Option<usize>,
 }
 
-/// Carried state for a task connection.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskState {
     pub id: TaskId,
     pub conn: ConnId,
     pub seq: u64,
     pub peer: Option<ProcKey>,
-    /// The connection's kernel-verified uid. The scheduler ignores it for now (ADR 0002 §11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<UserId>,
     pub want: WantFrame,
     pub arrival_mono_ms: u64,
     pub arrival_wall_ms: u64,
-    /// Original arrival (epoch ms) honoured from a re-asked WANT's `arrived_ms=`: the task first
-    /// queued on a server this one replaced. Orders the queue and anchors the `task` record's
-    /// `arrival_ms` and `wait_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orig_arrival_ms: Option<u64>,
     pub grant: Option<Grant>,
-    /// Container memory (MB) booked on the host alongside `grant.mem` at grant time (`0` when
-    /// ungranted, undeclared, or clamped to 0 because `grant.mem` filled `mem_budget_mb`).
     #[serde(default)]
     pub cmem_host_mb: usize,
-    /// Container memory (MB) booked against the container VM budget at grant time (`0` when
-    /// ungranted, undeclared, or no container VM budget is active).
     #[serde(default)]
     pub cmem_vm_mb: usize,
-    /// Which budget(s) this task exceeded when admitted via the oversize run-alone rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alone_kind: Option<OversizeKind>,
     pub charge_mc: u64,
@@ -229,7 +201,6 @@ pub struct TaskState {
     pub leader_start_time: Option<u64>,
     pub done: bool,
     pub cancelled: bool,
-    /// Stop signal name when the wrapper terminated a stopped child (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_sig: Option<String>,
     pub exit_rc: Option<i32>,
@@ -238,83 +209,55 @@ pub struct TaskState {
     pub final_cpu_ms: Option<u64>,
     pub final_cpu_credited: bool,
     pub last_sampled_cpu_ms: u64,
-    /// Most recent sample-to-sample CPU rate (millicores) observed for this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cpu_mc: Option<u64>,
-    /// Trailing window of `(mono_ms, cpu_mc)` samples for `V1Peak` live CPU charge decay.
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub recent_cpu_mc: VecDeque<(u64, u64)>,
     pub sampled_rss_mb: u64,
-    /// Most recent sampled RSS / physical footprint (MB) observed for this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_rss_mb: Option<u64>,
-    /// Most recent 1 s sampled non-reclaimable memory (MB) from the task's Linux cgroup slice
-    /// `memory.stat`, when available. Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_nonreclaimable_mb: Option<u64>,
-    /// High-water mark of 1 s sampled non-reclaimable memory (MB) from the task's Linux cgroup
-    /// slice `memory.stat` over this run, when available. Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_nonreclaimable_peak_mb: Option<u64>,
     pub peak_mc_observed: Option<u64>,
     pub reported_peak_mc: Option<u64>,
     #[serde(default)]
     pub reported_throttled_usec: Option<u64>,
-    /// Observed container peak memory (MB) reported by the wrapper (Linux sliced only, or a
-    /// `--docker` task's labelled containers). Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_container_peak_mb: Option<u64>,
-    /// True when the task's containers were measured through rootful Docker's root-level cgroup
-    /// slice (`/sys/fs/cgroup/nicely_<pid>.slice`).
     #[serde(default)]
     pub rootful_twin: bool,
-    /// True when containers placed in rootful Docker's root-level cgroup slice were still running
-    /// after the wrapped command exited (the unprivileged client cannot stop a system slice).
     #[serde(default)]
     pub container_left_running: bool,
-    /// Baseline Linux Docker daemon cgroup memory (MB) when this `--unmeasured` task started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_base_mb: Option<u64>,
-    /// Maximum positive delta (MB) of the Linux Docker daemon cgroup over this `--unmeasured` task's window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_peak_mb: Option<u64>,
-    /// Baseline Linux daemon cgroup `memory.stat` `anon` (MB) when this `--unmeasured` task started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_anon_base_mb: Option<u64>,
-    /// Maximum positive delta (MB) of Linux daemon cgroup `memory.stat` `anon` over this `--unmeasured` task's window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_anon_peak_mb: Option<u64>,
-    /// Maximum number of concurrent running `--unmeasured` tasks seen during this task's window.
     #[serde(default)]
     pub daemon_shared_max: usize,
     pub wait: WaitSplitMs,
     pub last_blocked: Option<(BlockReason, String)>,
-    /// Historical fact: admitted as a spare-using backfill while this queue entry was head.
     pub past_head: Option<QueueId>,
-    /// Nested leases found by process ancestry (env scrubbed of `NICELY_PARENT`) currently
-    /// borrowing slots from this task's width.
     pub legacy_children: BTreeMap<LeaseId, usize>,
-    /// Owner-local FIFO queue for legacy nested leases waiting when task width is fully lent.
     pub local_queue: VecDeque<LeaseId>,
-    /// The task's slice directory, once its `cgroup.kill` handle was validated and kept (ADR 0002
-    /// §4): the runtime holds the descriptor under the task's connection. Sampling reads this
-    /// directory, and closing the connection kills the slice through the handle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kill_cgroup: Option<String>,
 }
 
 impl TaskState {
-    /// The run this task belongs to.
     pub fn run_id(&self) -> RunId {
         RunId::for_task(self.user, &self.want.group, self.id)
     }
 
-    /// True when admitted via the oversize run-alone rule (exclusive machine occupancy).
     pub fn run_alone(&self) -> bool {
         self.alone_kind.is_some()
     }
 
-    /// Anchored wall timestamp for start (`arrival_ms <= start_ms` even across NTP steps).
     pub fn start_wall_ms(&self) -> Option<u64> {
         let st = self.start_mono_ms?;
         Some(
@@ -327,15 +270,11 @@ impl TaskState {
         self.grant.is_some() && !self.done && !self.cancelled
     }
 
-    /// Total host memory currently booked by this task (`grant.mem + cmem_host_mb`, `0` if ungranted).
     pub fn host_reserved_mem_mb(&self) -> usize {
         self.grant
             .map_or(0, |g| g.mem.saturating_add(self.cmem_host_mb))
     }
 
-    /// Conservative upper bound on host memory (MB) this task could release back to OS
-    /// `mem_avail_mb` when it exits (`max(grant.mem, sampled_rss_mb, peak_mb) + cmem_host_mb`,
-    /// `0` if ungranted).
     pub fn releasable_host_mem_mb(&self) -> usize {
         self.grant.map_or(0, |g| {
             let observed = self.sampled_rss_mb.max(self.peak_mb.unwrap_or(0));
@@ -348,10 +287,6 @@ impl TaskState {
         self.legacy_children.values().sum()
     }
 
-    /// Records a live CPU sample and computes the decayed `V1Peak` target millicores once the
-    /// task has run past `CHARGE_DECAY_WARMUP_MS`. Never raises `charge_mc`, never decays below
-    /// `CHARGE_DECAY_FLOOR_MC` or the integer millicores backing lent legacy child slots (capped
-    /// at `max_mc`), and never exceeds `max_mc`.
     fn decay_charge_target_mc(
         &mut self,
         now_mono_ms: u64,
@@ -394,7 +329,6 @@ impl TaskState {
     }
 }
 
-/// Asynchronous stateful operation tracked by `OpId`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PendingOp {
     MakeFifo {
@@ -402,17 +336,13 @@ pub enum PendingOp {
         tokens: usize,
     },
     PutTokens {
-        /// Lease whose FIFO is being written to.
         target: LeaseId,
-        /// Live accounting destination / source (reparented on splice, rebased on root promotion).
         source: TokenSource,
         requested: usize,
         is_initial_setup: bool,
     },
     TakeTokens {
-        /// Physical FIFO endpoint being read from.
         fifo_lease: LeaseId,
-        /// Live accounting destination for returned/routed bytes.
         accounting_owner: LeaseId,
         purpose: TakePurpose,
         max: usize,
@@ -423,12 +353,8 @@ pub enum PendingOp {
     Kill {
         target: OwnerId,
         pgid: i32,
-        // Lease kills retain accounting in the closing lease instead.
         charge_mc: u64,
         mem_mb: usize,
-        /// Conservative releasable host memory (MB) preserved across unclean disconnect so
-        /// `reserved_mem_mb() <= mem_budget_mb` keeps using `mem_mb` while
-        /// `releasable_host_mem_mb()` retains observed RSS / peak above the grant.
         #[serde(default)]
         releasable_mem_mb: usize,
         #[serde(default)]
@@ -445,7 +371,6 @@ pub enum PendingOp {
     },
 }
 
-/// Carried state for a run (group of tasks sharing a `group` key).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunState {
     pub id: RunId,
@@ -453,7 +378,6 @@ pub struct RunState {
     pub class: PriorityClass,
     pub thread: Option<String>,
     pub first_seq: u64,
-    /// Earliest queue arrival key (epoch ms) of the run's tasks; see `WorldState::arrival_ms`.
     #[serde(default)]
     pub first_arrival_ms: u64,
     pub start_wall_ms: u64,
@@ -462,16 +386,13 @@ pub struct RunState {
     pub done_count: usize,
 }
 
-/// Server lifecycle state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerLifecycle {
     Running,
-    /// Socket restore failed after `Leave` or signal received: finish connected work and exit.
     Draining,
     Exited,
 }
 
-/// Immediate actions/observations generated while folding Layer 1 facts into Layer 2.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorldDelta {
     pub protocol_errors: Vec<(ConnId, String)>,
@@ -487,17 +408,12 @@ pub struct WorldDelta {
     pub accepted_sample: bool,
     pub tick_received: bool,
     pub socket_missing: bool,
-    /// `(conn, when_idle)`: `SHUTDOWN_IF_IDLE`, or `RETIRE_WHEN_IDLE` when `when_idle`.
     pub leave_requests: Vec<(ConnId, bool)>,
-    /// A leave found a client arriving: don't try again until another fact.
     pub leave_busy: bool,
     pub immediate_kills: Vec<(OpId, OwnerId, i32, Option<ProcKey>)>,
     pub immediate_slice_stops: Vec<ProcKey>,
-    /// `(op, target, conn)`: kill a closed task's slice through the handle kept under `conn`.
     pub immediate_slice_kills: Vec<(OpId, OwnerId, ConnId)>,
-    /// The reply to each `KILL_HANDLE` frame: kept, else refused and why.
     pub kill_handle_replies: Vec<(ConnId, Result<(), String>)>,
-    /// Connections whose edge-kept kill handle the engine refused, to be closed.
     pub dropped_kill_handles: Vec<ConnId>,
     pub immediate_remove_fifos: Vec<(OpId, LeaseId)>,
     pub immediate_cancel_takers: Vec<LeaseId>,
@@ -510,69 +426,47 @@ pub struct WorldDelta {
     pub oom_events: Vec<(TaskId, usize, usize, usize)>,
 }
 
-/// Layer 2 — the complete carried world model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorldState {
     pub config: EngineConfig,
     pub lifecycle: ServerLifecycle,
     pub now_mono_ms: u64,
     pub now_wall_ms: u64,
-    /// Wall clock (epoch ms) when this server started.
     #[serde(default)]
     pub start_wall_ms: u64,
     pub next_arrival_seq: u64,
     pub next_op_id: u64,
-    /// Current governed pool in CPUs (`pool_mc() == pool_cpus * 1000`).
     pub pool_cpus: usize,
-    /// Involuntary millicore debt (from pool shrinks, burst ratchets, or legacy task-borrow
-    /// upgrades). Excluded from spendable capacity and repaid first.
     pub debt_mc: u64,
-    /// Involuntary container-memory overshoot booked only when a VM budget refresh shrinks below
-    /// already-running tasks; repaid as tasks finish.
     #[serde(default)]
     pub container_mem_debt_mb: usize,
-    /// Involuntary host-memory overshoot booked only when a Docker VM starts or grows and reduces
-    /// the default host memory budget below already-running host tasks; repaid as tasks finish.
     #[serde(default)]
     pub host_mem_debt_mb: usize,
-    /// True once no initial `docker info` probe is pending (always true when container VM probing
-    /// is disabled or a VM size was already configured; becomes true once the lazy probe completes).
     #[serde(default)]
     pub container_vm_probed: bool,
-    /// In-flight initial `ProbeContainerVm` operation triggered by the first `--container-mem` task.
     #[serde(default)]
     pub container_vm_probe_op: Option<OpId>,
     pub ctl: Ctl,
     pub machine: MachineFacts,
     pub tasks: BTreeMap<TaskId, TaskState>,
     pub leases: BTreeMap<LeaseId, LeaseState>,
-    /// Serialized as a list: a JSON map's keys must be strings.
+    // Constraint: serde_json map keys must be strings, and `RunId` is a struct.
     #[serde(with = "runs_as_list")]
     pub runs: BTreeMap<RunId, RunState>,
     pub watchers: BTreeMap<WatcherId, ConnId>,
     pub pending_ops: BTreeMap<OpId, PendingOp>,
     pub last_sample_record_wall_ms: Option<u64>,
     pub last_sample_op: Option<OpId>,
-    /// Host memory (MB) released by exited/killed tasks before the current in-flight
-    /// `SampleMachine` started (or while no sample is in flight). Cleared once the next fresh
-    /// `Sampled` arrives so stale pre-exit `mem_avail_mb` cannot falsely mark a helpable head
-    /// unhelpable between `ConnClosed`/`KillDone` and the next 1 s sample.
     #[serde(default)]
     pub released_before_sample_mb: usize,
-    /// Host memory (MB) released by tasks that exited while a `SampleMachine` was already in
-    /// flight; promoted to `released_before_sample_mb` when that in-flight sample settles so it
-    /// stays accounted for until one sample starts and completes after the exit.
     #[serde(default)]
     pub released_during_sample_mb: usize,
     pub idle_since_mono_ms: Option<u64>,
     pub leave_in_flight: Option<OpId>,
-    /// When `RETIRE_WHEN_IDLE` first asked this server to leave at its first idle moment.
     #[serde(default)]
     pub retire_requested_ms: Option<u64>,
     pub dropped_results: u64,
     pub emitted_server_start: bool,
-    /// True once the one-time warning has been logged when an explicit `--mem-budget` is no larger
-    /// than the discovered Docker VM `MemTotal`.
     #[serde(default)]
     pub explicit_budget_vm_warned: bool,
 }
@@ -625,10 +519,6 @@ impl WorldState {
         }
     }
 
-    /// Arrival time (epoch ms) that orders the queue, with `seq` breaking ties. A task queued
-    /// on a server this one replaced keeps its original arrival, which precedes this server's
-    /// start. Others count from this server's start on the monotonic clock, so a wall-clock step
-    /// never reorders them.
     pub fn arrival_ms(&self, arrival_mono_ms: u64, orig_arrival_ms: Option<u64>) -> u64 {
         orig_arrival_ms.unwrap_or(self.start_wall_ms.saturating_add(arrival_mono_ms))
     }
@@ -666,7 +556,6 @@ impl WorldState {
         })
     }
 
-    /// Total committed root charge across all running tasks and root/closing leases (millicores).
     pub fn total_root_charge_mc(&self) -> u64 {
         let task_mc: u64 = self
             .tasks
@@ -684,19 +573,10 @@ impl WorldState {
             .saturating_add(cancelling_mc)
     }
 
-    /// Signed free millicores in the pool (`pool_mc - total_root_charge_mc`).
-    /// Negative when reserve credit or involuntary debt is outstanding.
     pub fn free_mc(&self) -> i64 {
         self.pool_mc() - self.total_root_charge_mc() as i64
     }
 
-    /// Host memory budget (MB) for a given container-booking state.
-    ///
-    /// An explicit `--mem-budget` stays as declared. Otherwise, when no container-memory task is
-    /// booked on the VM (`container_task_booked == false`), the full default budget applies
-    /// (any live VM RSS lowers `mem_avail`). While at least one container-memory task is booked
-    /// (`cmem_vm > 0`) and a VM of size `V` is active, the default budget fraction (`3/4`) is
-    /// applied to host RAM not given to the VM: `floor(3/4 * (physical - V))`.
     pub fn host_mem_budget_for(&self, container_task_booked: bool) -> usize {
         if self.config.mem_budget_explicit || !container_task_booked {
             return self.config.mem_budget_mb;
@@ -719,20 +599,14 @@ impl WorldState {
         }
     }
 
-    /// Effective host memory budget (MB) given currently booked VM container tasks.
     pub fn host_mem_budget_mb(&self) -> usize {
         self.host_mem_budget_for(self.granted_container_mem_count() > 0)
     }
 
-    /// True when declared container memory is booked against the host memory budget (Linux, where
-    /// containers share host RAM). False on VM-hosted container platforms (macOS, or any host with
-    /// container VM probing enabled or an active VM size), where containers run inside a separate
-    /// VM and never book host memory.
     pub fn books_cmem_on_host(&self) -> bool {
         !self.config.container_vm_probe_enabled && self.machine.container_vm_mem_mb.is_none()
     }
 
-    /// Container memory (MB) booked against the host budget for `t` at `width` (`0` on VM hosts).
     pub fn cmem_host_at(&self, t: &TaskState, width: usize) -> usize {
         if self.books_cmem_on_host() {
             t.want.container_mem_at(width)
@@ -741,10 +615,6 @@ impl WorldState {
         }
     }
 
-    /// Total host memory currently reserved by running (and cancelling) tasks (MB), including
-    /// declared container memory booked on the host. An oversize run-alone task books the full
-    /// effective host budget so nothing else is admitted alongside it while `reserved <= budget`
-    /// holds.
     pub fn reserved_mem_mb(&self) -> usize {
         if self.has_run_alone_active() {
             return self.host_mem_budget_mb();
@@ -757,7 +627,6 @@ impl WorldState {
             .sum()
     }
 
-    /// True if no task is running, no lease holds or is settling resources, and no kill is pending.
     pub fn nothing_running(&self) -> bool {
         !self.tasks.values().any(|t| t.grant.is_some())
             && !self.leases.values().any(|l| !l.is_waiting())
@@ -767,7 +636,6 @@ impl WorldState {
                 .any(|op| matches!(op, PendingOp::Kill { .. }))
     }
 
-    /// True if an oversize run-alone task is currently running or still settling its unclean kill.
     pub fn has_run_alone_active(&self) -> bool {
         self.tasks
             .values()
@@ -784,14 +652,10 @@ impl WorldState {
             })
     }
 
-    /// The oversize kind of the currently running run-alone task, if any.
     pub fn active_run_alone_kind(&self) -> Option<OversizeKind> {
         self.tasks.values().find_map(|t| t.grant.and(t.alone_kind))
     }
 
-    /// Free memory available for new grants (MB), respecting memory backstop and OS available RAM.
-    /// Under memory pressure, no new memory is granted while another task holds memory; a lone
-    /// task can still make progress.
     pub fn free_mem_mb(&self) -> usize {
         let reserved = self.reserved_mem_mb();
         if self.machine.mem_pressure && reserved > 0 {
@@ -801,9 +665,6 @@ impl WorldState {
         budget_free.min(self.machine.mem_avail_mb)
     }
 
-    /// Conservative upper bound on host memory (MB) that running, cancelling, and
-    /// recently-exited (not yet reflected in a fresh `Sampled`) nicely tasks could release back to
-    /// OS `mem_avail_mb`.
     pub fn releasable_host_mem_mb(&self) -> usize {
         let active: usize = self
             .tasks
@@ -830,12 +691,6 @@ impl WorldState {
         }
     }
 
-    /// The most free host memory (MB) available for admission if every running and cancelling
-    /// nicely task ended and released what the task holds. A `nicely run` lease has no expected
-    /// end. The memory a lease books therefore stays booked.
-    ///
-    /// When all tasks finish, `reserved_mem_mb()` drops to the leases' bookings. OS `mem_avail_mb`
-    /// rises by at most `releasable_host_mem_mb()`.
     pub fn max_free_mem_if_drained_mb(&self) -> usize {
         let leases = self.lease_mem_mb();
         self.config.mem_budget_mb.saturating_sub(leases).min(
@@ -845,14 +700,12 @@ impl WorldState {
         )
     }
 
-    /// Container memory budget (MB) derived from the discovered VM memory (`None` when off).
     pub fn container_budget_mb(&self) -> Option<usize> {
         self.machine
             .container_vm_mem_mb
             .map(crate::engine::types::container_budget_from_vm_mb)
     }
 
-    /// Container memory (MB) booked against the container VM budget for `t` at `width` (`0` when off).
     pub fn cmem_vm_at(&self, t: &TaskState, width: usize) -> usize {
         if self.container_budget_mb().is_some() {
             t.want.container_mem_at(width)
@@ -861,8 +714,6 @@ impl WorldState {
         }
     }
 
-    /// Total container memory (MB) currently reserved against the container VM budget by running
-    /// (and cancelling) tasks.
     pub fn reserved_container_mem_mb(&self) -> usize {
         self.tasks
             .values()
@@ -874,7 +725,6 @@ impl WorldState {
             .sum()
     }
 
-    /// Number of running (and cancelling) tasks currently holding container VM memory (`cmem_vm > 0`).
     pub fn granted_container_mem_count(&self) -> usize {
         self.tasks.values().filter(|t| t.cmem_vm_mb > 0).count()
             + self
@@ -883,8 +733,6 @@ impl WorldState {
                 .count()
     }
 
-    /// Books involuntary container-memory overshoot when a live budget refresh drops below
-    /// already-running multi-task reservations (never called during admission).
     fn sync_container_mem_debt(&mut self) {
         self.container_mem_debt_mb = match self.container_budget_mb() {
             Some(budget) if self.granted_container_mem_count() > 1 => {
@@ -894,24 +742,17 @@ impl WorldState {
         };
     }
 
-    /// Books involuntary host-memory overshoot when the host budget steps down below
-    /// already-running host reservations (for example, when the first container-memory task is
-    /// admitted or a Docker VM grows while container tasks are booked).
     pub(crate) fn sync_host_mem_debt(&mut self) {
         let budget = self.host_mem_budget_mb();
         self.host_mem_debt_mb = self.reserved_mem_mb().saturating_sub(budget);
     }
 
-    /// True if nothing is granted, waiting, opening, or closing.
     pub fn is_idle(&self) -> bool {
         self.tasks.is_empty()
             && self.leases.is_empty()
             && self.pending_task_cancellations().next().is_none()
     }
 
-    /// Recomputes `debt_mc` after involuntary events (pool shrink, burst ratchet, legacy upgrade):
-    /// debt is any excess of total root charge over `pool_mc + reserve_mc` (or explicit shrink
-    /// shortfall above `pool_mc` when no interactive credit covers it).
     pub fn sync_debt_after_involuntary(&mut self) {
         let over_pool = self
             .total_root_charge_mc()
@@ -921,7 +762,6 @@ impl WorldState {
         }
     }
 
-    /// Repays debt as capacity returns, keeping `debt_mc <= max(0, total_root_charge - pool_mc)`.
     pub fn repay_debt(&mut self) {
         let over_pool = self
             .total_root_charge_mc()
@@ -948,9 +788,6 @@ impl WorldState {
         }
     }
 
-    /// Resolves the nearest eligible active owner (`!done` & active grant) of `user`'s own for a
-    /// `REQ` observation by matching `ProcKey` against `ancestors` (nearest first, including PID 1)
-    /// or `pgrp_leader_parent`. Another user's task or lease is never an owner (ADR 0002 §3).
     pub fn resolve_owner(
         &self,
         user: Option<UserId>,
@@ -964,13 +801,11 @@ impl WorldState {
             candidates.push(p);
         }
         for key in candidates {
-            // Check active tasks whose peer ProcKey matches.
             for t in self.tasks.values() {
                 if t.is_eligible_owner() && t.peer == Some(key) && t.user == user {
                     return Some(OwnerId::Task(t.id));
                 }
             }
-            // Check active leases whose peer ProcKey matches.
             for l in self.leases.values() {
                 if l.is_eligible_owner() && l.peer == Some(key) && l.user == user {
                     return Some(OwnerId::Lease(l.id));
@@ -980,8 +815,6 @@ impl WorldState {
         None
     }
 
-    /// Total tokens already delivered to `lid` plus any in-flight `PutTokens` or
-    /// `TakeTokens { purpose: TransferToChild }` already committed to `lid`.
     pub fn committed_tokens_for(&self, lid: LeaseId) -> usize {
         let Some(l) = self.leases.get(&lid) else {
             return 0;
@@ -1007,8 +840,6 @@ impl WorldState {
         total
     }
 
-    /// Total tokens held by a root lease's entire ownership subtree (root + all descendants +
-    /// in-transit).
     pub fn subtree_tokens(&self, root: LeaseId) -> usize {
         let Some(l) = self.leases.get(&root) else {
             return 0;
@@ -1016,7 +847,6 @@ impl WorldState {
         (l.root_charge_mc / 1000) as usize
     }
 
-    /// Finds the root `OwnerId` at the top of `id`'s ownership chain.
     pub fn root_owner_of(&self, mut id: OwnerId) -> OwnerId {
         let mut depth = 0;
         while depth < 64 {
@@ -1034,14 +864,12 @@ impl WorldState {
         id
     }
 
-    /// True while at least one granted, unfinished `--unmeasured` task is running.
     pub fn has_running_unmeasured_task(&self) -> bool {
         self.tasks
             .values()
             .any(|t| t.grant.is_some() && !t.done && t.want.unmeasured)
     }
 
-    /// Returns all currently active roots for `Effect::SampleMachine`.
     pub fn sample_roots(&self) -> Vec<crate::engine::wire::SampleRoot> {
         let mut out = Vec::new();
         for t in self.tasks.values() {
@@ -1065,7 +893,6 @@ impl WorldState {
         out
     }
 
-    /// Folds one Layer 1 `DomainFact` into `WorldState` (passive observation).
     pub fn apply_fact(&mut self, fact: DomainFact, delta: &mut WorldDelta) {
         match fact {
             DomainFact::ProtocolError { conn, message } => {
@@ -1103,9 +930,6 @@ impl WorldState {
             } => {
                 let seq = self.next_arrival_seq;
                 self.next_arrival_seq += 1;
-                // A re-asked task keeps its original arrival only if it predates this server and
-                // is under a day old, so a forged value cannot jump ahead of tasks that queued
-                // here first, nor sit at the head forever.
                 let orig_arrival_ms = want
                     .arrived_ms
                     .filter(|&a| {
@@ -1222,7 +1046,6 @@ impl WorldState {
                 cgroup,
                 refused,
             } => {
-                // Kept only for a running task's first handle; the frame comes once, after GRANT.
                 let t = task.and_then(|task| self.tasks.get_mut(&task)).filter(|t| {
                     t.conn == conn && t.grant.is_some() && !t.done && t.kill_cgroup.is_none()
                 });
@@ -1232,7 +1055,6 @@ impl WorldState {
                         Ok(())
                     }
                     (_, Some(_), _) => {
-                        // Validated and kept at the edge, but not this connection's to keep.
                         delta.dropped_kill_handles.push(conn);
                         Err(format!("{slice}: not a running task's first"))
                     }
@@ -1244,8 +1066,6 @@ impl WorldState {
                 delta.kill_handle_replies.push((conn, reply));
             }
             DomainFact::TaskDone { task } => {
-                // DONE immediately revokes owner eligibility while keeping capacity until EOF
-                // so late CPU / PEAK_MC / EXIT / OOM frames arrive before sealing.
                 if let Some(t) = self.tasks.get_mut(&task) {
                     t.done = true;
                     if t.want.unmeasured
@@ -1381,8 +1201,6 @@ impl WorldState {
                 if let Some(l) = self.leases.get_mut(&lease) {
                     l.pgid = Some(pgid);
                     l.leader_start_time = leader_start_time;
-                    // Rule 6: if PGID arrives late after parent/server cancellation, emit Kill
-                    // immediately and await KillDone.
                     if l.cancelled {
                         let leader = leader_start_time.map(|st| ProcKey {
                             pid: pgid,
@@ -1437,7 +1255,6 @@ impl WorldState {
                     cs.awaiting_eof = false;
                     self.try_finalize_closing_lease(lease, delta);
                 } else {
-                    // Disconnect without prior DONE = cancelled (stop its pgid if registered).
                     self.begin_close_lease(lease, !was_clean, delta);
                 }
             }
@@ -1522,8 +1339,6 @@ impl WorldState {
         let dt_ms = sample.dt_ms.max(1);
         let mut ours_mc = sample.ours_mc;
 
-        // Fold per-root usage into live tasks and compute burst ratchet + unambiguous final CPU
-        // tail credit (ADR §5: never double-count if task overlaps another surviving governed root).
         let mut usage_by_task: BTreeMap<TaskId, (u64, u64, Option<u64>, bool)> = BTreeMap::new();
         for u in &sample.per_root {
             if let OwnerId::Task(tid) = u.id {
@@ -1539,8 +1354,6 @@ impl WorldState {
             }
         }
         let mut unmeasured_credit_mc: u64 = 0;
-        // A total only when it covers every running task: 0 when none runs on a supported host,
-        // and absent when any running task has no slice reading (unsliced, or not yet sampled).
         let mut slice_nonreclaimable_kb_sum = sample.slice_mem_supported.then_some(0u64);
         for (tid, t) in &self.tasks {
             if t.grant.is_some() {
@@ -1577,7 +1390,6 @@ impl WorldState {
                         t.slice_nonreclaimable_mb = None;
                     }
                 }
-                // Live burst ratchet and post-warmup windowed decay under V1Peak.
                 if self.config.charge_rule == ChargeRule::V1Peak
                     && let Some(g) = t.grant
                 {
@@ -1596,7 +1408,6 @@ impl WorldState {
                     }
                 }
             }
-            // Final CPU tail credit if final_cpu_ms arrived before this Sampled and is unambiguous.
             if let Some(final_ms) = t.final_cpu_ms
                 && !t.final_cpu_credited
             {
@@ -1609,11 +1420,6 @@ impl WorldState {
                     task_ours_mc = task_ours_mc.saturating_add(tail_mc);
                 }
             }
-            // Active `--unmeasured` tasks already book their daemon's CPU share in `charge_mc`,
-            // while their real work runs outside our cgroup/tree and shows up in `outside`.
-            // Credit the unmeasured remainder (`charge_mc - task_ours_mc`) against `competing`
-            // so daemon work within booked cores is not double-counted; bursts above booked
-            // cores still flow into `competing` and shrink `pool_cpus`.
             if t.grant.is_some() && !t.done && t.want.unmeasured {
                 unmeasured_credit_mc =
                     unmeasured_credit_mc.saturating_add(t.charge_mc.saturating_sub(task_ours_mc));
@@ -1621,15 +1427,12 @@ impl WorldState {
             t.last_sampled_cpu_ms = t.last_sampled_cpu_ms.saturating_add(interval_ms);
         }
 
-        // Update machine facts and competing load.
         let busy = sample.busy_mc as f64 / 1000.0;
         let ours = ours_mc as f64 / 1000.0;
         let yielding = sample.yielding_mc as f64 / 1000.0;
         let unmeasured_credit = unmeasured_credit_mc as f64 / 1000.0;
         let outside = (busy - ours).max(0.0);
         let competing = (busy - ours - yielding - unmeasured_credit).max(0.0);
-        // The gate reads physical utilization, so booked `--unmeasured` daemon work still counts
-        // as busy here; the credit above only shrinks how much `competing` is fed once it opens.
         let non_yielding_busy = (busy - yielding).max(0.0);
         let busy_saturated =
             non_yielding_busy >= (self.config.cpus_nominal as f64) * FEEDBACK_BUSY_FRACTION;
@@ -1700,7 +1503,6 @@ impl WorldState {
         self.machine.apply_passive_telemetry(&sample);
         self.machine.pressure_label = sample.pressure_label;
 
-        // Always update controller telemetry even when feedback resizing is disabled (#45-14).
         let mut maybe_resize = self.ctl.step(effective_competing, self.pool_cpus);
         if self.config.feedback && self.config.queue_aware_growth {
             let pool = self.pool_cpus;
@@ -1737,7 +1539,6 @@ impl WorldState {
         }
         delta.accepted_sample = true;
 
-        // Check run liveness for deterministic `run_finish`.
         let live_runs: BTreeSet<RunId> = self.tasks.values().map(TaskState::run_id).collect();
         let gone_map: BTreeMap<RunId, bool> = sample.run_liveness.into_iter().collect();
         self.runs.retain(|rid, r| {
@@ -1759,15 +1560,11 @@ impl WorldState {
             self.dropped_results += 1;
             return;
         };
-        // Clear `past_head` on any running task that referenced this departed queue entry.
         for other in self.tasks.values_mut() {
             if other.past_head == Some(QueueId::Task(task)) {
                 other.past_head = None;
             }
         }
-        // A task with a kill handle: whenever its connection closes, even after DONE (leftover
-        // containers), its slice is killed through the handle, and its charge is held until the
-        // slice is empty (ADR 0002 §4).
         let mut pending_cancel = t.kill_cgroup.is_some().then(|| {
             let op = self.alloc_op();
             delta
@@ -1775,7 +1572,6 @@ impl WorldState {
                 .push((op, OwnerId::Task(task), t.conn));
             (op, t.pgid.unwrap_or(0))
         });
-        // If task was running and disconnected without DONE, cancel its pgid and stop its slice.
         let unclean = t.grant.is_some() && !t.done && !t.cancelled;
         if unclean {
             t.cancelled = true;
@@ -1803,10 +1599,6 @@ impl WorldState {
                 delta.immediate_slice_stops.push(peer);
             }
         }
-        // Promote any surviving legacy child leases to root leases, transferring the task's
-        // already-backed integer charge (exact conservation: sum_after <= sum_before!). A task
-        // with a kill handle transfers none: its leases run in its slice, so the slice kill holds
-        // all of its charge until the slice is empty (ADR 0002 §4).
         let sliced = t.kill_cgroup.is_some();
         let mut remaining_task_charge = t.charge_mc;
         for (&clid, &borrowed) in &t.legacy_children {
@@ -1827,7 +1619,6 @@ impl WorldState {
                     }
                 }
             }
-            // Rebase any PendingPut sourced from this task to PoolRoot(clid).
             for op in self.pending_ops.values_mut() {
                 if let PendingOp::PutTokens { target, source, .. } = op
                     && *target == clid
@@ -1856,14 +1647,11 @@ impl WorldState {
         } else {
             self.record_released_mem(t.releasable_host_mem_mb());
         }
-        // Release any local-queued waiters to become top-level waiting leases.
         for clid in t.local_queue.drain(..) {
             if let Some(cl) = self.leases.get_mut(&clid) {
                 cl.owner = None;
             }
         }
-        // Promote any closing child leases still owned by `task` after leaving `t.legacy_children`
-        // so they are not stranded when `task` is removed.
         let remaining_closing: Vec<LeaseId> = self
             .leases
             .iter()
@@ -1895,7 +1683,6 @@ impl WorldState {
             }
         }
 
-        // Update run stats and seal task record.
         let run_id = t.run_id();
         if let Some(r) = self.runs.get_mut(&run_id) {
             r.done_count += usize::from(t.grant.is_some());
@@ -1917,8 +1704,6 @@ impl WorldState {
         };
         match pending {
             PendingOp::MakeFifo { lease, .. } => {
-                // MakeFifo adopted no descriptor before posting OpFailed -> cleanly return any
-                // borrowed implicit slot / task slot / explicit funding back to owner, then release!
                 let already_closing = matches!(
                     self.leases.get(&lease).map(|l| &l.phase),
                     Some(LeasePhase::Closing(_))
@@ -1944,7 +1729,6 @@ impl WorldState {
                 requested,
                 is_initial_setup,
             } => {
-                // Re-insert briefly and route through apply_tokens_put with n = 0 (exact Rule 3!).
                 self.pending_ops.insert(
                     op,
                     PendingOp::PutTokens {
@@ -1964,7 +1748,6 @@ impl WorldState {
                 }
             }
             PendingOp::RemoveFifo { lease, .. } => {
-                // Treat failed RemoveFifo (e.g. ENOENT) as settled so charge isn't stranded.
                 if let Some(l) = self.leases.get_mut(&lease)
                     && let LeasePhase::Closing(ref mut cs) = l.phase
                     && cs.awaiting_remove_fifo == Some(op)
@@ -2017,7 +1800,6 @@ impl WorldState {
         }
     }
 
-    /// Checks core engine invariants (conservation, ownership tree integrity, no stranded children).
     pub fn check_invariants(&self) -> Result<(), String> {
         let charged = self.total_root_charge_mc();
         let funded = (self.pool_mc() + self.reserve_mc()).max(0) as u64;
@@ -2138,7 +1920,6 @@ impl WorldState {
                 return Err(format!("ungranted task {tid:?} holds container memory"));
             }
         }
-        // Every non-root lease must have a live owner, and ownership cannot cycle.
         for (&lid, l) in &self.leases {
             if let Some(owner) = l.owner {
                 match owner {
@@ -2161,7 +1942,6 @@ impl WorldState {
                     }
                 }
             }
-            // Cycle check.
             let mut cur = l.owner;
             let mut hops = 0usize;
             while let Some(OwnerId::Lease(p)) = cur {
@@ -2179,7 +1959,6 @@ impl WorldState {
 #[cfg(test)]
 mod tests;
 
-/// `WorldState::runs` as a list of its runs, each of which carries its own id.
 mod runs_as_list {
     use super::{BTreeMap, RunId, RunState};
     use serde::{Deserialize, Deserializer, Serializer};

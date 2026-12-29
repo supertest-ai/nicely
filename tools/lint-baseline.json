@@ -14,7 +14,7 @@
  "files": {
   "src/bench.rs": [1424],
   "src/engine/effect.rs": [1004],
-  "src/engine/schedule.rs": [1544],
+  "src/engine/schedule.rs": [1553],
   "src/engine/schedule/policies.rs": [846],
   "src/engine/world.rs": [1897],
   "src/runtime/mod.rs": [858],

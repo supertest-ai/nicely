@@ -1,14 +1,8 @@
-//! Refusing work that can never run on this host.
 use super::{CommitDelta, lowest_booking};
 use crate::engine::types::QueueId;
 use crate::engine::world::WorldState;
 use crate::pool::PolicyBounds;
 
-/// Returns the reason `q` can never run on this host, or `None`. A task can never run when its
-/// lowest booking exceeds the host's hard memory ceiling. The kernel would OOM-kill that task even
-/// running alone. With `--refuse-oversize-vm`, a task whose lowest container booking exceeds the
-/// Docker VM budget is refused too, instead of waiting to run alone. A lease can never run when
-/// its first token's memory exceeds the memory budget. A lease never runs alone.
 pub(super) fn refusal(w: &WorldState, q: QueueId, policy: PolicyBounds) -> Option<String> {
     match q {
         QueueId::Task(tid) => {
@@ -43,8 +37,6 @@ pub(super) fn refusal(w: &WorldState, q: QueueId, policy: PolicyBounds) -> Optio
     }
 }
 
-/// `queue` without the entries this host refuses. Each refused entry goes to `refusals` with the
-/// reason.
 pub(super) fn admissible(
     w: &WorldState,
     queue: Vec<QueueId>,
@@ -61,7 +53,6 @@ pub(super) fn admissible(
     queue.into_iter().filter(keep_or_refuse).collect()
 }
 
-/// Removes each refused task or lease from the world and queues its refusal for Layer 4.
 pub(super) fn commit_refusals(
     w: &mut WorldState,
     refusals: &[(QueueId, String)],

@@ -1,4 +1,3 @@
-//! The `task` event record: one line per finished, refused or reclaimed task.
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -7,8 +6,6 @@ use crate::engine::types::UserId;
 use crate::engine::world::{TaskState, WorldState};
 use crate::pool::{ChargeRule, DecideInput, is_zero_usize};
 
-/// Complete typed task record carrying all v0.5.0 fields plus every `#45` decision-context field
-/// (always serialized, `null` when unknown).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub t: u64,
@@ -16,24 +13,16 @@ pub struct TaskRecord {
     pub run: String,
     #[serde(default)]
     pub task: String,
-    /// Unique per-task identifier matching `NICELY_TASK_ID` and `--label=nicely.task=<id>`
-    /// (omitted for older wrappers; stays local).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    /// Opaque `NICELY_TAGS` pairs (omitted when none). Nothing
-    /// schedules, sizes or learns from them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<String, String>,
-    /// The checkout's lowercase `owner/name` (omitted outside git). Nothing schedules, sizes or
-    /// learns from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     #[serde(default)]
     pub thread: Option<String>,
     #[serde(default)]
     pub group: String,
-    /// The kernel-verified uid of the user who asked. Stays on this host: never in `/v1/status`
-    /// (ADR 0002 §7, §10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<UserId>,
     #[serde(default)]
@@ -46,8 +35,6 @@ pub struct TaskRecord {
     pub mem_per_worker_mb: usize,
     #[serde(default)]
     pub mem_fixed_mb: usize,
-    /// Optional booking ceiling (MB) from the additive `mem_cap_mb=` WANT key for undeclared
-    /// ranged auto-fits; omitted when uncapped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_cap_mb: Option<usize>,
     #[serde(default)]
@@ -58,11 +45,8 @@ pub struct TaskRecord {
     pub container_mem_host_mb: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub container_mem_vm_mb: usize,
-    /// True when the task ran with `--docker` (omitted otherwise).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub docker: bool,
-    /// With `--docker`, the container booking (`Cfix`, `Cpw`) learned from labelled container
-    /// history. `container_mem_mb` and `container_mem_per_worker_mb` stay the declared floors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_mem_learned_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,8 +57,6 @@ pub struct TaskRecord {
     pub est_mem_mb: Option<usize>,
     #[serde(default)]
     pub enforce: Option<String>,
-    /// True when a top-level Linux task ran without a systemd scope (no `systemd-run`, no user
-    /// bus, or `NICELY_CGROUP=0`), so no cgroup held it to its grant. Omitted otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unscoped: bool,
     #[serde(default)]
@@ -83,8 +65,6 @@ pub struct TaskRecord {
     pub width: Option<usize>,
     #[serde(default)]
     pub mem_mb: Option<usize>,
-    /// True when `mem_cap_mb` strictly lowered `mem_mb` at the granted width (omitted when false
-    /// or ungranted).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mem_cap_bound: bool,
     #[serde(default)]
@@ -95,8 +75,6 @@ pub struct TaskRecord {
     pub head_reserved_ms: Option<i64>,
     #[serde(default)]
     pub arrival_ms: u64,
-    /// True when the task re-asked after a server restart and kept its original arrival
-    /// (`arrival_ms`, with `wait_ms` counted from it). Omitted when false. Stays local.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reattached: bool,
     #[serde(default)]
@@ -109,52 +87,30 @@ pub struct TaskRecord {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub peak_mb: u64,
-    /// High-water mark of 1 s sampled non-reclaimable memory (MB) from the task's Linux cgroup
-    /// slice; see `parse_cgroup_nonreclaimable_bytes` for what counts. Absent on macOS, unsliced
-    /// runs, short runs that finish before a sample, or when `memory.stat` is unavailable.
-    /// Telemetry only; stays local.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_nonreclaimable_peak_mb: Option<u64>,
     #[serde(default)]
     pub cpu_ms: Option<u64>,
     #[serde(default)]
     pub peak_mc: Option<u64>,
-    /// Linux cgroup `cpu.stat` `throttled_usec` when the task ran in a slice/scope (stays local).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub throttled_usec: Option<u64>,
-    /// Observed container peak memory (MB) when measurable (Linux sliced: slice peak minus client
-    /// scope peak; absent on macOS and unsliced runs). Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_peak_mb: Option<u64>,
-    /// With `--docker`, the peak memory (MB) of the task's labelled containers, as the wrapper
-    /// sampled it (omitted otherwise or when never sampled). Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker_peak_mb: Option<u64>,
-    /// Set to `"rootful-twin"` when Linux rootful Docker with the systemd cgroup driver placed
-    /// containers in the root-level cgroup slice `/sys/fs/cgroup/nicely_<pid>.slice` and `nicely`
-    /// measured them there. Omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_cgroup: Option<String>,
-    /// True when containers placed in rootful Docker's root-level cgroup slice were still running
-    /// after the wrapped command exited (omitted when false).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_left_running: bool,
-    /// Max positive delta (MB) of the Linux Docker daemon cgroup over this `--unmeasured` task's
-    /// window (`None` for measured tasks, on macOS, or when no daemon cgroup is readable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_peak_mb: Option<u64>,
-    /// Max positive delta (MB) of Linux daemon cgroup `memory.stat` `anon` over this `--unmeasured`
-    /// task's window (`None` for measured tasks, on macOS, or when no daemon cgroup is readable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_anon_peak_mb: Option<u64>,
-    /// Max concurrent `--unmeasured` tasks sharing the Docker daemon during this task's window
-    /// (`1` = usable figure; `>1` = upper bound).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_shared: Option<usize>,
-    /// Baseline Linux Docker daemon cgroup memory (MB) at the start of this `--unmeasured` task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_base_mb: Option<u64>,
-    /// Baseline Linux daemon cgroup `memory.stat` `anon` (MB) at the start of this `--unmeasured` task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_anon_base_mb: Option<u64>,
     #[serde(default)]
@@ -165,11 +121,8 @@ pub struct TaskRecord {
     pub clean: bool,
     #[serde(default)]
     pub reclaimed: bool,
-    /// Signal name (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`) when the wrapper terminated a stopped
-    /// child to avoid holding a grant indefinitely. Omitted on normal runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_sig: Option<String>,
-    // #45 decision context fields (all explicitly null when unknown / ungranted).
     #[serde(default)]
     pub pool_at_grant: Option<usize>,
     #[serde(default)]
@@ -188,10 +141,8 @@ pub struct TaskRecord {
     pub mem_budget_mb: Option<usize>,
     #[serde(default)]
     pub mem_floor_cpus: Option<usize>,
-    /// The CPU share the grant was sized by (unrelated to `share_name`).
     #[serde(default)]
     pub share: Option<usize>,
-    /// The `nicely serve --share` booking it joined (omitted when it joined none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_name: Option<String>,
     #[serde(default)]
@@ -226,7 +177,6 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
     let start_ms = t.start_wall_ms();
     let duration_ms = t.start_mono_ms.map(|st| w.now_mono_ms.saturating_sub(st));
     let ctx = t.grant_ctx.as_ref();
-    // A `--docker` task books its learned container memory; the record keeps these declared floors.
     let floors = t.want.docker_declared;
     TaskRecord {
         t: w.now_wall_ms,
@@ -267,7 +217,6 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         head_reserved_ms: ctx.and_then(|c| c.head_reserved_ms),
         arrival_ms: t.orig_arrival_ms.unwrap_or(t.arrival_wall_ms),
         reattached: t.orig_arrival_ms.is_some(),
-        // The whole wait, including the part queued on the server this one replaced.
         wait_ms: t.wait.total().saturating_add(
             t.orig_arrival_ms
                 .map_or(0, |o| t.arrival_wall_ms.saturating_sub(o)),
@@ -282,7 +231,6 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
             .or_else(|| (t.last_sampled_cpu_ms > 0).then_some(t.last_sampled_cpu_ms)),
         peak_mc: t.reported_peak_mc.or(t.peak_mc_observed),
         throttled_usec: t.reported_throttled_usec,
-        // A `--docker` wrapper reports its labelled containers' peak on the same line.
         container_peak_mb: t.reported_container_peak_mb.filter(|_| floors.is_none()),
         docker_peak_mb: t.reported_container_peak_mb.filter(|_| floors.is_some()),
         container_cgroup: t.rootful_twin.then(|| "rootful-twin".to_string()),

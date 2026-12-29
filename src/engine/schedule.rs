@@ -1,10 +1,3 @@
-//! Layer 3 — Pure Scheduling & Policy Projection + Commit (ADR 0001 §1, §3, §4).
-//!
-//! `project_schedule` takes `&WorldState` (immutable!) and computes a fresh `SchedulePlan`
-//! on every step. Nothing derived (`head`, `reservation`, `guards`, `spares`, `waits_for`)
-//! is ever carried in `WorldState`. Immediately after projection, `commit_plan` applies the
-//! plan's commitments (grants, pending `OpId`s, `past_head`, `GrantContext`, `wait_by`)
-//! synchronously inside `step_batch` before Layer 4 emits effects.
 mod grow;
 mod policies;
 mod refuse;
@@ -28,7 +21,6 @@ use crate::pool::{self, DecideInput, DecideOutput, Grant, PolicyBounds};
 
 const HISTORY_HEADROOM: f64 = 1.25;
 
-/// Predicted task duration in ms at `width` workers (ported verbatim from v0.5.0 `Server::expected`).
 pub fn expected_ms(t: &TaskState, width: usize) -> Option<u64> {
     if t.want.model.is_empty() {
         return (t.want.est_ms > 0).then_some(t.want.est_ms);
@@ -53,7 +45,6 @@ pub fn expected_ms(t: &TaskState, width: usize) -> Option<u64> {
     }
 }
 
-/// Predicted knee width from the task's history model (first width within 10% of max speedup), for `#45`.
 pub fn predicted_knee(t: &TaskState, max_w: usize) -> Option<usize> {
     if t.want.model.is_empty() || max_w <= 1 {
         return None;
@@ -62,7 +53,6 @@ pub fn predicted_knee(t: &TaskState, max_w: usize) -> Option<usize> {
     (1..=max_w).find(|&w| expected_ms(t, w).is_some_and(|d| d * 10 <= best * 11))
 }
 
-/// Ephemeral head reservation summary projected by Layer 3 (never stored in `WorldState`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadView {
     pub id: QueueId,
@@ -87,11 +77,8 @@ pub struct PlannedTaskAdmit {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeaseAdmitKind {
-    /// Root lease charged to the global pool (`tokens * 1000 mc`).
     Root { tokens: usize },
-    /// Child lease borrowing its lease owner's implicit slot (1 token, 0 extra pool charge).
     BorrowLeaseImplicit { parent: LeaseId },
-    /// Legacy child lease borrowing `tokens` slots from a task owner (backed at lending time).
     BorrowTaskSlots { parent: TaskId, tokens: usize },
 }
 
@@ -118,21 +105,25 @@ pub struct PlannedPut {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RoutedTakeAction {
-    /// Route `n` bytes directly back to the pool / unified queue (reducing root charge).
-    ReturnToPool { from: LeaseId, n: usize },
-    /// Forward `n` bytes into an active child lease's FIFO.
+    ReturnToPool {
+        from: LeaseId,
+        n: usize,
+    },
     PutToChild {
         owner: LeaseId,
         child: LeaseId,
         n: usize,
     },
-    /// Fund a waiting 2nd+ child's implicit slot from a real explicit byte taken from `owner`.
-    FundChildImplicit { owner: LeaseId, child: LeaseId },
-    /// Return `n` bytes back into `owner`'s own FIFO (child closed while take was in flight).
-    ReturnToOwner { owner: LeaseId, n: usize },
+    FundChildImplicit {
+        owner: LeaseId,
+        child: LeaseId,
+    },
+    ReturnToOwner {
+        owner: LeaseId,
+        n: usize,
+    },
 }
 
-/// Complete ephemeral scheduling decision projected purely from `&WorldState`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SchedulePlan {
     pub queue_order: Vec<QueueId>,
@@ -146,7 +137,6 @@ pub struct SchedulePlan {
     pub blocked: BTreeMap<TaskId, (BlockReason, String)>,
 }
 
-/// Committed task admission passed from Layer 3b to Layer 4.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantedTask {
     pub conn: ConnId,
@@ -159,12 +149,9 @@ pub struct GrantedTask {
     pub ahead_of: Option<QueueId>,
 }
 
-/// Committed transitions produced by `commit_plan`, consumed by Layer 4 to emit effects.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommitDelta {
     pub granted_tasks: Vec<GrantedTask>,
-    /// Each refusal's connection, reason and task. A refused lease has no task, so its entry holds
-    /// `None`.
     pub refused: Vec<(ConnId, String, Option<TaskState>)>,
     pub make_fifos: Vec<(OpId, LeaseId, usize)>,
     pub take_tokens: Vec<(OpId, LeaseId, usize)>,
@@ -195,11 +182,6 @@ impl SimRoom {
         w.host_mem_budget_for(self.reserved_cmem > 0)
     }
 
-    /// Updates simulated capacity after planning a task admission in the current step.
-    /// When the first VM container-memory task is admitted (`reserved_cmem` transitions from `0`
-    /// to `> 0`), [`WorldState::host_mem_budget_for`] switches the default host budget to the
-    /// active-VM budget (`floor(3/4 * (physical_ram - vm_mem))`), clamping `free_mem` so
-    /// subsequent tasks planned in the same pass respect the lower host budget.
     pub(super) fn admit_task(
         &mut self,
         w: &WorldState,
@@ -232,20 +214,13 @@ struct Guard {
     unused_mem: usize,
     spare_cmem: usize,
     unused_cmem: usize,
-    /// Host memory budget reduction (MB) triggered at `shadow_mono_ms` if a container-memory task
-    /// backfills past a guard point where no container task is projected to be running (`cmem == 0`).
-    /// Consumed once (`set to 0`) when the first such container task is backfilled past this guard.
     vm_drop_if_cmem: usize,
 }
 
-/// True when `t` does not need to wait on the initial lazy `docker info` probe.
 pub(super) fn container_vm_ready(w: &WorldState, t: &TaskState) -> bool {
     !t.want.has_container_mem() || w.container_vm_probed
 }
 
-/// True if `cmem` MB of container memory fits alongside `reserved_cmem` MB under `budget_mb`.
-/// Oversize container VM requests (`cmem > budget`) return `false` here and are handled by the
-/// unified run-alone path alongside oversize host-memory requests.
 pub(crate) fn container_mem_fits(
     budget_mb: Option<usize>,
     reserved_cmem: usize,
@@ -260,8 +235,6 @@ pub(crate) fn container_mem_fits(
     reserved_cmem.saturating_add(cmem) <= budget
 }
 
-/// Lowest-width booking and oversize classification for a task under `policy`.
-/// Keeps host-memory and container-VM oversize rules in one place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LowestBooking {
     pub cpus: usize,
@@ -272,10 +245,6 @@ pub(crate) struct LowestBooking {
 }
 
 impl LowestBooking {
-    /// True when the lowest-width host booking exceeds `mem_budget_mb` (`HostMem` or `Both`).
-    /// Host-oversize tasks ignore OS `mem_avail` and memory pressure once the machine is clear;
-    /// VM-only oversize tasks (`ContainerVm`) still fit inside the host budget, so they continue
-    /// to respect host `mem_avail` and outside-usage checks before starting or draining.
     pub(crate) fn is_host_oversize(&self) -> bool {
         matches!(
             self.oversize,
@@ -284,14 +253,10 @@ impl LowestBooking {
     }
 }
 
-/// True when host memory permits admitting an oversize task right now (once the machine is clear).
 fn alone_host_ready_now(w: &WorldState, lb: LowestBooking) -> bool {
     lb.is_host_oversize() || w.free_mem_mb() >= lb.asked_host_mb
 }
 
-/// True when draining running nicely work can make host memory fit this oversize task.
-/// Host-oversize tasks ignore `mem_avail`, so draining always helps them; VM-only oversize tasks
-/// fit inside the host budget and therefore only drain when outside usage does not block host RAM.
 fn alone_host_helpable(w: &WorldState, lb: LowestBooking) -> bool {
     lb.is_host_oversize() || w.max_free_mem_if_drained_mb() >= lb.asked_host_mb
 }
@@ -363,15 +328,12 @@ pub(crate) fn lowest_booking(w: &WorldState, t: &TaskState, policy: PolicyBounds
     }
 }
 
-/// Returns `(draining, remaining_grace_ms)` for a waiting oversize task.
 pub(super) fn oversize_grace_state(w: &WorldState, t: &TaskState) -> (bool, u64) {
     let waited_ms = w.now_mono_ms.saturating_sub(t.arrival_mono_ms);
     let grace_ms = w.config.alone_grace_s.saturating_mul(1000);
     (waited_ms >= grace_ms, grace_ms.saturating_sub(waited_ms))
 }
 
-/// Wait/status reason for a waiting oversize task, sharing the exact same `OversizeKind::summary()`
-/// text that the wrapper prints at grant time, plus remaining grace countdown or draining notice.
 pub(super) fn oversize_wait_reason(
     w: &WorldState,
     t: &TaskState,
@@ -391,9 +353,6 @@ pub(super) fn oversize_wait_reason(
     (kind.block_reason(), why)
 }
 
-/// Wait/status reason for a waiting oversize task: if it is VM-only oversize and outside host
-/// usage currently prevents its host booking from fitting even after draining, report the host
-/// outside-usage shortfall; otherwise share `OversizeKind::summary()` plus grace/draining status.
 pub(super) fn oversize_blocked_reason(
     w: &WorldState,
     t: &TaskState,
@@ -414,8 +373,6 @@ pub(super) fn oversize_blocked_reason(
     oversize_wait_reason(w, t, kind)
 }
 
-/// If `tid` is ready for container-VM checks and oversize under `policy`, records its oversize
-/// block reason in `plan` and returns `true`.
 pub(super) fn oversize_block(
     w: &WorldState,
     tid: TaskId,
@@ -436,8 +393,6 @@ pub(super) fn oversize_block(
     true
 }
 
-/// If the machine is clear and host memory permits, admits oversize task `t` to run alone,
-/// blocks every entry in `remaining` behind it, and returns `true`.
 pub(super) fn try_run_alone(
     w: &WorldState,
     t: &TaskState,
@@ -535,7 +490,6 @@ fn block_remaining_behind_alone(
     }
 }
 
-/// Queue order within a class: arrival time, then arrival sequence.
 fn task_arrival(w: &WorldState, t: &TaskState) -> (u64, u64) {
     (w.arrival_ms(t.arrival_mono_ms, t.orig_arrival_ms), t.seq)
 }
@@ -563,7 +517,6 @@ fn queue_class_and_run(w: &WorldState, q: QueueId) -> (u8, (u64, u64)) {
     }
 }
 
-/// Builds the unified priority queue of waiting tasks and top-level waiting leases.
 pub fn unified_queue(w: &WorldState) -> Vec<QueueId> {
     let mut items: Vec<QueueId> = Vec::new();
     for (&tid, t) in &w.tasks {
@@ -579,7 +532,6 @@ pub fn unified_queue(w: &WorldState) -> Vec<QueueId> {
     match w.config.sched {
         SchedMode::Group => {
             items.sort_by_key(|&q| match q {
-                // Oldest run first, then arrival order within a run.
                 QueueId::Task(tid) => {
                     let t = &w.tasks[&tid];
                     (
@@ -611,12 +563,8 @@ pub fn unified_queue(w: &WorldState) -> Vec<QueueId> {
     items
 }
 
-/// Weighted water-filling over active root leases + eligible waiting top-level leases,
-/// respecting unified queue demand (debt + blocked task head + guaranteed 1-token floor for
-/// eligible waiting leases in queue order).
 pub(crate) fn compute_lease_targets(w: &WorldState, queue: &[QueueId]) -> BTreeMap<LeaseId, usize> {
     let mut targets: BTreeMap<LeaseId, usize> = BTreeMap::new();
-    // Active/opening root leases + waiting top-level leases participate.
     let mut participants: Vec<(u8, u64, LeaseId, usize, u32, bool)> = Vec::new();
     for (&lid, l) in &w.leases {
         if l.owner.is_some() || l.is_closing() {
@@ -637,7 +585,6 @@ pub(crate) fn compute_lease_targets(w: &WorldState, queue: &[QueueId]) -> BTreeM
     }
     participants.sort_by_key(|&(rank, seq, _, _, _, _)| (rank, seq));
 
-    // Capacity currently held by running tasks + involuntary debt + blocked task head demand.
     let task_mc: u64 = w
         .tasks
         .values()
@@ -647,9 +594,6 @@ pub(crate) fn compute_lease_targets(w: &WorldState, queue: &[QueueId]) -> BTreeM
     let task_tokens = (task_mc.div_ceil(1000)) as usize;
     let debt_tokens = (w.debt_mc.div_ceil(1000)) as usize;
 
-    // If the first helpable queue entry is a waiting task, reserve its minimum from the lease
-    // budget so idle explicit FIFO bytes get reclaimed for it. Skip unhelpable tasks: reclaiming
-    // CPU tokens from active leases cannot help a task that still won't fit once drained.
     let policy = match w.config.sched {
         SchedMode::Fifo => PolicyBounds::Fifo,
         SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
@@ -673,7 +617,6 @@ pub(crate) fn compute_lease_targets(w: &WorldState, queue: &[QueueId]) -> BTreeM
 
     let mut remaining = lease_budget;
 
-    // Step 1: Every already-active root lease keeps its 1 implicit token (never reclaimed below 1).
     for &(_, _, lid, _, _, is_waiting) in &participants {
         if !is_waiting && remaining > 0 {
             *targets.get_mut(&lid).unwrap() = 1;
@@ -681,8 +624,6 @@ pub(crate) fn compute_lease_targets(w: &WorldState, queue: &[QueueId]) -> BTreeM
         }
     }
 
-    // Step 2: Guaranteed 1-token admission floor for eligible waiting leases in queue order
-    // (prevents 39-U4 weighted-target starvation!).
     for &(_, _, lid, _, _, is_waiting) in &participants {
         if is_waiting && remaining > 0 {
             *targets.get_mut(&lid).unwrap() = 1;
@@ -690,7 +631,6 @@ pub(crate) fn compute_lease_targets(w: &WorldState, queue: &[QueueId]) -> BTreeM
         }
     }
 
-    // Step 3: Weighted water-filling of remaining tokens up to each lease's `want`.
     let mut open: Vec<(LeaseId, usize, u32)> = participants
         .iter()
         .filter_map(|&(_, _, lid, want, weight, _)| {
@@ -740,7 +680,6 @@ pub(crate) fn compute_lease_targets(w: &WorldState, queue: &[QueueId]) -> BTreeM
     targets
 }
 
-/// Counts how many explicit FIFO bytes are currently in-flight in `PendingOp::TakeTokens` for `lid`.
 fn in_flight_takes_for(w: &WorldState, lid: LeaseId) -> usize {
     w.pending_ops
         .values()
@@ -753,7 +692,6 @@ fn in_flight_takes_for(w: &WorldState, lid: LeaseId) -> usize {
         .sum()
 }
 
-/// Physically recoverable explicit bytes on a single lease (never implicit, never in-flight takes).
 fn recoverable_explicit(w: &WorldState, l: &LeaseState) -> usize {
     if !l.is_active() {
         return 0;
@@ -762,7 +700,6 @@ fn recoverable_explicit(w: &WorldState, l: &LeaseState) -> usize {
         .saturating_sub(in_flight_takes_for(w, l.id))
 }
 
-/// Collects all active leases belonging to `root`'s ownership subtree (children first, then root).
 fn subtree_holders(w: &WorldState, root: LeaseId) -> Vec<LeaseId> {
     let mut holders = Vec::new();
     for (&lid, l) in &w.leases {
@@ -827,7 +764,6 @@ fn task_decide_input(
     }
 }
 
-/// Use the same width, reserve and memory rules as the task admission path.
 pub(super) fn a_task_fits_with_another_pool_core(w: &WorldState) -> bool {
     if w.has_run_alone_active() {
         return false;
@@ -912,13 +848,6 @@ fn build_grant_ctx(
     }
 }
 
-/// True if `head` could fit once every running nicely task and pending task cancellation released
-/// what each holds, and every root lease released its CPUs. A lease's memory stays booked. A
-/// lease has no expected end.
-///
-/// Checks CPU (`w.pool_mc()`), host memory (`w.max_free_mem_if_drained_mb()`), and container VM
-/// memory (`reserved_cmem == 0`). While the one-time lazy `ProbeContainerVm` op is in flight,
-/// waiting helps the task so this returns `true`.
 pub(super) fn can_head_be_helped(w: &WorldState, head: QueueId, policy: PolicyBounds) -> bool {
     match head {
         QueueId::Task(tid) => {
@@ -976,9 +905,6 @@ fn unhelpable_mem_why(w: &WorldState, need_host_mem: usize, free_mem_mb: usize) 
     )
 }
 
-/// Shortfall explanation for a task that cannot be helped even if every running nicely task ends.
-/// Checks host-memory outside usage before transient CPU saturation so tasks admitted past the
-/// unhelpable head never mask why it is waiting.
 pub(super) fn unhelpable_shortfall_for_task(
     w: &WorldState,
     t: &TaskState,
@@ -1088,7 +1014,6 @@ fn held_reason(w: &WorldState, head: QueueId, task: TaskId, why: String) -> (Blo
     }
 }
 
-/// Pure Layer 3 projection: computes a fresh `SchedulePlan` from immutable `&WorldState`.
 pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     let mut plan = SchedulePlan::default();
     if w.lifecycle != crate::engine::world::ServerLifecycle::Running {
@@ -1106,14 +1031,8 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     let queue = share::hold(w, queue, &mut plan.blocked);
     let targets = compute_lease_targets(w, &queue);
 
-    // Track simulated free capacity as we plan admissions within this step.
     let mut room = SimRoom::from_world(w);
 
-    // ------------------------------------------------------------------
-    // Sub-pass 0a: Queue-first settlement of taken bytes (ADR §3 P1 #3).
-    // ------------------------------------------------------------------
-    // Remember the tokens in transit are still charged to the root (`root_charge_mc`), so
-    // `subtree_tokens(root)` already reflects `current_held + in_transit_n`!
     let mut planned_child_puts: BTreeMap<LeaseId, usize> = BTreeMap::new();
     let mut funded_children = BTreeSet::new();
     for &(owner_lid, purpose, n) in &delta.taken_for_routing {
@@ -1246,9 +1165,6 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Sub-pass 0b: Nested owner-local admissions (implicit lending + legacy task borrow).
-    // ------------------------------------------------------------------
     for (&plid, pl) in &w.leases {
         if !pl.is_eligible_owner() {
             continue;
@@ -1282,7 +1198,6 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                     armed = true;
                 }
             } else if avail_explicit > 0 && !armed {
-                // Multi-token owner funds a 2nd child's implicit slot from an explicit FIFO byte.
                 plan.takes.push(PlannedTake {
                     fifo_lease: plid,
                     accounting_owner: plid,
@@ -1294,7 +1209,6 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
             }
         }
 
-        // Also arm TransferToChild for an already-active child that still wants more tokens from pl.
         if !armed && avail_explicit > 0 {
             for (&clid, cl) in &w.leases {
                 if cl.owner == Some(OwnerId::Lease(plid)) && cl.is_active() {
@@ -1315,8 +1229,6 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         }
     }
 
-    // A nested `nicely run` whose env was scrubbed (lost `NICELY_PARENT`) borrows the enclosing
-    // task's slots, found by process ancestry: back integer commitment at lend time.
     for (&ptid, pt) in &w.tasks {
         let Some(grant) = pt.grant else { continue };
         if !pt.is_eligible_owner() {
@@ -1355,9 +1267,6 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Sub-pass 1: Unified Reclaim (across parents AND nested children).
-    // ------------------------------------------------------------------
     let queue_needy = w.debt_mc > 0
         || queue
             .iter()
@@ -1386,7 +1295,6 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                     break;
                 }
                 let h = &w.leases[&holder_id];
-                // Do not double-arm a holder that already got a take planned above.
                 let already_planned = plan.takes.iter().any(|tk| tk.fifo_lease == holder_id);
                 if already_planned || h.taker_armed.is_some() {
                     continue;
@@ -1406,12 +1314,6 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Sub-pass 2: Unified Queue Walk (run-alone exclusivity, draining oversize head,
-    //             then FIFO vs. EASY / group).
-    // ------------------------------------------------------------------
-    // `None` means lease growth is unlimited because no head is blocked. `Some((mc, mem))` holds
-    // the CPUs and memory lease growth may take.
     let mut grow_cap: Option<(u64, usize)> = None;
     if w.has_run_alone_active() {
         let alone_end_mono_ms = w.tasks.values().find_map(|t| {
@@ -1445,8 +1347,6 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                 .then_some((idx, tid, lb, kind))
         })
     {
-        // Promote the draining oversize task to the front of queue_order so status/WAIT show it
-        // as position #1.
         let mut ordered = queue.clone();
         let entry = ordered.remove(drain_idx);
         ordered.insert(0, entry);
@@ -1463,8 +1363,6 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
             &mut room,
             &mut plan,
         ) {
-            // Draining head (L7 blocking): admit nothing and allow no Grow until everything
-            // running ends, then this oversize job runs alone.
             plan.blocked
                 .insert(drain_tid, oversize_wait_reason(w, dt, drain_kind));
             plan.head = Some(HeadView {
@@ -1512,18 +1410,14 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         }
     }
 
-    // Sub-pass 3: Grow (already-running root leases only, after queue walk, respecting head cap).
     plan_grow(w, &targets, room, grow_cap, &mut plan);
     plan
 }
 
-/// Layer 3b — Explicit Commit: synchronously applies `SchedulePlan` commitments into `WorldState`
-/// before Layer 4 dispatches effects (ADR §1 P1 #1).
 pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
     let mut cdelta = CommitDelta::default();
     let now = w.now_mono_ms;
 
-    // 1. Charge wait_by for all currently waiting tasks before updating grants/blocks.
     for t in w.tasks.values_mut() {
         if t.grant.is_none() {
             let prev_reason = t.last_blocked.as_ref().map(|b| b.0);
@@ -1531,7 +1425,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
         }
     }
 
-    // 2. Commit routed takes.
     for action in &plan.routed_takes {
         match *action {
             RoutedTakeAction::ReturnToPool { from, n } => {
@@ -1578,10 +1471,8 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
         }
     }
 
-    // 2b. Commit refusals. Refused work leaves the world now, so it never stays queued.
     refuse::commit_refusals(w, &plan.refusals, now, &mut cdelta);
 
-    // 3. Commit task admissions.
     let prev_host_budget = w.host_mem_budget_mb();
     let mut admitted_unmeasured = false;
     for adm in &plan.task_admits {
@@ -1612,7 +1503,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
                 ahead_of: adm.ahead_of,
             });
         }
-        // Clear any `past_head` on other running tasks that referenced this newly started task.
         for other in w.tasks.values_mut() {
             if other.past_head == Some(QueueId::Task(adm.task)) {
                 other.past_head = None;
@@ -1632,7 +1522,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
         }
     }
 
-    // 4. Commit lease admissions (with pending capacity claims & OpIds before dispatch!).
     for ladm in &plan.lease_admits {
         let tokens = match ladm.kind {
             LeaseAdmitKind::Root { tokens } => tokens,
@@ -1674,7 +1563,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
                 if let Some(pt) = w.tasks.get_mut(&parent) {
                     *pt.legacy_children.entry(ladm.lease).or_default() += tokens;
                     pt.local_queue.retain(|&id| id != ladm.lease);
-                    // Conservation: back integer commitment at lending time!
                     if let Some(g) = pt.grant {
                         let lent = pt.legacy_lent_total();
                         let needed = ((lent as u64) * 1000).min((g.cpus as u64) * 1000);
@@ -1693,7 +1581,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
                 w.sync_debt_after_involuntary();
             }
         }
-        // Clear any `past_head` on running tasks that referenced this newly started lease.
         for other in w.tasks.values_mut() {
             if other.past_head == Some(QueueId::Lease(ladm.lease)) {
                 other.past_head = None;
@@ -1702,7 +1589,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
         cdelta.make_fifos.push((mk_op, ladm.lease, tokens));
     }
 
-    // 5. Commit TakeTokens (reclaim & transfer) with OpIds.
     for tk in &plan.takes {
         let op = w.alloc_op();
         w.pending_ops.insert(
@@ -1720,7 +1606,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
         cdelta.take_tokens.push((op, tk.fifo_lease, tk.max));
     }
 
-    // 6. Commit Grow PutTokens with OpIds and immediate root charge commitment!
     for put in &plan.puts {
         let op = w.alloc_op();
         w.pending_ops.insert(
@@ -1740,14 +1625,10 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
         cdelta.put_tokens.push((op, put.target, put.n));
     }
 
-    // The host memory debt syncs after every booking this pass made. Lease admissions and lease
-    // growth are among those bookings. A budget that stepped down this pass must count them all,
-    // or a lease booked after the sync could push reservations past the budget.
     if w.host_mem_budget_mb() < prev_host_budget {
         w.sync_host_mem_debt();
     }
 
-    // 7. Update blocked reasons for waiting tasks.
     for (&tid, reason) in &plan.blocked {
         if let Some(t) = w.tasks.get_mut(&tid)
             && t.grant.is_none()
