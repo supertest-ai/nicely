@@ -344,7 +344,8 @@ fn decide_fifo(
     }
 
     if let Some((clamped_grant, cmem_host_mb, reason, mem_floor_cpus)) = fifo_clamped(inp) {
-        let cmem_vm_mb = cmem_vm_for(inp, mem_sizing_cpus_for(inp, clamped_grant.cpus));
+        let mem_cpus = mem_sizing_cpus_for(inp, clamped_grant.cpus);
+        let cmem_vm_mb = cmem_vm_for(inp, mem_cpus);
         let need_mc = charge_mc(clamped_grant.cpus, inp.hist_peak_mc, inp.rule);
         let host_mem = clamped_grant.mem.saturating_add(cmem_host_mb);
         if effective_mc < need_mc || effective_mem < host_mem || !container_vm_fits(inp, cmem_vm_mb)
@@ -467,7 +468,8 @@ pub fn easy_widths(inp: &DecideInput) -> (usize, usize, CapReason) {
 }
 
 pub fn easy_grant_at(inp: &DecideInput, cpus: usize) -> (Grant, usize) {
-    let (grant_mem, cmem_host_mb) = split_host_mem(inp, mem_sizing_cpus_for(inp, cpus));
+    let mem_cpus = mem_sizing_cpus_for(inp, cpus);
+    let (grant_mem, cmem_host_mb) = split_host_mem(inp, mem_cpus);
     (
         Grant {
             cpus,
