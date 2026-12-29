@@ -616,6 +616,28 @@ mod tests {
     }
 
     #[test]
+    fn one_variants_fixed_field_never_vouches_for_anothers_free_text() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        enum Mode {
+            On,
+        }
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(tag = "type")]
+        enum Probe {
+            Fixed { x: Mode },
+            Free { x: String },
+        }
+        let mut scrubber = Scrubber::with_key([7; 32]);
+        let fixed = serde_json::to_value(Probe::Fixed { x: Mode::On }).unwrap();
+        assert_eq!(scrubber.guard::<Probe>(&fixed), Ok(()));
+        let free = serde_json::to_value(Probe::Free {
+            x: "/home/someone/secret".into(),
+        })
+        .unwrap();
+        assert!(scrubber.guard::<Probe>(&free).is_err());
+    }
+
+    #[test]
     fn guard_refuses_free_text_a_rebuild_missed_and_masks_private_keys() {
         let mut scrubber = Scrubber::with_key([7; 32]);
         let pkt = |error: &str| WirePacket {

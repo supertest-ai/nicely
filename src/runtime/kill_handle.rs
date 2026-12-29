@@ -304,6 +304,7 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(30))
             .expect("a read error was taken as an empty slice");
+        std::thread::sleep(Duration::from_millis(200));
         assert!(!t.is_finished(), "gave up on a slice it could not read");
         std::fs::remove_dir(dir.path().join("cgroup.events")).unwrap();
         std::fs::write(dir.path().join("cgroup.events"), "populated 0\n").unwrap();

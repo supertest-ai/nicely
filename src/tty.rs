@@ -83,6 +83,10 @@ pub(crate) fn should_create_own_pgrp() -> bool {
     classify_tty().own_pgrp
 }
 
+fn still_foreground(tty_fd: libc::c_int, pgrp: libc::pid_t) -> bool {
+    unsafe { libc::tcgetpgrp(tty_fd) == pgrp }
+}
+
 pub(crate) struct PendingTtyForeground {
     tty: Option<File>,
     caller_pgrp: libc::pid_t,
@@ -166,7 +170,7 @@ impl Drop for PendingTtyForeground {
             let mut pid = [0u8; std::mem::size_of::<libc::pid_t>()];
             if took_fg.read_exact(&mut pid).is_ok() {
                 let fd = f.as_raw_fd();
-                if unsafe { libc::tcgetpgrp(fd) } == libc::pid_t::from_ne_bytes(pid) {
+                if still_foreground(fd, libc::pid_t::from_ne_bytes(pid)) {
                     let _ = unsafe { tcsetpgrp_masked(fd, self.caller_pgrp) };
                 }
             }
@@ -214,7 +218,7 @@ impl TtyForeground {
     pub(crate) fn restore(&self) {
         if self.transferred
             && let Some(ref f) = self.tty
-            && unsafe { libc::tcgetpgrp(f.as_raw_fd()) } == self.child_pgrp
+            && still_foreground(f.as_raw_fd(), self.child_pgrp)
         {
             let _ = unsafe { tcsetpgrp_masked(f.as_raw_fd(), self.caller_pgrp) };
         }
@@ -223,7 +227,7 @@ impl TtyForeground {
     pub(crate) fn reacquire(&self) {
         if self.transferred
             && let Some(ref f) = self.tty
-            && unsafe { libc::tcgetpgrp(f.as_raw_fd()) } == self.caller_pgrp
+            && still_foreground(f.as_raw_fd(), self.caller_pgrp)
         {
             let _ = unsafe { tcsetpgrp_masked(f.as_raw_fd(), self.child_pgrp) };
         }

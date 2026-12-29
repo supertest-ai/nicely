@@ -816,6 +816,13 @@ mod tests {
         let report = export_segment(&live, out.path(), &mut Scrubber::with_key([1; 32]));
         assert_eq!(report.reason, Some("segment_open"));
         std::fs::remove_file(&live).unwrap();
+        let fresh = src
+            .path()
+            .join(format!("inputs-2023-11-14-{}-1-9.jsonl", dead_pid()));
+        std::fs::copy(&segment, &fresh).unwrap();
+        let report = export_segment(&fresh, out.path(), &mut Scrubber::with_key([1; 32]));
+        assert_eq!(report.reason, Some("segment_open"));
+        std::fs::remove_file(&fresh).unwrap();
         let compressing = segment.with_extension("jsonl.gz");
         std::fs::copy(&segment, &compressing).unwrap();
         let report = export_segment(&compressing, out.path(), &mut Scrubber::with_key([1; 32]));

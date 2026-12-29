@@ -429,6 +429,7 @@ mod tests {
         assert!(bad.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{bad}");
 
         srv.stop();
+        drop(std::net::TcpListener::bind(addr).expect("stop() left the port bound"));
         let mut replacement = StatusHttpServer::start(addr, br#"{"schema_version":1}"#.to_vec())
             .expect("replacement server should bind immediately after stop()");
         let ok = roundtrip(addr, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");

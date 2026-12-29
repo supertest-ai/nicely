@@ -410,9 +410,9 @@ pub(crate) fn serve(
                         && let Some(peer) = state.sessions.conns.get(&conn).and_then(|c| c.peer)
                         && peer.pid > 0
                     {
-                        let tracker =
+                        let pre_grant =
                             sampler::RootfulTwinTracker::new(Path::new("/sys/fs/cgroup"), peer.pid);
-                        let _ = sample_tx.send(SamplerMsg::RegisterTaskTwin(peer, tracker));
+                        let _ = sample_tx.send(SamplerMsg::RegisterTaskTwin(peer, pre_grant));
                     }
                     send_frame(&mut conns, conn, frame);
                 }
@@ -596,7 +596,7 @@ pub(crate) fn serve(
 
         for conn in closed_conns {
             conns.remove(&conn);
-            fifo_mgr.forget(conn);
+            fifo_mgr.close_unadopted_fifo(conn);
         }
 
         if state.world.lifecycle == ServerLifecycle::Exited {
@@ -881,7 +881,7 @@ impl Door {
     }
 
     pub(crate) fn quiet(&self) -> bool {
-        let _g = self.gate.lock().unwrap();
+        let _no_accept_meanwhile = self.gate.lock().unwrap();
         self.live.load(Ordering::SeqCst) == 0 && !self.waiting(0)
     }
 }
@@ -932,5 +932,40 @@ pub(crate) fn try_leave_atomic(sock: &Path, door: &Door) -> LeaveAttempt {
             }
         }
         Err(_) => LeaveAttempt::Busy,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_door_waiting_for_a_client_spends_no_cpu() {
+        use std::os::unix::thread::JoinHandleExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s.sock");
+        let door = Door::bind(&sock).unwrap();
+        let waiting = {
+            let door = door.clone();
+            thread::spawn(move || door.accept().map(|_| ()))
+        };
+        thread::sleep(Duration::from_millis(300));
+        let mut clock: libc::clockid_t = 0;
+        let mut used = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        unsafe {
+            assert_eq!(
+                libc::pthread_getcpuclockid(waiting.as_pthread_t(), &mut clock),
+                0
+            );
+            assert_eq!(libc::clock_gettime(clock, &mut used), 0);
+        }
+        UnixStream::connect(&sock).unwrap();
+        waiting.join().unwrap().unwrap();
+        let used_ms = used.tv_sec * 1000 + used.tv_nsec / 1_000_000;
+        assert!(used_ms < 100, "spent {used_ms} ms of CPU waiting");
     }
 }

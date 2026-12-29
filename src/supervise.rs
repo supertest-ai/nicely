@@ -404,7 +404,7 @@ fn raw_waitid(pid: i32, flags: libc::c_int) -> RawWaitEvent {
     }
 }
 
-fn consume_waitid_event(pid: i32, flags: libc::c_int) -> bool {
+fn consume_without_reaping(pid: i32, flags: libc::c_int) -> bool {
     let mut consume: libc::siginfo_t = unsafe { std::mem::zeroed() };
     loop {
         let crc = unsafe {
@@ -437,7 +437,7 @@ fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
         let code = si.si_code;
         if code == libc::CLD_STOPPED {
             let stop_sig = siginfo_status(&si);
-            if !consume_waitid_event(pid, libc::WSTOPPED) {
+            if !consume_without_reaping(pid, libc::WSTOPPED) {
                 continue;
             }
             return Ok(WaitNoWait::Stopped(stop_sig));
@@ -449,7 +449,7 @@ fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
             return Ok(WaitNoWait::Exited);
         }
         if code == libc::CLD_CONTINUED {
-            consume_waitid_event(pid, libc::WCONTINUED);
+            consume_without_reaping(pid, libc::WCONTINUED);
         }
     }
 }
@@ -478,7 +478,7 @@ fn poll_wait_step_with(
 fn poll_wait_step(pid: i32, flags: libc::c_int) -> WaitStep {
     poll_wait_step_with(
         || raw_waitid(pid, flags),
-        |consume_flags| consume_waitid_event(pid, consume_flags),
+        |consume_flags| consume_without_reaping(pid, consume_flags),
     )
 }
 

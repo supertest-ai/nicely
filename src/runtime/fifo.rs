@@ -74,7 +74,7 @@ impl FifoManager {
         }
     }
 
-    pub fn forget(&mut self, conn: ConnId) {
+    pub fn close_unadopted_fifo(&mut self, conn: ConnId) {
         self.received.lock().unwrap().remove(&conn);
     }
 
@@ -283,5 +283,66 @@ fn run_lease_worker(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    const LEASE: LeaseId = LeaseId(1);
+
+    fn adopted(dir: &Path) -> (FifoManager, mpsc::Receiver<WireKind>) {
+        let fifo = crate::token_fifo(&dir.join("j.fifo"), 0).unwrap();
+        let received: ReceivedFifos = Arc::default();
+        received
+            .lock()
+            .unwrap()
+            .insert(ConnId(1), OwnedFd::from(fifo));
+        let (tx, rx) = mpsc::channel();
+        let mut mgr = FifoManager::new(received, tx);
+        mgr.make_fifo(OpId(1), LEASE, ConnId(1));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(WireKind::FifoMade { .. })
+        ));
+        (mgr, rx)
+    }
+
+    fn time_until(rx: &mpsc::Receiver<WireKind>, done: impl Fn(&WireKind) -> bool) -> Duration {
+        let start = Instant::now();
+        while !done(&rx.recv_timeout(Duration::from_secs(5)).unwrap()) {}
+        start.elapsed()
+    }
+
+    #[test]
+    fn a_put_behind_a_waiting_taker_runs_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, rx) = adopted(dir.path());
+        mgr.take_tokens(OpId(2), LEASE, 1);
+        thread::sleep(Duration::from_millis(100));
+        mgr.put_tokens(OpId(3), LEASE, 1);
+        let put = time_until(&rx, |k| matches!(k, WireKind::TokensPut { n: 1, .. }));
+        assert!(
+            put < Duration::from_millis(500),
+            "put waited {put:?} behind the taker"
+        );
+    }
+
+    #[test]
+    fn a_lease_whose_fifo_failed_is_not_served_by_its_old_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, rx) = adopted(dir.path());
+        mgr.on_wire_result(&WireKind::OpFailed {
+            op: OpId(1),
+            error: String::new(),
+        });
+        mgr.put_tokens(OpId(2), LEASE, 1);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(WireKind::OpFailed { op: OpId(2), .. })
+        ));
     }
 }

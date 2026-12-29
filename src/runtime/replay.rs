@@ -742,6 +742,53 @@ mod tests {
     }
 
     #[test]
+    fn events_replay_schedules_only_the_root_servers_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ev_path = dir.path().join("events-2026-12.jsonl");
+        let task = |t: u64, name: &str, parent: serde_json::Value| {
+            serde_json::json!({
+                "t": t, "kind": "task", "run": "r", "task": name, "group": "g1",
+                "class": "gate", "cpus_min": 1, "cpus_max": 1, "mem_per_worker_mb": 0,
+                "mem_fixed_mb": 100, "width": 1, "wait_ms": 0, "duration_ms": 1000,
+                "start_ms": t - 1000, "est_ms": 1000, "cpu_ms": 500, "exit": 0,
+                "peak_mb": 50, "parent": parent
+            })
+        };
+        let lines = [
+            serde_json::json!({
+                "t": 1_700_000_000_000u64, "kind": "server_start",
+                "version": "0.8.22", "protocol": 1, "pid": 42, "sched": "group",
+                "charge_rule": "v1_peak", "feedback": false, "reserve": 1, "baseline": 0.0,
+                "mem_budget_mb": 16000,
+                "cpus_nominal": 8, "cpus_pool": 8, "pool_reason": "nominal",
+                "governed_share_floor": 4, "idle_exit_s": 600,
+                "shrink_dwell": 5, "grow_dwell": 15, "band": 2, "ema_alpha": 0.095
+            }),
+            task(1_700_000_004_000, "inner", "outer".into()),
+            task(1_700_000_005_000, "outer", serde_json::Value::Null),
+        ];
+        let body: String = lines.iter().map(|v| format!("{v}\n")).collect();
+        std::fs::write(&ev_path, body).unwrap();
+
+        let (header, packets, truth) = convert_events_jsonl_to_trace(&ev_path, None).unwrap();
+        let (effects, _) =
+            run_checked_replay(EngineState::from_header(&header), &packets, true, &truth);
+        let grants = effects
+            .iter()
+            .filter(|ef| {
+                matches!(
+                    ef,
+                    Effect::Send {
+                        frame: crate::engine::wire::ServerFrame::GrantTask { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(grants, 1, "{effects:?}");
+    }
+
+    #[test]
     fn events_jsonl_replay_adjusts_host_budget_and_books_vm_only_when_container_vm_appears() {
         let dir = tempfile::tempdir().unwrap();
         let ev_path = dir.path().join("events-2026-12.jsonl");
