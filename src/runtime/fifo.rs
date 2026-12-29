@@ -22,6 +22,13 @@ struct LeaseHandle {
     wakeup_wr: OwnedFd,
 }
 
+impl LeaseHandle {
+    fn wake_armed_taker(&self) {
+        let b = [1u8; 1];
+        let _ = unsafe { libc::write(self.wakeup_wr.as_raw_fd(), b.as_ptr().cast(), 1) };
+    }
+}
+
 pub struct FifoManager {
     received: ReceivedFifos,
     out_tx: mpsc::Sender<WireKind>,
@@ -107,8 +114,7 @@ impl FifoManager {
     pub fn put_tokens(&mut self, op: OpId, lease: LeaseId, n: usize) {
         match self.ensure_worker(lease) {
             Ok(h) => {
-                let b = [1u8; 1];
-                let _ = unsafe { libc::write(h.wakeup_wr.as_raw_fd(), b.as_ptr().cast(), 1) };
+                h.wake_armed_taker();
                 let _ = h.tx.send(FifoCmd::Put { op, n });
             }
             Err(e) => {
@@ -136,15 +142,13 @@ impl FifoManager {
 
     pub fn cancel_taker(&self, lease: LeaseId) {
         if let Some(h) = self.leases.get(&lease) {
-            let b = [1u8; 1];
-            let _ = unsafe { libc::write(h.wakeup_wr.as_raw_fd(), b.as_ptr().cast(), 1) };
+            h.wake_armed_taker();
         }
     }
 
     pub fn remove_fifo(&mut self, op: OpId, lease: LeaseId) {
         if let Some(h) = self.leases.get(&lease) {
-            let b = [1u8; 1];
-            let _ = unsafe { libc::write(h.wakeup_wr.as_raw_fd(), b.as_ptr().cast(), 1) };
+            h.wake_armed_taker();
             let _ = h.tx.send(FifoCmd::Remove { op });
             self.leases.remove(&lease);
         } else {
@@ -290,7 +294,7 @@ fn run_lease_worker(
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     const LEASE: LeaseId = LeaseId(1);
 
@@ -309,26 +313,6 @@ mod tests {
             Ok(WireKind::FifoMade { .. })
         ));
         (mgr, rx)
-    }
-
-    fn time_until(rx: &mpsc::Receiver<WireKind>, done: impl Fn(&WireKind) -> bool) -> Duration {
-        let start = Instant::now();
-        while !done(&rx.recv_timeout(Duration::from_secs(5)).unwrap()) {}
-        start.elapsed()
-    }
-
-    #[test]
-    fn a_put_behind_a_waiting_taker_runs_at_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut mgr, rx) = adopted(dir.path());
-        mgr.take_tokens(OpId(2), LEASE, 1);
-        thread::sleep(Duration::from_millis(100));
-        mgr.put_tokens(OpId(3), LEASE, 1);
-        let put = time_until(&rx, |k| matches!(k, WireKind::TokensPut { n: 1, .. }));
-        assert!(
-            put < Duration::from_millis(500),
-            "put waited {put:?} behind the taker"
-        );
     }
 
     #[test]

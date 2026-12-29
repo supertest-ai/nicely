@@ -292,10 +292,15 @@ mod tests {
 
     #[test]
     fn an_unreadable_cgroup_is_reported_and_retried_rather_than_taken_as_gone() {
+        use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let slice = dir.path().to_path_buf();
         let handle = handle_on(&slice);
-        std::fs::create_dir(slice.join("cgroup.events")).unwrap();
+        let unreadable = slice.join("unreadable");
+        let populated = slice.join("populated");
+        std::fs::create_dir(&unreadable).unwrap();
+        std::fs::write(&populated, "populated 1\n").unwrap();
+        symlink(&unreadable, slice.join("cgroup.events")).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let t = std::thread::spawn(move || {
             kill_and_wait(handle, |e| {
@@ -304,10 +309,14 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(30))
             .expect("a read error was taken as an empty slice");
-        std::thread::sleep(Duration::from_millis(200));
+        symlink(&populated, slice.join("events.next")).unwrap();
+        std::fs::rename(slice.join("events.next"), slice.join("cgroup.events")).unwrap();
+        let kill = slice.join("cgroup.kill");
+        while !t.is_finished() && std::fs::read(&kill).unwrap().is_empty() {
+            std::thread::yield_now();
+        }
         assert!(!t.is_finished(), "gave up on a slice it could not read");
-        std::fs::remove_dir(dir.path().join("cgroup.events")).unwrap();
-        std::fs::write(dir.path().join("cgroup.events"), "populated 0\n").unwrap();
+        std::fs::write(&populated, "populated 0\n").unwrap();
         t.join().unwrap();
     }
 }

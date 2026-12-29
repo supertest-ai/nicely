@@ -1,4 +1,3 @@
-// Constraint: a Docker Engine request can hang, so the command watchdog never makes one.
 use super::*;
 use crate::runtime::sampler::{RootfulTwinTracker, largest_peak_kb, read_cgroup_u64};
 
@@ -31,6 +30,8 @@ impl CommandWatch {
         let mut window = PeakWindow::new(Instant::now());
         thread::spawn(move || {
             while !stats.done.load(Relaxed) {
+                // Constraint: a Docker Engine request can hang, so this loop reads the meter's last
+                // sample and never asks the Engine itself.
                 let docker = self
                     .docker
                     .as_ref()
