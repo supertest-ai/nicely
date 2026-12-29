@@ -69,7 +69,7 @@ impl Env {
         serde_json::from_str(&fs::read_to_string(self.dir.join("s.identity.json")).ok()?).ok()
     }
 
-    fn pretend(&self, field: &str, value: &str) {
+    fn pretend_dropping_exe_inode(&self, field: &str, value: &str) {
         let mut id = self.identity().unwrap();
         id[field] = value.into();
         let id = id.as_object_mut().unwrap();
@@ -190,8 +190,8 @@ fn ensure_neither_retires_nor_runs_another_binarys_older_server() {
     let ran = e.dir.join("server-binary-ran");
     let fake = e.dir.join("fake-server-binary");
     script(&fake, &format!("#!/bin/sh\ntouch \"{}\"\n", ran.display()));
-    e.pretend("exe", &fake.display().to_string());
-    e.pretend("version", "0.2.0");
+    e.pretend_dropping_exe_inode("exe", &fake.display().to_string());
+    e.pretend_dropping_exe_inode("version", "0.2.0");
 
     ok(&e.ensure());
     assert!(!ran.exists(), "ensure ran the server's binary");

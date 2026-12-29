@@ -1891,14 +1891,14 @@ impl WorldState {
                 } else {
                     0
                 };
-                let mem_w = crate::pool::mem_width(
+                let mem_cpus = crate::pool::mem_sizing_cpus(
                     &t.want.want,
                     policy,
                     self.config.cpus_nominal,
                     credit,
                     g.cpus,
                 );
-                let expected_cmem = t.want.container_mem_at(mem_w);
+                let expected_cmem = t.want.container_mem_at(mem_cpus);
                 if t.cmem_host_mb > 0 && t.cmem_vm_mb > 0 {
                     return Err(format!(
                         "task {tid:?} double-booked container memory on both host ({}) and VM ({})",

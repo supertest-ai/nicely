@@ -997,10 +997,10 @@ impl Sec {
 
 fn distribute(left: &mut u16, h: &mut [u16], max: &[u16]) {
     while *left > 0 {
-        let hidden = |i: usize| max[i].saturating_sub(h[i]);
+        let unfilled = |i: usize| max[i].saturating_sub(h[i]);
         let Some(i) = (0..max.len())
-            .filter(|&i| h[i] > 0 && hidden(i) > 0)
-            .max_by_key(|&i| (hidden(i), std::cmp::Reverse(i)))
+            .filter(|&i| h[i] > 0 && unfilled(i) > 0)
+            .max_by_key(|&i| (unfilled(i), std::cmp::Reverse(i)))
         else {
             break;
         };

@@ -160,7 +160,7 @@ pub(crate) fn mem_cap_bound(w: &Want, cpus: usize) -> bool {
     w.mem_cap.is_some_and(|cap| mem_uncapped(w, cpus) > cap)
 }
 
-pub fn mem_width(
+pub fn mem_sizing_cpus(
     want: &Want,
     policy: PolicyBounds,
     nominal: usize,
@@ -175,8 +175,8 @@ pub fn mem_width(
     cpus.max(floor)
 }
 
-pub fn mem_width_for(inp: &DecideInput, cpus: usize) -> usize {
-    mem_width(&inp.want, inp.policy, inp.nominal, inp.credit, cpus)
+pub fn mem_sizing_cpus_for(inp: &DecideInput, cpus: usize) -> usize {
+    mem_sizing_cpus(&inp.want, inp.policy, inp.nominal, inp.credit, cpus)
 }
 
 pub fn cmem_for(inp: &DecideInput, cpus: usize) -> usize {
@@ -193,8 +193,8 @@ pub fn cmem_vm_for(inp: &DecideInput, cpus: usize) -> usize {
     }
 }
 
-pub fn cmem_vm_at_mem_width(inp: &DecideInput, cpus: usize) -> usize {
-    cmem_vm_for(inp, mem_width_for(inp, cpus))
+pub fn cmem_vm_at_mem_sizing_cpus(inp: &DecideInput, cpus: usize) -> usize {
+    cmem_vm_for(inp, mem_sizing_cpus_for(inp, cpus))
 }
 
 fn host_mem_for(inp: &DecideInput, cpus: usize) -> usize {
@@ -275,7 +275,7 @@ fn max_workers_for_vm(inp: &DecideInput) -> Option<usize> {
 pub fn fifo_clamped(inp: &DecideInput) -> Option<(Grant, usize, CapReason, usize)> {
     let w = &inp.want;
     let pool_plus_credit = inp.pool.saturating_add(inp.credit);
-    let declared = mem_width(w, PolicyBounds::Fifo, inp.nominal, inp.credit, 1);
+    let declared = mem_sizing_cpus(w, PolicyBounds::Fifo, inp.nominal, inp.credit, 1);
     let raw_host_mem = host_mem_for(inp, declared);
     let over_pool = w.cpu_min > pool_plus_credit;
     let over_mem = raw_host_mem > inp.mem_budget_mb;
@@ -344,7 +344,7 @@ fn decide_fifo(
     }
 
     if let Some((clamped_grant, cmem_host_mb, reason, mem_floor_cpus)) = fifo_clamped(inp) {
-        let cmem_vm_mb = cmem_vm_for(inp, mem_width_for(inp, clamped_grant.cpus));
+        let cmem_vm_mb = cmem_vm_for(inp, mem_sizing_cpus_for(inp, clamped_grant.cpus));
         let need_mc = charge_mc(clamped_grant.cpus, inp.hist_peak_mc, inp.rule);
         let host_mem = clamped_grant.mem.saturating_add(cmem_host_mb);
         if effective_mc < need_mc || effective_mem < host_mem || !container_vm_fits(inp, cmem_vm_mb)
@@ -467,7 +467,7 @@ pub fn easy_widths(inp: &DecideInput) -> (usize, usize, CapReason) {
 }
 
 pub fn easy_grant_at(inp: &DecideInput, cpus: usize) -> (Grant, usize) {
-    let (grant_mem, cmem_host_mb) = split_host_mem(inp, mem_width_for(inp, cpus));
+    let (grant_mem, cmem_host_mb) = split_host_mem(inp, mem_sizing_cpus_for(inp, cpus));
     (
         Grant {
             cpus,
@@ -486,11 +486,11 @@ fn decide_easy_or_group(
 ) -> Option<DecideOutput> {
     let w = &inp.want;
     let (lo, hi, base_cap_reason) = easy_widths(inp);
-    let lo_mem_w = mem_width_for(inp, lo);
+    let lo_mem_cpus = mem_sizing_cpus_for(inp, lo);
 
     if inp.run_alone {
         let (grant, cmem_host_mb) = easy_grant_at(inp, lo);
-        let cmem_vm_mb = cmem_vm_for(inp, lo_mem_w);
+        let cmem_vm_mb = cmem_vm_for(inp, lo_mem_cpus);
         let c_mc = charge_mc(lo, inp.hist_peak_mc, inp.rule);
         if c_mc > effective_mc {
             return None;
@@ -515,14 +515,14 @@ fn decide_easy_or_group(
         });
     }
 
-    if host_mem_for(inp, lo_mem_w) > inp.mem_budget_mb {
+    if host_mem_for(inp, lo_mem_cpus) > inp.mem_budget_mb {
         return None;
     }
     let mut picked = None;
     for cpus in (lo..=hi).rev() {
         let (g, cmem_host_mb) = easy_grant_at(inp, cpus);
-        let mem_w = mem_width_for(inp, cpus);
-        let cmem_vm_mb = cmem_vm_for(inp, mem_w);
+        let mem_cpus = mem_sizing_cpus_for(inp, cpus);
+        let cmem_vm_mb = cmem_vm_for(inp, mem_cpus);
         let granted_host_mem = g.mem.saturating_add(cmem_host_mb);
         let c_mc = charge_mc(cpus, inp.hist_peak_mc, inp.rule);
         if c_mc <= effective_mc
@@ -560,7 +560,7 @@ fn decide_easy_or_group(
         room_mc,
         mem_floor_cpus: inp.nominal,
         clamped: lo < w.cpu_min
-            || host_mem_for(inp, mem_width_for(inp, grant.cpus)) > inp.mem_budget_mb,
+            || host_mem_for(inp, mem_sizing_cpus_for(inp, grant.cpus)) > inp.mem_budget_mb,
     })
 }
 

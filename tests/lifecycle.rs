@@ -1000,7 +1000,7 @@ while True:
     os.rename(sys.argv[1] + ".tmp", sys.argv[1])
 "#;
 
-fn sigterm_pending(e: &Env, pid: i32) -> bool {
+fn kill_probe_and_say_if_sigterm_was_pending(e: &Env, pid: i32) -> bool {
     let report = e.dir.join("sigterm");
     unsafe { libc::kill(pid, libc::SIGUSR1) };
     until(10, "the probe reports", || report.exists());
@@ -1041,7 +1041,7 @@ fn a_pgid_that_is_not_the_clients_own_child_is_never_signalled() {
         e.ask("SHUTDOWN_IF_IDLE") != "BUSY"
     });
     assert!(
-        !sigterm_pending(&e, bystander),
+        !kill_probe_and_say_if_sigterm_was_pending(&e, bystander),
         "the server signalled a process group the client doesn't lead"
     );
 }
@@ -1112,7 +1112,7 @@ os._exit(0)
         e.ask("SHUTDOWN_IF_IDLE") != "BUSY"
     });
     let command: i32 = fs::read_to_string(&ready).unwrap().parse().unwrap();
-    let signalled = sigterm_pending(e, command);
+    let signalled = kill_probe_and_say_if_sigterm_was_pending(e, command);
     assert!(client.wait().unwrap().success());
     signalled
 }
