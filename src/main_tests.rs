@@ -1506,17 +1506,20 @@ fn a_task_is_served_only_while_its_wrapper_is_an_ancestor() {
 fn done_is_said_only_once_the_command_has_really_exited() {
     let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
     let mut calls = 0;
-    let mut saw_done = false;
+    let mut reaped_at_done = None;
+    let cmd_pid = std::cell::Cell::new(0);
     let res = supervise_with_waiter(
         {
             let mut c = Command::new("sh");
             c.args(["-c", "sleep 0.05; exit 7"]);
             c
         },
-        |_, _| {},
+        |pid, _| cmd_pid.set(pid),
         |line| {
             if line == "DONE" {
-                saw_done = true;
+                let gone = unsafe { libc::kill(cmd_pid.get(), 0) } == -1
+                    && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                reaped_at_done = Some(gone);
             }
         },
         |_pid| {
@@ -1529,9 +1532,34 @@ fn done_is_said_only_once_the_command_has_really_exited() {
         },
     );
     assert_eq!(calls, 2);
-    assert!(saw_done);
+    assert_eq!(reaped_at_done, Some(true));
     let res = res.expect("CMD starts");
     assert_eq!((res.rc, res.cancelled), (7, false));
+}
+
+#[test]
+fn cmd_does_not_inherit_the_no_job_control_marker() {
+    let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+    let out = std::env::temp_dir().join(format!("nicely-njc-{}", std::process::id()));
+    let res = supervise(
+        {
+            let mut c = Command::new("sh");
+            c.args([
+                "-c",
+                r#"printf %s "${NICELY_NO_JOB_CONTROL-unset}" > "$1""#,
+                "sh",
+            ])
+            .arg(&out)
+            .env("NICELY_NO_JOB_CONTROL", "1");
+            c
+        },
+        |_, _| {},
+        |_| {},
+    );
+    let seen = std::fs::read_to_string(&out).unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(res.expect("CMD starts").rc, 0);
+    assert_eq!(seen, "unset");
 }
 
 #[test]

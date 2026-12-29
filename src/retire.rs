@@ -40,3 +40,35 @@ fn ask(sock: &Path) -> std::io::Result<String> {
     BufReader::new(s).read_line(&mut reply)?;
     Ok(reply.trim().to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    fn retire_against_a_server_answering(reply: &'static str) -> i32 {
+        let dir = std::env::temp_dir().join(format!("nr-{}-{}", std::process::id(), reply.len()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s");
+        let listener = UnixListener::bind(&sock).unwrap();
+        crate::identity::write(&crate::identity::mine(&sock, false).unwrap()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(c.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            c.write_all(reply.as_bytes()).unwrap();
+        });
+        let rc = main(&["--when-idle".to_string()], &sock);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        rc
+    }
+
+    #[test]
+    fn retire_exits_76_against_a_server_that_predates_it() {
+        assert_eq!(retire_against_a_server_answering("{\"snapshot\":{}}\n"), 76);
+        assert_eq!(retire_against_a_server_answering("RETIRING\n"), 0);
+    }
+}

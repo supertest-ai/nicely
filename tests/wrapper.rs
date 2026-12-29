@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -1611,12 +1612,16 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
 #[test]
 fn a_top_level_nicely_run_unlinks_its_fifo_when_its_command_cannot_start() {
     let e = Env::new("run-miss", &["--pool", "4", "--mem-budget", "4000"]);
+    let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    fs::create_dir_all(&rt).unwrap();
+    fs::set_permissions(&rt, fs::Permissions::from_mode(0o755)).unwrap();
     let out = e
         .nicely(&["run", "-n", "2", "--", "./missing"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(127), "{out:?}");
-    let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    let mode = fs::metadata(&rt).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "runtime dir mode {mode:o}");
     let leftover: Vec<_> = fs::read_dir(&rt)
         .into_iter()
         .flatten()
@@ -1636,7 +1641,7 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
             "--",
             "sh",
             "-c",
-            r#"unset NICELY_CPUS; "$1" run -n 1048576 -- ./missing"#,
+            r#"unset NICELY_CPUS; "$1" run -n 1048576 -- ./missing; rc=$?; ls "$NICELY_PARENT"-r*.fifo; exit $rc"#,
             "sh",
             NICELY,
         ])
@@ -1645,6 +1650,10 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
     assert_eq!(out.status.code(), Some(127), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("./missing"), "{stderr}");
+    assert!(
+        out.stdout.is_empty(),
+        "fifo left while the task runs: {out:?}"
+    );
     let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
     let leftover: Vec<_> = fs::read_dir(&rt)
         .into_iter()

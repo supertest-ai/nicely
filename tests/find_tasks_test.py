@@ -40,7 +40,7 @@ class Classify(unittest.TestCase):
 
     def test_heavy_without_a_knob(self):
         for cmd in ("tsc --noEmit", "webpack", "vite build", "npm ci", "pnpm install",
-                    "pip install -e .", "uv sync"):
+                    "pip install -e .", "uv sync", "yarn"):
             self.check(cmd, "HEAVY", NONE)
 
     def test_light(self):
@@ -248,6 +248,16 @@ class Main(unittest.TestCase):
         self.assertEqual(len(lines), 2, out)
         self.assertTrue(lines[0].endswith("Makefile:2  t  git status  light  -"), lines[0])
         self.assertTrue(lines[1].endswith("run.sh:1  run  cargo build  HEAVY  -j {cpus}"), lines[1])
+
+    def test_only_a_moon_task_goes_without_a_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in (("moon.yml", "tasks:\n  b:\n    command: cargo build\n"),
+                               ("Makefile", "b:\n\tcargo build\n")):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            moon, make = (ft.scan(os.path.join(d, n))[0]["suggest"] for n in ("moon.yml", "Makefile"))
+        self.assertNotIn("--key", moon)
+        self.assertIn("--key", make)
 
 
 if __name__ == "__main__":

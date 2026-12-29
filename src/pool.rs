@@ -687,6 +687,24 @@ mod tests {
     }
 
     #[test]
+    fn fifo_width_caps_at_pool_plus_credit_when_the_pool_shrinks() {
+        let mut inp = base_input(want(1, 8, 0, 0), PolicyBounds::Fifo, ChargeRule::V1Peak);
+        inp.pool = 4;
+        let out = decide_mc(&inp).unwrap();
+        assert_eq!(out.cap, 4);
+        assert_eq!(out.grant.cpus, 4);
+        assert_eq!(out.cap_reason, CapReason::Pool);
+    }
+
+    #[test]
+    fn fifo_with_peak_history_leaves_workers_for_those_behind() {
+        let mut inp = base_input(want(1, 8, 0, 0), PolicyBounds::Fifo, ChargeRule::V1Peak);
+        inp.hist_peak_mc = Some(250);
+        inp.behind = 3;
+        assert_eq!(decide_mc(&inp).unwrap().grant.cpus, 2);
+    }
+
+    #[test]
     fn fifo_shares_free_capacity_with_behind_waiters_not_active_workers() {
         let mut inp = base_input(want(1, 8, 0, 0), PolicyBounds::Fifo, ChargeRule::V0Whole);
         inp.free_mc = 7_000;
@@ -863,6 +881,16 @@ mod tests {
             let out_over = decide_mc(&over).unwrap();
             assert_eq!(out_over.grant.cpus, 8, "{policy:?}");
             assert_eq!(out_over.cmem_vm_mb, 8_500, "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn a_host_oversize_task_is_granted_only_through_the_run_alone_path() {
+        for policy in [PolicyBounds::Fifo, PolicyBounds::EasyOrGroup] {
+            let mut over = base_input(want(2, 4, 1_000, 20_000), policy, ChargeRule::V0Whole);
+            assert!(decide_mc(&over).is_none(), "{policy:?}");
+            over.run_alone = true;
+            assert!(decide_mc(&over).is_some(), "{policy:?}");
         }
     }
 
