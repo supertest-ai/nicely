@@ -665,7 +665,6 @@ fn main() {
             }
             exit(lease::run(n, &options, machine_cpus))
         }
-        // Constraint: older nicely binaries don't know `top --once`, so it is never handed off.
         Some("status")
             if std::env::var_os("NICELY_HANDOFF").is_none()
                 && let Some(id) = wrapper::other_server(&sock_path()) =>
@@ -692,6 +691,7 @@ fn main() {
             if std::env::var_os("NICELY_HANDOFF").is_none()
                 && let Some(id) = wrapper::other_server(&sock_path())
             {
+                // Constraint: older nicely binaries don't know `top --once`, so it is never handed off.
                 match top_handoff(&identity::current_version(), &id, once.is_some()) {
                     TopHandoff::Stay => {}
                     TopHandoff::Handoff => exit(wrapper::exec_server_binary(&id)),
