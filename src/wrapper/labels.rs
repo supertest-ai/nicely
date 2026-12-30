@@ -96,7 +96,7 @@ fn owner_name(url: &str) -> Option<String> {
             (host, path)
         }
     };
-    if host.rsplit('@').next().is_none_or(str::is_empty) {
+    if host.is_empty() || host.ends_with('@') {
         return None;
     }
     let path = path.trim_matches('/').to_ascii_lowercase();

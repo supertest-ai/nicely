@@ -377,7 +377,7 @@ impl Docker {
         vm_grant: usize,
         oversize_if_run_alone: Option<&OversizeKind>,
     ) -> bool {
-        let alone_budget = match oversize_if_run_alone {
+        let vm_budget_when_run_alone = match oversize_if_run_alone {
             Some(
                 OversizeKind::ContainerVm { budget_mb, .. }
                 | OversizeKind::Both {
@@ -388,7 +388,7 @@ impl Docker {
             _ => None,
         };
         self.vm_budget.is_none_or(|budget| {
-            vm_grant > 0 && (vm_grant <= budget || alone_budget == Some(budget))
+            vm_grant > 0 && (vm_grant <= budget || vm_budget_when_run_alone == Some(budget))
         })
     }
 
