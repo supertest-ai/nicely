@@ -662,7 +662,6 @@ fn client_reader_thread(
             leader_start_time,
         } = frame
         {
-            // Constraint: a client in another pid namespace reports that namespace's pids.
             let leader = peer.and_then(|p| {
                 sampler::own_child_group_leader(p, peer_depth, pgid, leader_start_time)
             });

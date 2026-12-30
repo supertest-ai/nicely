@@ -329,10 +329,10 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // Constraint: a systemd scope of a nested task's own would be a sibling of its parent's,
     // outside the parent's memory measurement and MemoryMax.
     let top_level_linux = cfg!(target_os = "linux") && !nested;
-    let no_scope = (top_level_linux && !cgroup_off())
-        .then(no_user_manager)
+    let scope_missing_reason = (top_level_linux && !cgroup_off())
+        .then(user_manager_missing_reason)
         .flatten();
-    let scoped = top_level_linux && !cgroup_off() && no_scope.is_none();
+    let scoped = top_level_linux && !cgroup_off() && scope_missing_reason.is_none();
     let unscoped = top_level_linux && !scoped;
 
     let target = std::env::var_os("NICELY_PARENT").map_or_else(sock_path, PathBuf::from);
@@ -715,7 +715,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         docker: docker_usage.clone(),
     };
     let counters = stats.clone();
-    if let Some(why) = &no_scope {
+    if let Some(why) = &scope_missing_reason {
         eprintln!(
             "nicely: {why}: running without a systemd scope, so the kernel won't hold this task to \
              its grant (NICELY_CGROUP=0 runs so without this warning)"
@@ -2031,14 +2031,14 @@ fn oom_killed(unit: &str) -> bool {
 }
 
 fn server_scope() -> bool {
-    cfg!(target_os = "linux") && !cgroup_off() && no_user_manager().is_none()
+    cfg!(target_os = "linux") && !cgroup_off() && user_manager_missing_reason().is_none()
 }
 
 fn cgroup_off() -> bool {
     std::env::var("NICELY_CGROUP").as_deref() == Ok("0")
 }
 
-fn no_user_manager() -> Option<String> {
+fn user_manager_missing_reason() -> Option<String> {
     if !on_path("systemd-run") {
         return Some("systemd-run is not on PATH".into());
     }

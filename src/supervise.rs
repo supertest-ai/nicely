@@ -117,15 +117,17 @@ extern "C" fn siginfo_pipe_handler(
     let wfd = SIGINFO_PIPE_WFD.load(Ordering::Acquire);
     if wfd >= 0 {
         #[cfg(target_os = "linux")]
-        let kernel_flag_or_sender_pid =
-            i32::from(!info.is_null() && unsafe { (*info).si_code } == libc::SI_KERNEL);
+        let raised_by_kernel = !info.is_null() && unsafe { (*info).si_code } == libc::SI_KERNEL;
+        #[cfg(target_os = "linux")]
+        let f = i32::from(raised_by_kernel).to_ne_bytes();
         #[cfg(target_os = "macos")]
-        let kernel_flag_or_sender_pid = if info.is_null() {
+        let sender_pid = if info.is_null() {
             -1
         } else {
             unsafe { (*info).si_pid }
         };
-        let f = kernel_flag_or_sender_pid.to_ne_bytes();
+        #[cfg(target_os = "macos")]
+        let f = sender_pid.to_ne_bytes();
         let buf = [sig as u8, f[0], f[1], f[2], f[3]];
         let _ = unsafe { libc::write(wfd, buf.as_ptr().cast(), buf.len()) };
     }
@@ -307,13 +309,14 @@ impl PendingSignals {
                             }
                         }
                         let sig = buf[0] as i32;
-                        let kernel_flag_or_sender_pid =
-                            i32::from_ne_bytes([buf[1], buf[2], buf[3], buf[4]]);
                         #[cfg(target_os = "linux")]
-                        let from_terminal = kernel_flag_or_sender_pid != 0;
+                        let from_terminal =
+                            i32::from_ne_bytes([buf[1], buf[2], buf[3], buf[4]]) != 0;
+                        #[cfg(target_os = "macos")]
+                        let sender_pid = i32::from_ne_bytes([buf[1], buf[2], buf[3], buf[4]]);
                         #[cfg(target_os = "macos")]
                         let from_terminal =
-                            raised_by_terminal(kernel_flag_or_sender_pid, in_terminal_foreground());
+                            raised_by_terminal(sender_pid, in_terminal_foreground());
                         told.store(true, Ordering::Relaxed);
                         fwd.store(sig, Ordering::Relaxed);
                         // Constraint: the terminal sends Ctrl-C and Ctrl-\ to its whole foreground
