@@ -155,7 +155,7 @@ fn prune_old_inputs(dir: &Path, active_path: Option<&Path>, instance: &str) -> V
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(INPUT_RETENTION_DAYS * 86_400))
         .unwrap_or(UNIX_EPOCH);
-    let hour_ago = SystemTime::now() - Duration::from_millis(SEGMENT_MS);
+    let closed_before = SystemTime::now() - Duration::from_millis(SEGMENT_MS);
     let mut closed = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
@@ -168,7 +168,7 @@ fn prune_old_inputs(dir: &Path, active_path: Option<&Path>, instance: &str) -> V
         {
             if modified < cutoff {
                 let _ = std::fs::remove_file(entry.path());
-            } else if modified < hour_ago
+            } else if modified < closed_before
                 && s.ends_with(".jsonl")
                 && (s.contains(&format!("-{instance}-")) || writer_exited(&s))
             {
@@ -179,9 +179,11 @@ fn prune_old_inputs(dir: &Path, active_path: Option<&Path>, instance: &str) -> V
     closed
 }
 
+const DATED_PREFIX_LEN: usize = "inputs-YYYY-MM-DD-".len();
+
 pub(super) fn writer_exited(name: &str) -> bool {
     let pid = name
-        .get(18..)
+        .get(DATED_PREFIX_LEN..)
         .and_then(|r| r.split('-').next()?.parse::<i32>().ok());
     pid.is_some_and(|p| {
         (unsafe { libc::kill(p, 0) }) != 0

@@ -306,13 +306,25 @@ pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
     (Path::new(&id.exe) != me).then_some(id)
 }
 
+pub(super) unsafe fn take_handoff_markers() -> (Option<String>, Option<u64>) {
+    let handed = std::env::var_os("NICELY_HANDOFF").map(|v| v.to_string_lossy().into_owned());
+    let arrival_ms = std::env::var("NICELY_REQUEUE")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok());
+    unsafe {
+        std::env::remove_var("NICELY_HANDOFF");
+        std::env::remove_var("NICELY_REQUEUE");
+    }
+    (handed, arrival_ms)
+}
+
 // Constraint: a `nicely run` older than RUN_MIN_CLIENT_VERSION leaves NICELY_HANDOFF in its
 // command's environment, where a nested wrapper would take it for its own.
 fn exec_server_binary_for_run(id: &crate::identity::Identity) -> i32 {
     let min = crate::identity::parse_version(crate::identity::RUN_MIN_CLIENT_VERSION)
         .expect("RUN_MIN_CLIENT_VERSION must be valid semver");
-    let strips = crate::identity::parse_version(&id.version).is_some_and(|v| v >= min);
-    hand_to(id, strips.then(|| handoff_marker(id)))
+    let sets_marker = crate::identity::parse_version(&id.version).is_some_and(|v| v >= min);
+    hand_to(id, sets_marker.then(|| handoff_marker(id)))
 }
 
 pub fn route_run(sock: &Path, handed: Option<&str>, mem_flag: Option<&'static str>) -> Option<i32> {
@@ -578,21 +590,21 @@ fn verified_handoff(
             if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            tty.restore();
+            tty.give_terminal_to_caller();
             return Ok(1);
         }
         if libc::WIFSTOPPED(st) {
             if watch_stops {
-                tty.restore();
+                tty.give_terminal_to_caller();
                 // Constraint: a job-control shell sees the job stop only when this process stops, and may give
                 // the terminal to another job before its SIGCONT, so the foreground is checked again after.
                 unsafe { libc::raise(libc::SIGSTOP) };
-                tty.reacquire();
+                tty.give_terminal_to_child();
                 unsafe { libc::kill(-child_pid, libc::SIGCONT) };
             }
             continue;
         }
-        tty.restore();
+        tty.give_terminal_to_caller();
         if libc::WIFEXITED(st) {
             return Ok(libc::WEXITSTATUS(st));
         }

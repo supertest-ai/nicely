@@ -297,16 +297,16 @@ impl Docker {
         if !enabled {
             return Ok((None, fixed, per));
         }
-        let Some(mut engine) = Self::connect() else {
+        let Some(mut docker) = Self::connect() else {
             eprintln!("nicely: --docker requires a reachable local Linux Docker Engine socket");
             return Err(super::EXIT_UNAVAILABLE);
         };
-        engine.declared = DeclaredContainerMem {
+        docker.declared = DeclaredContainerMem {
             fixed_mb: fixed,
             per_worker_mb: per,
         };
-        let (fixed, per) = engine.booking(history, range, fixed, per);
-        Ok((Some(engine), fixed, per))
+        let (fixed, per) = docker.booking(history, range, fixed, per);
+        Ok((Some(docker), fixed, per))
     }
 
     fn connect() -> Option<Self> {

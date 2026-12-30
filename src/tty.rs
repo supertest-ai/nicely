@@ -215,7 +215,7 @@ impl TtyForeground {
         self.transferred
     }
 
-    pub(crate) fn restore(&self) {
+    pub(crate) fn give_terminal_to_caller(&self) {
         if self.transferred
             && let Some(ref f) = self.tty
             && still_foreground(f.as_raw_fd(), self.child_pgrp)
@@ -224,7 +224,7 @@ impl TtyForeground {
         }
     }
 
-    pub(crate) fn reacquire(&self) {
+    pub(crate) fn give_terminal_to_child(&self) {
         if self.transferred
             && let Some(ref f) = self.tty
             && still_foreground(f.as_raw_fd(), self.caller_pgrp)
@@ -236,6 +236,6 @@ impl TtyForeground {
 
 impl Drop for TtyForeground {
     fn drop(&mut self) {
-        self.restore();
+        self.give_terminal_to_caller();
     }
 }

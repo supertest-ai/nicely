@@ -335,7 +335,7 @@ pub(crate) fn serve(
     let mut recent_events: VecDeque<String> = VecDeque::with_capacity(RECENT_EVENTS_CAP);
     let mut seq = 0u64;
     let mut batch_id = 0u64;
-    let mut _held_start_lock: Option<File> = None;
+    let mut held_start_lock: Option<File> = None;
     let mut left_via_effect = false;
 
     loop {
@@ -558,7 +558,7 @@ pub(crate) fn serve(
                     };
                     match attempt {
                         LeaveAttempt::Left(held) => {
-                            _held_start_lock = held;
+                            held_start_lock = held;
                             left_via_effect = true;
                             if let Some(mut http) = status_http_server.take() {
                                 http.stop();
@@ -603,7 +603,7 @@ pub(crate) fn serve(
             // Constraint: a wrapper waiting on `<sock>.start` spawns a replacement server as soon
             // as it gets it, so the status port must already be free by then.
             drop(status_http_server);
-            exit_cleanup(&sock, lock, _held_start_lock, left_via_effect);
+            exit_cleanup(&sock, lock, held_start_lock, left_via_effect);
             return Ok(());
         }
     }
@@ -755,13 +755,11 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        // Constraint: PIDFD_SIGNAL_PROCESS_GROUP needs Linux 6.9; older kernels fail with EINVAL or
-        // ENOSYS and fall back to killpg.
         let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pgid as libc::c_int, 0u32) };
         if pidfd >= 0 {
             let ok = sampler::proc_key_of(expected.pid).map(|k| k.start_time)
                 == Some(expected.start_time);
-            let sent = if ok {
+            let sent_unless_unsupported = if ok {
                 let rc = unsafe {
                     libc::syscall(
                         libc::SYS_pidfd_send_signal,
@@ -787,6 +785,8 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
                 } else {
                     let err = io::Error::last_os_error().raw_os_error();
                     if matches!(err, Some(libc::EINVAL) | Some(libc::ENOSYS)) {
+                        // Constraint: PIDFD_SIGNAL_PROCESS_GROUP needs Linux 6.9; older kernels fail
+                        // with EINVAL or ENOSYS, so None falls back to killpg.
                         None
                     } else {
                         Some(false)
@@ -796,7 +796,7 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
                 Some(false)
             };
             unsafe { libc::close(pidfd as libc::c_int) };
-            if let Some(res) = sent {
+            if let Some(res) = sent_unless_unsupported {
                 return res;
             }
         }

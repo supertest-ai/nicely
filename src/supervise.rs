@@ -685,9 +685,9 @@ fn supervise_inner(
 
     let waited = wait_exited_nowait_with(child_pid, wait_fn, |stop_sig| {
         if watch_stops {
-            tty.restore();
+            tty.give_terminal_to_caller();
             unsafe { libc::raise(libc::SIGSTOP) };
-            tty.reacquire();
+            tty.give_terminal_to_child();
             unsafe { libc::killpg(child_pid, libc::SIGCONT) };
             return StopDecision::Continue;
         }
@@ -711,7 +711,7 @@ fn supervise_inner(
     let status = match waited {
         Ok(WaitNoWait::Stopped(stop_sig)) => {
             stopped_sig = Some(stop_sig);
-            tty.restore();
+            tty.give_terminal_to_caller();
             cancelled |= cancelled_flag.load(Ordering::Relaxed);
             report("DONE");
             report(&format!("STOPPED {}", stop_sig_name(stop_sig)));
@@ -727,14 +727,14 @@ fn supervise_inner(
                 signal_task(child_pid, own_pgrp, libc::SIGTERM, true);
                 cancelled = true;
             }
-            tty.restore();
+            tty.give_terminal_to_caller();
             cancelled |= cancelled_flag.load(Ordering::Relaxed);
             report("DONE");
             child.wait().unwrap()
         }
         Err(_) => {
             let st = child.wait().unwrap();
-            tty.restore();
+            tty.give_terminal_to_caller();
             cancelled = cancelled_flag.load(Ordering::Relaxed);
             report("DONE");
             st

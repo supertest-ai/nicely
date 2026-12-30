@@ -344,12 +344,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             return 70;
         }
     }
-    let mut handed = std::env::var_os("NICELY_HANDOFF").map(|v| v.to_string_lossy().into_owned());
-    unsafe { std::env::remove_var("NICELY_HANDOFF") };
-    let handed_arrival_ms = std::env::var("NICELY_REQUEUE")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok());
-    unsafe { std::env::remove_var("NICELY_REQUEUE") };
+    let (mut handed, handed_arrival_ms) = unsafe { handoff::take_handoff_markers() };
     if let Some(ms) = handed_arrival_ms {
         handoff::REQUEUE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
     }

@@ -20,7 +20,7 @@
   "src/runtime/mod.rs": [858],
   "src/runtime/sampler.rs": [1897],
   "src/top.rs": [1940],
-  "src/wrapper.rs": [2891]
+  "src/wrapper.rs": [2886]
  },
  "too_many_lines": {
   "src/bench.rs::analyze": [223],
@@ -52,7 +52,7 @@
   "src/top.rs::running_table": [220],
   "src/top.rs::section": [109],
   "src/top.rs::title_line": [117],
-  "src/wrapper.rs::main": [618],
+  "src/wrapper.rs::main": [613],
   "src/wrapper.rs::nested": [201],
   "src/wrapper.rs::size_memory": [124]
  }
