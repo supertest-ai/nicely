@@ -216,16 +216,23 @@ fn waiting_is_unsafe(sock: &Path, server_pid: i32) -> bool {
     false
 }
 
+pub(super) enum HandOffOutcome {
+    ContinueHere,
+    ExitWith(i32),
+}
+
 pub(super) fn hand_off(
     sock: &Path,
     required_ver: Option<MinServerVersion>,
     supervised: bool,
-) -> Option<i32> {
+) -> HandOffOutcome {
     let mut last_announced: Option<Instant> = None;
     let mut checked_pid: Option<i32> = None;
 
     loop {
-        let id = other_server(sock)?;
+        let Some(id) = other_server(sock) else {
+            return HandOffOutcome::ContinueHere;
+        };
         let Some(req) = incompatible_flag(required_ver, &id.version) else {
             let my_ver = crate::identity::current_version();
             if !supervised
@@ -233,9 +240,9 @@ pub(super) fn hand_off(
                 && crate::identity::newer(&my_ver, &id.version)
                 && retired(sock)
             {
-                return None;
+                return HandOffOutcome::ContinueHere;
             }
-            return Some(exec_server_binary(&id));
+            return HandOffOutcome::ExitWith(exec_server_binary(&id));
         };
 
         let refuse = || {
@@ -243,7 +250,7 @@ pub(super) fn hand_off(
                 "{}",
                 skew_message(id.pid, &id.version, req.flag, req.version, true)
             );
-            Some(EXIT_SERVER_TOO_OLD)
+            HandOffOutcome::ExitWith(EXIT_SERVER_TOO_OLD)
         };
 
         if supervised || id.supervised || server_predates_shutdown_if_idle(&id.version) {
@@ -251,9 +258,11 @@ pub(super) fn hand_off(
         }
 
         match try_retire(sock) {
-            RetireOutcome::Retired => return None,
+            RetireOutcome::Retired => return HandOffOutcome::ContinueHere,
             RetireOutcome::Refused => return refuse(),
-            RetireOutcome::Disconnected if other_server(sock).is_none() => return None,
+            RetireOutcome::Disconnected if other_server(sock).is_none() => {
+                return HandOffOutcome::ContinueHere;
+            }
             RetireOutcome::Disconnected => {}
             RetireOutcome::Busy | RetireOutcome::TimedOut => {
                 if checked_pid != Some(id.pid) {

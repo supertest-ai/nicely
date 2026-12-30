@@ -3,7 +3,7 @@ mod handoff;
 mod share;
 mod slice;
 mod watch;
-use handoff::hand_off;
+use handoff::{HandOffOutcome, hand_off};
 pub use handoff::{exec_server_binary, other_server, route_run, server_to_hand_to};
 pub(crate) use slice::{GATE_ARG, launch as launch_gate, reap_task_slice, sweep_stale_slices};
 
@@ -353,7 +353,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let conn = loop {
         if !nested
             && handed.is_none()
-            && let Some(rc) = hand_off(&target, required_ver, supervised)
+            && let HandOffOutcome::ExitWith(rc) = hand_off(&target, required_ver, supervised)
         {
             return rc;
         }
@@ -2076,7 +2076,7 @@ fn reconnect(
             Ok(s) => {
                 if other_server(sock).is_some() {
                     drop(s);
-                    if let Some(rc) = hand_off(sock, required_ver, supervised) {
+                    if let HandOffOutcome::ExitWith(rc) = hand_off(sock, required_ver, supervised) {
                         return Err(rc);
                     }
                     continue;
@@ -2087,7 +2087,7 @@ fn reconnect(
                 AutostartOutcome::Connected(s) => return Ok(s),
                 AutostartOutcome::HandOff(rc) => return Err(rc),
                 AutostartOutcome::Retry => {
-                    if let Some(rc) = hand_off(sock, required_ver, supervised) {
+                    if let HandOffOutcome::ExitWith(rc) = hand_off(sock, required_ver, supervised) {
                         return Err(rc);
                     }
                     continue;
