@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::sync::{Condvar, Mutex};
 
-fn lock_path(slice: &str) -> PathBuf {
+pub(super) fn lock_path(slice: &str) -> PathBuf {
     lock_dir().join(format!("{slice}.lock"))
 }
 
@@ -29,25 +29,34 @@ pub(super) struct SliceLock {
 }
 
 impl SliceLock {
-    pub(super) fn take(path: &Path) -> io::Result<SliceLock> {
+    fn open_or_create(path: &Path) -> io::Result<File> {
         if let Some(dir) = path.parent() {
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)?;
         }
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+    }
+
+    pub(super) fn take(path: &Path) -> io::Result<SliceLock> {
         loop {
-            let file = File::options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(path)?;
+            let file = Self::open_or_create(path)?;
             if let Some(lock) = Self::lock_if_current(file, path)? {
                 return Ok(lock);
             }
         }
+    }
+
+    pub(super) fn create_and_try_take(path: &Path) -> io::Result<Option<SliceLock>> {
+        Self::open_or_create(path)?;
+        Self::try_take(path)
     }
 
     pub(super) fn try_take(path: &Path) -> io::Result<Option<SliceLock>> {
@@ -138,6 +147,13 @@ pub(super) enum Registration {
     Kept,
     Refused,
     Lost,
+}
+
+pub(super) fn open_kill_file(cgroup: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(cgroup.join("cgroup.kill"))
 }
 
 pub(super) fn register(server: &UnixStream, slice: &str, kill: BorrowedFd) -> Registration {
@@ -271,6 +287,24 @@ fn parse_slice_pid(name: &str) -> Option<i32> {
         .parse::<i32>()
         .ok()
         .filter(|&pid| pid > 0)
+}
+
+pub(super) fn inside_a_task() -> bool {
+    std::fs::read_to_string("/proc/self/cgroup")
+        .is_ok_and(|membership| membership.trim_end().split('/').any(is_task_scope))
+}
+
+fn is_task_scope(unit: &str) -> bool {
+    unit.strip_prefix("nicely-")
+        .and_then(|rest| rest.strip_suffix(".scope"))
+        .is_some_and(|pid| pid.parse::<u32>().is_ok())
+}
+
+pub(super) fn kill_and_stop(name: &str, cgroup: &Path) {
+    // Constraint: `systemctl stop` alone waits out each unit's 90 s stop timeout for a container
+    // whose PID 1 ignores SIGTERM. cgroup.kill needs Linux 5.14+.
+    let _ = std::fs::write(cgroup.join("cgroup.kill"), "1");
+    super::stop_slice(name);
 }
 
 pub(crate) fn sweep_stale_slices() {

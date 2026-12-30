@@ -65,6 +65,8 @@ pub struct LeaseState {
     pub user: Option<UserId>,
     pub pgid: Option<i32>,
     pub leader_start_time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_cgroup: Option<String>,
     pub phase: LeasePhase,
     pub owner: Option<OwnerId>,
     pub implicit: ImplicitSlot,
@@ -110,6 +112,7 @@ impl LeaseState {
             user,
             pgid: None,
             leader_start_time: None,
+            kill_cgroup: None,
             phase: LeasePhase::Waiting,
             owner,
             implicit: ImplicitSlot::SelfHeld,
@@ -223,9 +226,6 @@ impl WorldState {
         let lent_bytes = l.lent_bytes.clone();
         let lent_implicit_from_explicit = l.lent_implicit_from_explicit.clone();
         let local_queue: Vec<LeaseId> = l.local_queue.iter().copied().collect();
-        let pgid = l.pgid;
-        let leader_start = l.leader_start_time;
-        let eof = l.eof;
         let taker_armed = l.taker_armed;
         let root_charge_mc = l.root_charge_mc;
 
@@ -522,34 +522,6 @@ impl WorldState {
             LeasePhase::Waiting | LeasePhase::Closing(_) => unreachable!(),
         }
 
-        if cancelled {
-            if let Some(pg) = pgid {
-                let leader = leader_start.map(|st| ProcKey {
-                    pid: pg,
-                    start_time: st,
-                });
-                let kill_op = self.alloc_op();
-                self.pending_ops.insert(
-                    kill_op,
-                    PendingOp::Kill {
-                        target: OwnerId::Lease(lease),
-                        pgid: pg,
-                        charge_mc: 0,
-                        mem_mb: 0,
-                        releasable_mem_mb: 0,
-                        container_mem_mb: 0,
-                        run_alone: false,
-                    },
-                );
-                cs.awaiting_kill = Some(kill_op);
-                delta
-                    .immediate_kills
-                    .push((kill_op, OwnerId::Lease(lease), pg, leader));
-            } else if self.leases[&lease].grant_sent && !eof {
-                cs.awaiting_eof = true;
-            }
-        }
-
         if let Some(l) = self.leases.get_mut(&lease) {
             l.cancelled = l.cancelled || cancelled;
             l.issued_explicit = 0;
@@ -561,6 +533,9 @@ impl WorldState {
             l.phase = LeasePhase::Closing(cs);
         }
 
+        if cancelled || self.leases[&lease].kill_cgroup.is_some() {
+            self.kill_closing_lease(lease, delta);
+        }
         if cancelled {
             for ch in all_children {
                 self.begin_close_lease(ch, true, delta);
@@ -570,52 +545,56 @@ impl WorldState {
         self.try_finalize_closing_lease(lease, delta);
     }
 
-    pub(super) fn propagate_cancel_to_closing(&mut self, lease: LeaseId, delta: &mut WorldDelta) {
-        let (pgid, leader_start, grant_sent, eof) = {
-            let Some(l) = self.leases.get_mut(&lease) else {
-                return;
-            };
+    fn propagate_cancel_to_closing(&mut self, lease: LeaseId, delta: &mut WorldDelta) {
+        if let Some(l) = self.leases.get_mut(&lease) {
             l.cancelled = true;
-            (l.pgid, l.leader_start_time, l.grant_sent, l.eof)
+            self.kill_closing_lease(lease, delta);
+        }
+    }
+
+    pub(super) fn kill_closing_lease(&mut self, lease: LeaseId, delta: &mut WorldDelta) {
+        let Some(l) = self.leases.get_mut(&lease) else {
+            return;
         };
-        if let Some(pg) = pgid {
-            let already = matches!(
-                self.leases.get(&lease).map(|l| &l.phase),
-                Some(LeasePhase::Closing(cs)) if cs.awaiting_kill.is_some()
-            );
-            if !already {
-                let leader = leader_start.map(|st| ProcKey {
-                    pid: pg,
-                    start_time: st,
-                });
-                let kill_op = self.alloc_op();
-                self.pending_ops.insert(
-                    kill_op,
-                    PendingOp::Kill {
-                        target: OwnerId::Lease(lease),
-                        pgid: pg,
-                        charge_mc: 0,
-                        mem_mb: 0,
-                        releasable_mem_mb: 0,
-                        container_mem_mb: 0,
-                        run_alone: false,
-                    },
-                );
-                if let Some(l) = self.leases.get_mut(&lease)
-                    && let LeasePhase::Closing(ref mut cs) = l.phase
-                {
-                    cs.awaiting_kill = Some(kill_op);
-                }
-                delta
-                    .immediate_kills
-                    .push((kill_op, OwnerId::Lease(lease), pg, leader));
-            }
-        } else if grant_sent
-            && !eof
-            && let Some(l) = self.leases.get_mut(&lease)
+        let LeasePhase::Closing(ref mut cs) = l.phase else {
+            return;
+        };
+        if cs.awaiting_kill.is_some() {
+            return;
+        }
+        if l.kill_cgroup.is_none() && l.pgid.is_none() {
+            cs.awaiting_eof = l.grant_sent && !l.eof;
+            return;
+        }
+        let (conn, pgid, leader_start) = (l.conn, l.pgid, l.leader_start_time);
+        let slice_to_kill = l.kill_cgroup.is_some();
+        if slice_to_kill && !l.done {
+            delta.immediate_slice_stops.extend(l.peer);
+        }
+        let target = OwnerId::Lease(lease);
+        let op = self.alloc_op();
+        self.pending_ops.insert(
+            op,
+            PendingOp::Kill {
+                target,
+                pgid: pgid.unwrap_or(0),
+                charge_mc: 0,
+                mem_mb: 0,
+                releasable_mem_mb: 0,
+                container_mem_mb: 0,
+                run_alone: false,
+            },
+        );
+        if let Some(l) = self.leases.get_mut(&lease)
             && let LeasePhase::Closing(ref mut cs) = l.phase
         {
-            cs.awaiting_eof = true;
+            cs.awaiting_kill = Some(op);
+        }
+        if slice_to_kill {
+            delta.immediate_slice_kills.push((op, target, conn));
+        } else if let Some(pid) = pgid {
+            let leader = leader_start.map(|start_time| ProcKey { pid, start_time });
+            delta.immediate_kills.push((op, target, pid, leader));
         }
     }
 

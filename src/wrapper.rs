@@ -1,10 +1,12 @@
 mod docker;
 mod handoff;
+mod run_slice;
 mod share;
 mod slice;
 mod watch;
 use handoff::{HandOffOutcome, hand_off};
 pub use handoff::{exec_server_binary, other_server, route_run, server_to_hand_to};
+pub(crate) use run_slice::RunSlice;
 pub(crate) use slice::{GATE_ARG, launch as launch_gate, reap_task_slice, sweep_stale_slices};
 
 use crate::pool::{self, Grant, Want};
@@ -578,16 +580,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     );
     let cpu_limit = std::env::var("NICELY_CPU_LIMIT").as_deref() != Ok("none");
     // Constraint: systemd reads `-` in a slice name as nesting, hence `_`.
-    let slice = format!("nicely_{unit_pid}.slice");
-    let slice_lock = scoped.then(|| slice::lock_and_sweep(&slice)).flatten();
-    let sliced = slice_lock.is_some() && start_slice(&slice, grant.cpus, slice_cap, cpu_limit);
+    let slice_name = format!("nicely_{unit_pid}.slice");
+    let slice_lock = scoped.then(|| slice::lock_and_sweep(&slice_name)).flatten();
+    let sliced = slice_lock.is_some() && start_slice(&slice_name, grant.cpus, slice_cap, cpu_limit);
     let registered = if sliced && governed {
-        up.register_kill_handle(&slice, unit_pid)
+        up.register_kill_handle(&slice_name, unit_pid)
     } else {
         slice::Registration::Refused
     };
     if registered == slice::Registration::Lost {
-        stop_slice(&slice);
+        stop_slice(&slice_name);
         drop(slice_lock);
         eprintln!(
             "nicely: the server went away before {} started, so nothing would stop what it leaves \
@@ -600,7 +602,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         slice::Registration::Kept => match slice::Gate::new() {
             Ok(gate) => Some(gate),
             Err(err) => {
-                stop_slice(&slice);
+                stop_slice(&slice_name);
                 drop(slice_lock);
                 eprintln!(
                     "nicely: cannot make the launch gate for {} ({err}), so nothing would keep it \
@@ -627,27 +629,18 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         )
     };
     if scoped {
-        let mut pre: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "--unit", &unit]
-            .map(String::from)
-            .into();
+        let mut scope_options = vec![];
         if sliced {
-            pre.push(format!("--slice={slice}"));
+            scope_options.push(format!("--slice={slice_name}"));
         } else if cpu_limit {
-            pre.extend(["-p".to_string(), format!("CPUQuota={}%", grant.cpus * 100)]);
+            scope_options.extend(["-p".to_string(), format!("CPUQuota={}%", grant.cpus * 100)]);
         }
         if cap > 0 && !sliced {
             for p in [format!("MemoryMax={cap}M"), "MemorySwapMax=0".into()] {
-                pre.extend(["-p".to_string(), p]);
+                scope_options.extend(["-p".to_string(), p]);
             }
         }
-        pre.push("--".into());
-        if let Some(gate) = &gate {
-            pre.extend(gate.launcher());
-        }
-        // Constraint: Chromium moves itself into a scope of its own over the session bus, escaping the
-        // limits. systemd-run itself needs the bus, so only CMD loses it.
-        pre.extend(["env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent"].map(String::from));
-        argv.splice(0..0, pre);
+        argv.splice(0..0, scope_launcher(&unit, scope_options, gate.as_ref()));
     }
     let mut c = Command::new(&argv[0]);
     if let Some(gate) = &gate {
@@ -668,7 +661,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         c.env("DBUS_SESSION_BUS_ADDRESS", user_bus());
     }
     if sliced {
-        c.env("NICELY_CGROUP_PARENT", &slice);
+        c.env("NICELY_CGROUP_PARENT", &slice_name);
     } else if !nested {
         c.env_remove("NICELY_CGROUP_PARENT");
     }
@@ -689,7 +682,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         c.env("NICELY_TASK_ID", &task_id);
         c.env(
             "NICELY_CONTAINER_ARGS",
-            container_args(sliced.then_some(slice.as_str()), container_cap, &task_id),
+            container_args(sliced.then_some(&*slice_name), container_cap, &task_id),
         );
     } else {
         c.env("NICELY_TASK_ID", &task_id);
@@ -778,16 +771,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             stats.throttled_seen.store(true, Relaxed);
         }
         if leftovers.0 {
-            eprintln!("{}", format_leftover_warning(&slice, &leftovers.1));
+            eprintln!("{}", format_leftover_warning(&slice_name, &leftovers.1));
         }
         let oom = std::fs::read_to_string(format!("{cg}/memory.events")).is_ok_and(|v| {
             v.lines()
                 .any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n != "0"))
         });
-        // Constraint: `systemctl stop` alone waits out each unit's 90 s stop timeout for a container
-        // whose PID 1 ignores SIGTERM. cgroup.kill needs Linux 5.14+.
-        let _ = std::fs::write(format!("{cg}/cgroup.kill"), "1");
-        stop_slice(&slice);
+        slice::kill_and_stop(&slice_name, Path::new(&cg));
         (oom, detected, leftovers.0)
     } else {
         (false, false, false)
@@ -1827,6 +1817,19 @@ fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
     on_path("busctl") && start() && wait_for_start_job()
 }
 
+fn scope_launcher(unit: &str, options: Vec<String>, gate: Option<&slice::Gate>) -> Vec<String> {
+    let mut argv: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "--unit", unit]
+        .map(String::from)
+        .into();
+    argv.extend(options);
+    argv.push("--".into());
+    argv.extend(gate.iter().flat_map(|gate| gate.launcher()));
+    // Constraint: Chromium moves itself into a scope of its own over the session bus, leaving its
+    // task's cgroup. systemd-run itself needs the bus, so only CMD loses it.
+    argv.extend(["env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent"].map(String::from));
+    argv
+}
+
 pub(super) fn stop_slice(name: &str) -> bool {
     systemctl()
         .args(["stop", name])
@@ -2162,27 +2165,22 @@ impl Up {
         }
     }
 
-    fn register_kill_handle(&self, slice: &str, unit_pid: i32) -> slice::Registration {
-        use std::os::unix::fs::OpenOptionsExt;
-        let Ok(kill) = OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(Path::new(&slice_cgroup(unit_pid)).join("cgroup.kill"))
-        else {
+    fn register_kill_handle(&self, slice_name: &str, unit_pid: i32) -> slice::Registration {
+        let Ok(kill) = slice::open_kill_file(Path::new(&slice_cgroup(unit_pid))) else {
             return slice::Registration::Refused;
         };
         let guard = self.stream.lock().unwrap();
         let Some(s) = guard.as_ref() else {
             return slice::Registration::Lost;
         };
-        let got = slice::register(s, slice, std::os::fd::AsFd::as_fd(&kill));
-        if got == slice::Registration::Refused {
+        let registration = slice::register(s, slice_name, std::os::fd::AsFd::as_fd(&kill));
+        if registration == slice::Registration::Refused {
             eprintln!(
-                "nicely: warning: the server refused {slice}'s kill handle, so it can't stop work \
+                "nicely: warning: the server refused {slice_name}'s kill handle, so it can't stop work \
                  this task leaves behind if this wrapper dies"
             );
         }
-        got
+        registration
     }
 
     fn finish_and_read_daemon_stats(&self) -> (Option<u64>, Option<usize>, Option<u64>) {

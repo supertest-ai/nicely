@@ -435,6 +435,14 @@ Key behavioral details:
   - A server older than `0.11.1` predates these flags. `nicely run` refuses that server with exit
     `76` instead of handing off. The refusal also covers an older server still running from this
     binary's own path after an upgrade in place.
+- **Own slice (Linux):** A top-level `CMD` runs in its own systemd slice, `nicely_<pid>.slice`, as
+  a task's does. A memory limit on the caller's cgroup therefore doesn't apply to it. Inside a
+  running task or another `nicely run`, `CMD` stays in the scope it is already in. The slice sets
+  no CPU or memory limit. Anything `CMD` leaves running is killed when `CMD` exits or when
+  `nicely run` dies. `CMD` can't reach the user's D-Bus session bus. Without a scope
+  (`NICELY_CGROUP=0`, no `systemd-run`, `busctl` or user bus, a sandbox's pid namespace, a kernel
+  before 5.14, or another wrapper holding the slice's lock), `CMD` stays in the caller's cgroup and
+  what it leaves behind keeps running.
 - **Watching it:** A top-level lease holding tokens is one row in `nicely top`'s Running pane. The
   row's task is `<task> [run]`. The row's CPUs are the tokens the lease holds now. The lease
   also appears in `nicely status --json` (`leases`) and in each `sample` event record (`leases`).
@@ -723,7 +731,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files in the running server'
 | `NICELY_LABEL` | Wrapper | Run label shown in `top`/`status` and event records (default: current git branch, else repo/cwd basename). |
 | `NICELY_GROUP` | Wrapper | Run group ID for `--sched group` (default: nearest `moon` ancestor PID, else wrapper PID). Exported to `CMD`. |
 | `NICELY_SOCK` | All commands | Unix socket path (default: `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`, falling back to `$TMPDIR` then `/tmp`). |
-| `NICELY_CGROUP` | Wrapper, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. Without it, a task that can't get a scope (no `systemd-run` on `PATH`, or no user bus at `/run/user/<uid>/bus`) still asks the server and runs at its grant, and prints one warning saying why; with `NICELY_CGROUP=0` it does so without the warning. Either way the task is marked `unscoped` in `nicely status --json`, counted in `/v1/status` `running_unscoped`, and recorded with `unscoped: true` in its `task` event. |
+| `NICELY_CGROUP` | Wrapper, `run`, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog), for `nicely run` commands and for auto-started servers. Without it, a task that can't get a scope (no `systemd-run` on `PATH`, or no user bus at `/run/user/<uid>/bus`) still asks the server and runs at its grant, and prints one warning saying why; with `NICELY_CGROUP=0` it does so without the warning. Either way the task is marked `unscoped` in `nicely status --json`, counted in `/v1/status` `running_unscoped`, and recorded with `unscoped: true` in its `task` event. |
 | `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task slices (relying on worker counts alone). |
 | `NICELY_CONTAINER_ARGS` | Exported to `CMD` | Docker flags for the task's containers, for unquoted `docker run $NICELY_CONTAINER_ARGS ...`. See "Docker and other daemons". |
 | `NICELY_TASK_ID` | Wrapper (nested), exported to `CMD` | The task's ID, as in `--label=nicely.task=<id>` (see `NICELY_CONTAINER_ARGS` above); inherited by nested tasks, unset when ungoverned. |
