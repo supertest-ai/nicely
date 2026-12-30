@@ -3670,6 +3670,7 @@ anon_thp 2097152
                          pagetables_mb: u64,
                          sock_mb: u64| {
             let kernel_mb = slab_recl_mb + slab_unrecl_mb + pagetables_mb + 2 + 16;
+            let unevictable_overlapping_anon_mb = anon_mb;
             format!(
                 "anon {}\nfile {}\nkernel {}\nkernel_stack {}\npagetables {}\n\
                  percpu 0\nsock {}\nvmalloc 0\nshmem {}\nzswap {}\n\
@@ -3690,7 +3691,7 @@ anon_thp 2097152
                 (anon_mb / 2) * mib,
                 (file_mb / 2) * mib,
                 (file_mb / 2) * mib,
-                anon_mb * mib,
+                unevictable_overlapping_anon_mb * mib,
                 slab_recl_mb * mib,
                 slab_unrecl_mb * mib,
                 (slab_recl_mb + slab_unrecl_mb) * mib,

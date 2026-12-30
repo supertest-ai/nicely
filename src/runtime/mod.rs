@@ -1,6 +1,7 @@
 pub mod fifo;
 pub mod http_status;
 mod kill_handle;
+mod pgid_kill;
 pub mod replay;
 pub mod sampler;
 
@@ -429,7 +430,7 @@ pub(crate) fn serve(
                 } => {
                     let wtx = wire_tx.clone();
                     thread::spawn(move || {
-                        let killed = kill_handle::safe_kill_pgid(pgid, leader);
+                        let killed = pgid_kill::safe_kill_pgid(pgid, leader);
                         let _ = wtx.send(WireKind::KillDone { op, target, killed });
                     });
                 }

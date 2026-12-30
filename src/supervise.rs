@@ -310,8 +310,12 @@ impl PendingSignals {
                         }
                         let sig = buf[0] as i32;
                         #[cfg(target_os = "linux")]
-                        let from_terminal =
+                        let raised_by_kernel =
                             i32::from_ne_bytes([buf[1], buf[2], buf[3], buf[4]]) != 0;
+                        // Constraint: Linux itself raises SIGINT and SIGQUIT only for a terminal's
+                        // Ctrl-C and Ctrl-\, the two signals this decides.
+                        #[cfg(target_os = "linux")]
+                        let from_terminal = raised_by_kernel;
                         #[cfg(target_os = "macos")]
                         let sender_pid = i32::from_ne_bytes([buf[1], buf[2], buf[3], buf[4]]);
                         #[cfg(target_os = "macos")]
@@ -410,7 +414,7 @@ fn raw_waitid(pid: i32, flags: libc::c_int) -> RawWaitEvent {
     }
 }
 
-fn consume_without_reaping(pid: i32, flags: libc::c_int) -> bool {
+fn try_consume_without_reaping(pid: i32, flags: libc::c_int) -> bool {
     let mut consume: libc::siginfo_t = unsafe { std::mem::zeroed() };
     loop {
         let crc = unsafe {
@@ -443,7 +447,7 @@ fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
         let code = si.si_code;
         if code == libc::CLD_STOPPED {
             let stop_sig = siginfo_status(&si);
-            if !consume_without_reaping(pid, libc::WSTOPPED) {
+            if !try_consume_without_reaping(pid, libc::WSTOPPED) {
                 continue;
             }
             return Ok(WaitNoWait::Stopped(stop_sig));
@@ -455,7 +459,7 @@ fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
             return Ok(WaitNoWait::Exited);
         }
         if code == libc::CLD_CONTINUED {
-            consume_without_reaping(pid, libc::WCONTINUED);
+            try_consume_without_reaping(pid, libc::WCONTINUED);
         }
     }
 }
@@ -484,7 +488,7 @@ fn poll_wait_step_with(
 fn poll_wait_step(pid: i32, flags: libc::c_int) -> WaitStep {
     poll_wait_step_with(
         || raw_waitid(pid, flags),
-        |consume_flags| consume_without_reaping(pid, consume_flags),
+        |consume_flags| try_consume_without_reaping(pid, consume_flags),
     )
 }
 

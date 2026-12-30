@@ -17,7 +17,7 @@
   "src/engine/schedule.rs": [1553],
   "src/engine/schedule/policies.rs": [846],
   "src/engine/world.rs": [1898],
-  "src/runtime/mod.rs": [801],
+  "src/runtime/mod.rs": [802],
   "src/runtime/sampler.rs": [1897],
   "src/top.rs": [1940],
   "src/wrapper.rs": [2883]
