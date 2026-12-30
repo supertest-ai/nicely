@@ -16,7 +16,7 @@ This file collects what the next release changes, so its notes are complete when
   - The command can't reach the user's D-Bus session bus.
   - `NICELY_CGROUP=0` keeps the old placement for one command. See
     [Jobserver leases](docs/reference.md#jobserver-leases-nicely-run).
-  - A request runs through the running server's binary, so this needs a 0.12.2 server.
+  - `nicely run` hands off to the running server's binary, so the server must be 0.12.2 or newer.
 
 ### Fixes
 
