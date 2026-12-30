@@ -744,6 +744,54 @@ fn an_unmeasured_task_is_granted_what_it_declared_whatever_its_history_says() {
     assert!((300..900).contains(&mem), "{mem} MB");
 }
 
+#[test]
+fn unmeasured_runs_time_later_requests_but_never_size_them() {
+    let e = Env::new("unmeashist", &["--pool", "8", "--mem-budget", "4000"]);
+    let run = |flags: &[&str]| {
+        let mut args = vec!["--cpus", "2..8", "--key", "h"];
+        args.extend(flags);
+        args.extend(["--", "true"]);
+        assert!(finish(e.nicely(&args).spawn().unwrap()).success());
+    };
+    run(&[]);
+    let history = history_file(&e, "h");
+    let request = |requests_before: usize, flags: &[&str]| {
+        fs::write(
+            &history,
+            "fit 100 50 8\n8 300 1000 2000 2000\n8 300 5000 40000 8000 unmeasured\n",
+        )
+        .unwrap();
+        run(flags);
+        let inputs = fs::read_dir(e.dir.join("nicely"))
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("inputs-")
+            })
+            .unwrap();
+        until("the server logs the request", || {
+            fs::read_to_string(&inputs)
+                .unwrap()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter(|l| l["kind"]["frame"]["cmd"] == "want")
+                .nth(requests_before)
+        })["kind"]["frame"]
+            .clone()
+    };
+
+    let measured = request(1, &[]);
+    assert_eq!(measured["est_ms"], 5000, "{measured}");
+    assert_eq!(measured["hist_peak_mc"], 2000, "{measured}");
+
+    let unmeasured = request(2, &["--unmeasured"]);
+    assert_eq!(unmeasured["est_ms"], 5000, "{unmeasured}");
+    assert!(unmeasured["hist_peak_mc"].is_null(), "{unmeasured}");
+}
+
 fn history_file(e: &Env, key: &str) -> PathBuf {
     let dir = e.dir.join("nicely/mem");
     fs::read_dir(&dir)
