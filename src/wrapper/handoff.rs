@@ -1,4 +1,4 @@
-use super::{RetireOutcome, retired, try_retire};
+use super::{RetireOutcome, try_retire};
 use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "linux")]
 use std::fs::File;
@@ -238,7 +238,7 @@ pub(super) fn hand_off(
             if !supervised
                 && !server_predates_shutdown_if_idle(&id.version)
                 && crate::identity::newer(&my_ver, &id.version)
-                && retired(sock)
+                && matches!(try_retire(sock), RetireOutcome::Retired)
             {
                 return HandOffOutcome::ContinueHere;
             }

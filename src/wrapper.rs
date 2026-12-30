@@ -947,7 +947,10 @@ pub fn took_over(sock: &Path) -> bool {
     let Some(id) = crate::identity::live(sock) else {
         return false;
     };
-    if id.supervised || handoff::server_predates_shutdown_if_idle(&id.version) || !retired(sock) {
+    if id.supervised
+        || handoff::server_predates_shutdown_if_idle(&id.version)
+        || !matches!(try_retire(sock), RetireOutcome::Retired)
+    {
         return false;
     }
     eprintln!(
@@ -1013,10 +1016,6 @@ pub(super) fn try_retire(sock: &Path) -> RetireOutcome {
         "BUSY" => RetireOutcome::Busy,
         _ => RetireOutcome::Refused,
     }
-}
-
-fn retired(sock: &Path) -> bool {
-    matches!(try_retire(sock), RetireOutcome::Retired)
 }
 
 const PROBE_MAX_BYTES: usize = 64 * 1024;
