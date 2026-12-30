@@ -1,7 +1,3 @@
-//! Read-only loopback HTTP status endpoint (`GET /v1/status`).
-//!
-//! Serves a pre-serialized JSON summary of in-memory daemon state with zero third-party HTTP
-//! dependencies, bounded concurrency, and deterministic socket release on `stop()`.
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
@@ -26,7 +22,6 @@ pub struct StatusHttpServer {
 }
 
 impl StatusHttpServer {
-    /// Binds a read-only HTTP listener on `addr` (must be loopback) serving `GET /v1/status`.
     pub fn start(addr: SocketAddr, initial_json: Vec<u8>) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
@@ -37,8 +32,8 @@ impl StatusHttpServer {
 
         let ctx = |e: io::Error| io::Error::new(e.kind(), format!("--status-http {addr}: {e}"));
 
-        // Briefly retry EADDRINUSE so immediate server restarts/upgrades on BSD/macOS don't race
-        // with loopback FIN_WAIT_2 -> TIME_WAIT kernel teardown of a just-closed request socket.
+        // Constraint: on BSD/macOS a just-closed loopback request socket can hold the port briefly
+        // (FIN_WAIT_2 -> TIME_WAIT), so an immediate restart retries EADDRINUSE.
         let bind_deadline = Instant::now() + BIND_RETRY_WINDOW;
         let listener = loop {
             match TcpListener::bind(addr) {
@@ -88,10 +83,8 @@ impl StatusHttpServer {
         }
     }
 
-    /// Stops accepting connections, joins the accept thread so the listening socket is closed,
-    /// and briefly waits for in-flight request handlers to finish.
     pub fn stop(&mut self) {
-        self.stop_tx.take();
+        drop(self.stop_tx.take());
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
@@ -238,7 +231,7 @@ fn headers_complete(buf: &[u8]) -> bool {
 }
 
 fn handle_connection(mut stream: TcpStream, payload: &RwLock<Arc<Vec<u8>>>) {
-    // On BSD/macOS, accepted sockets inherit O_NONBLOCK from a nonblocking listener.
+    // Constraint: on BSD/macOS, accepted sockets inherit O_NONBLOCK from a nonblocking listener.
     if stream.set_nonblocking(false).is_err() {
         return;
     }
@@ -401,7 +394,6 @@ mod tests {
             "{resp}"
         );
 
-        // Query string is ignored on /v1/status.
         srv.update(br#"{"schema_version":1,"running":3}"#.to_vec());
         let updated = roundtrip(
             addr,
@@ -412,13 +404,11 @@ mod tests {
             "{updated}"
         );
 
-        // HEAD sends headers and Content-Length with empty body.
         let head = roundtrip(addr, "HEAD /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
         assert!(head.contains("Content-Length: 32\r\n"), "{head}");
         assert!(head.ends_with("\r\n\r\n"), "{head}");
 
-        // Non-GET/HEAD rejected as read-only.
         let post = roundtrip(
             addr,
             "POST /v1/status HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
@@ -429,18 +419,15 @@ mod tests {
         );
         assert!(post.contains("Allow: GET, HEAD\r\n"), "{post}");
 
-        // Unknown path -> 404.
         let missing = roundtrip(addr, "GET /v1/other HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(
             missing.starts_with("HTTP/1.1 404 Not Found\r\n"),
             "{missing}"
         );
 
-        // Malformed request -> 400.
         let bad = roundtrip(addr, "GARBAGE\r\n\r\n");
         assert!(bad.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{bad}");
 
-        // stop() frees the port for an immediate replacement server on the same address.
         srv.stop();
         let mut replacement = StatusHttpServer::start(addr, br#"{"schema_version":1}"#.to_vec())
             .expect("replacement server should bind immediately after stop()");

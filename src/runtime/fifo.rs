@@ -1,13 +1,3 @@
-//! Serialized per-lease FIFO handler (ADR 0001 §2, §3, §6).
-//!
-//! Each lease gets a dedicated serialized command queue so `MakeFifo -> PutTokens / TakeTokens ->
-//! RemoveFifo` execute in exact committed order.
-//! - The server makes no FIFO: `MakeFifo` adopts the descriptor the lease's client sent with its
-//!   `REQ`, checked at the socket boundary, and `RemoveFifo` closes it. The client made the FIFO
-//!   in its own runtime directory and unlinks it (ADR 0002 §4).
-//! - `PutTokens` and `TakeTokens` report actual byte counts on partial I/O.
-//! - Armed blocking takers poll `[fifo_fd, wakeup_rd]` so `CancelTaker` unblocks immediately and
-//!   reconciles any byte read during cancellation by `OpId`.
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -25,8 +15,6 @@ enum FifoCmd {
     Remove { op: OpId },
 }
 
-/// Each connection's checked FIFO descriptor from its `REQ`, until its lease adopts it. A socket
-/// reader stores it before it posts the `REQ`, so the lease's `MakeFifo` always finds it.
 pub type ReceivedFifos = Arc<Mutex<HashMap<ConnId, OwnedFd>>>;
 
 struct LeaseHandle {
@@ -34,7 +22,13 @@ struct LeaseHandle {
     wakeup_wr: OwnedFd,
 }
 
-/// Manages serialized per-lease FIFO workers and posts result `WireKind`s back onto the main FIFO.
+impl LeaseHandle {
+    fn wake_armed_taker(&self) {
+        let b = [1u8; 1];
+        let _ = unsafe { libc::write(self.wakeup_wr.as_raw_fd(), b.as_ptr().cast(), 1) };
+    }
+}
+
 pub struct FifoManager {
     received: ReceivedFifos,
     out_tx: mpsc::Sender<WireKind>,
@@ -73,7 +67,6 @@ impl FifoManager {
         Ok(self.leases.get(&lease).expect("just inserted"))
     }
 
-    /// Reclaims worker handles whose `MakeFifo` failed (since no `RemoveFifo` will be issued).
     pub fn on_wire_result(&mut self, kind: &WireKind) {
         match kind {
             WireKind::FifoMade { op, .. } => {
@@ -88,8 +81,7 @@ impl FifoManager {
         }
     }
 
-    /// Drops a closed connection's descriptor that no lease adopted.
-    pub fn forget(&mut self, conn: ConnId) {
+    pub fn close_unadopted_fifo(&mut self, conn: ConnId) {
         self.received.lock().unwrap().remove(&conn);
     }
 
@@ -122,9 +114,7 @@ impl FifoManager {
     pub fn put_tokens(&mut self, op: OpId, lease: LeaseId, n: usize) {
         match self.ensure_worker(lease) {
             Ok(h) => {
-                // Wake any armed taker so Put is never delayed behind a poll.
-                let b = [1u8; 1];
-                let _ = unsafe { libc::write(h.wakeup_wr.as_raw_fd(), b.as_ptr().cast(), 1) };
+                h.wake_armed_taker();
                 let _ = h.tx.send(FifoCmd::Put { op, n });
             }
             Err(e) => {
@@ -152,16 +142,13 @@ impl FifoManager {
 
     pub fn cancel_taker(&self, lease: LeaseId) {
         if let Some(h) = self.leases.get(&lease) {
-            let b = [1u8; 1];
-            let _ = unsafe { libc::write(h.wakeup_wr.as_raw_fd(), b.as_ptr().cast(), 1) };
+            h.wake_armed_taker();
         }
     }
 
     pub fn remove_fifo(&mut self, op: OpId, lease: LeaseId) {
         if let Some(h) = self.leases.get(&lease) {
-            // Wake any armed taker so Remove executes promptly behind it.
-            let b = [1u8; 1];
-            let _ = unsafe { libc::write(h.wakeup_wr.as_raw_fd(), b.as_ptr().cast(), 1) };
+            h.wake_armed_taker();
             let _ = h.tx.send(FifoCmd::Remove { op });
             self.leases.remove(&lease);
         } else {
@@ -202,7 +189,9 @@ fn run_lease_worker(
     for cmd in rx {
         match cmd {
             FifoCmd::Adopt { op, fd } => {
-                // Ours to set: the client's own descriptors on the FIFO are separate opens.
+                // Constraint: O_NONBLOCK belongs to the open file description, which this passed
+                // descriptor shares only with the client's sent copy; the client's working
+                // descriptors are separate opens.
                 let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
                 if fl < 0
                     || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) }
@@ -212,7 +201,6 @@ fn run_lease_worker(
                         op,
                         error: format!("adopt fifo: {}", io::Error::last_os_error()),
                     });
-                    // Exit the worker so descriptors/thread are never leaked.
                     return;
                 }
                 fifo = Some(File::from(fd));
@@ -256,7 +244,6 @@ fn run_lease_worker(
                 };
                 drain_pipe(wake_rd.as_raw_fd());
                 let mut buf = vec![0u8; max];
-                // First try non-blocking read immediately.
                 match f.read(&mut buf) {
                     Ok(n) if n > 0 => {
                         let _ = out_tx.send(WireKind::TokensTaken { op, lease, n });
@@ -271,7 +258,6 @@ fn run_lease_worker(
                     }
                     _ => {}
                 }
-                // Arm cancellable poll on [fifo_fd, wake_rd] (up to 1s so we stay responsive).
                 let mut pfds = [
                     libc::pollfd {
                         fd: f.as_raw_fd(),
@@ -301,5 +287,46 @@ fn run_lease_worker(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::Duration;
+
+    const LEASE: LeaseId = LeaseId(1);
+
+    fn adopted(dir: &Path) -> (FifoManager, mpsc::Receiver<WireKind>) {
+        let fifo = crate::token_fifo(&dir.join("j.fifo"), 0).unwrap();
+        let received: ReceivedFifos = Arc::default();
+        received
+            .lock()
+            .unwrap()
+            .insert(ConnId(1), OwnedFd::from(fifo));
+        let (tx, rx) = mpsc::channel();
+        let mut mgr = FifoManager::new(received, tx);
+        mgr.make_fifo(OpId(1), LEASE, ConnId(1));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(WireKind::FifoMade { .. })
+        ));
+        (mgr, rx)
+    }
+
+    #[test]
+    fn a_lease_whose_fifo_failed_is_not_served_by_its_old_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, rx) = adopted(dir.path());
+        mgr.on_wire_result(&WireKind::OpFailed {
+            op: OpId(1),
+            error: String::new(),
+        });
+        mgr.put_tokens(OpId(2), LEASE, 1);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(WireKind::OpFailed { op: OpId(2), .. })
+        ));
     }
 }

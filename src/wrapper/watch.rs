@@ -1,4 +1,3 @@
-//! The command watchdog must never wait on a Docker request.
 use super::*;
 use crate::runtime::sampler::{RootfulTwinTracker, largest_peak_kb, read_cgroup_u64};
 
@@ -26,11 +25,17 @@ pub(super) struct CommandWatch {
 
 impl CommandWatch {
     pub fn start(self, stats: Arc<Watch>, child_pid: i32, own_pgrp: bool) {
-        let cg = cgroup(self.sliced, self.unit_pid);
-        let scope = self.sliced.then(|| scope_cgroup(self.unit_pid));
+        let cg = if self.sliced {
+            slice_cgroup(self.unit_pid)
+        } else {
+            scope_cgroup(self.unit_pid, false)
+        };
+        let scope = self.sliced.then(|| scope_cgroup(self.unit_pid, true));
         let mut window = PeakWindow::new(Instant::now());
         thread::spawn(move || {
             while !stats.done.load(Relaxed) {
+                // Constraint: a Docker Engine request can hang, so this loop reads the meter's last
+                // sample and never asks the Engine itself.
                 let docker = self
                     .docker
                     .as_ref()
@@ -97,8 +102,8 @@ impl CommandWatch {
 
 impl Watch {
     pub fn report_cpu(&self, up: &Up, reaped: u64, external: u64, duration_ms: u64) -> (u64, u64) {
-        // The kernel covers the final tail of children the command waited for.
-        // The sampler also sees descendants nobody waited for.
+        // Constraint: the kernel's reaped-children CPU time counts only children that were waited for;
+        // the sampler also sees descendants nobody waited for.
         let cpu_ms = self
             .cpu_ms
             .load(Relaxed)

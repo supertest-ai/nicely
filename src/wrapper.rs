@@ -1,49 +1,9 @@
-//! `nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--class C] [--unmeasured] -- CMD... {cpus}`
-//!
-//! Asks the lease server for CPUs and memory and blocks until at least the minimum fits. It runs CMD
-//! with the grant substituted (`{cpus}`, `{workers}`, `{mem}` in MB; also NICELY_CPUS, NICELY_WORKERS,
-//! NICELY_MEM_MB) and returns the grant when CMD exits. If the wrapper dies, the server reclaims the
-//! grant when its socket closes.
-//!
-//! Off (NICELY set and not `1`, or unset with no `govern = true` in the config file, see config.rs):
-//! it becomes CMD at the top of `--cpus`, touching nothing.
-//!
-//! Nesting: the wrapper serves the same request on a socket of its own (NICELY_PARENT), carved out of
-//! its grant. A nested wrapper (a gate run that calls `moon run`) subdivides the parent's grant
-//! instead of asking the machine. So it never waits on the pool while its parent holds a grant (no
-//! hold-and-wait).
-//!
-//! Memory: each run records the task's measured peak (Linux: its cgroup's memory.peak; macOS: its
-//! process tree's phys_footprint) under the task's key (--key, else MOON_TARGET, else the command).
-//! The next grant asks for the highest of the last 10 runs plus 25%, or the declared
-//! --mem-per-worker / --mem if that's more: history raises a declaration, never lowers it.
-//!
-//! Linux: CMD runs in a systemd user scope in a slice of the task's own, nicely_<pid>.slice, sized to
-//! the grant: CPUQuota = cpus, MemoryMax = 1.5 x mem, MemorySwapMax = 0 (memory limits only if it
-//! declared memory: history sizes an undeclared task's charge, never a limit). CMD gets its name as
-//! NICELY_CGROUP_PARENT, for `docker create --cgroup-parent`, so its containers share the limits. Past the cap the kernel OOM-kills inside the task, and the wrapper says so and
-//! exits non-zero. There is no MemoryHigh: past it the kernel throttles the task in D state
-//! indefinitely when there is nothing to reclaim. Measured on a 24-core Linux host: 11 minutes stuck at
-//! 110 MB with memory.high=100M, memory.max=150M and swap off, never reaching max. NICELY_CGROUP=0
-//! turns the scope off.
-//!
-//! macOS: no unprivileged kernel memory limit exists. memorystatus_control and coalition_create
-//! return EPERM, and RLIMIT_AS/DATA/RSS can't be set. So a watchdog polls the task's tree plus
-//! process group every 200 ms and kills it all past 1.5 x mem, with the same message.
-//!
-//! The class acts only in the server's queue (admission order and the interactive reserve). It never
-//! changes the task's OS priority: a clamp ranks governed work below ungoverned work, and on a
-//! saturated Mac a background-QoS task starves outright. `nice` stays as the caller set it.
-//!
-//! Group: the run a task belongs to, for `nicely serve --sched group` (oldest run first). It is
-//! NICELY_GROUP, else the pid of the nearest `moon` ancestor, else the wrapper's own pid; the wrapper
-//! exports it to CMD, so everything under one run shares it.
 mod docker;
 mod handoff;
 mod share;
 mod slice;
 mod watch;
-use handoff::hand_off;
+use handoff::{HandOffOutcome, hand_off};
 pub use handoff::{exec_server_binary, other_server, route_run, server_to_hand_to};
 pub(crate) use slice::{GATE_ARG, launch as launch_gate, reap_task_slice, sweep_stale_slices};
 
@@ -67,7 +27,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// "1.5G", "300M", "512K", or plain MB.
 pub(crate) fn size_mb(v: &str) -> Option<usize> {
     let (num, mul) = match v.chars().last()? {
         'G' | 'g' => (&v[..v.len() - 1], 1024.0),
@@ -78,17 +37,13 @@ pub(crate) fn size_mb(v: &str) -> Option<usize> {
     num.parse::<f64>().ok().map(|n| (n * mul).round() as usize)
 }
 
-/// Parsed `--cpus` range: `N`, `A..B`, `A..`, or `A..all`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CpuRange {
     min: usize,
-    /// `None` means open-ended (`A..` or `A..all`), resolved to the machine's available CPUs.
     max: Option<usize>,
 }
 
 impl CpuRange {
-    /// Resolves to `(cpu_min, cpu_max)`. Open-ended ceilings use `machine_cpus`, floored at `min`
-    /// so `cpu_max >= cpu_min` holds even when `min > machine_cpus` (matching `A..A`).
     fn resolve(self, machine_cpus: usize) -> (usize, usize) {
         let max = match self.max {
             Some(b) => b,
@@ -98,7 +53,6 @@ impl CpuRange {
     }
 }
 
-/// "4", "2..8", "1..", or "1..all".
 fn cpu_range(v: &str) -> Option<CpuRange> {
     let range = match v.split_once("..") {
         Some((a, "" | "all")) => CpuRange {
@@ -127,13 +81,9 @@ fn cpu_range(v: &str) -> Option<CpuRange> {
     (range.min >= 1).then_some(range)
 }
 
-/// Minimum server version required for `--container-mem-per-worker` (`cmem_pw=` WANT token).
-/// Must match the release version this flag ships in.
 pub(crate) const CONTAINER_MEM_PER_WORKER_MIN_VERSION: &str = "0.8.21";
-/// The first server version that knows `--share`.
 pub(crate) const SHARE_MIN_VERSION: &str = "0.12.0";
 
-/// Declared container memory (MB) at `width`: `C(w) = fixed + per_worker * w`.
 pub(crate) fn container_mem_at(fixed: usize, per_worker: usize, width: usize) -> usize {
     fixed.saturating_add(width.saturating_mul(per_worker))
 }
@@ -145,11 +95,8 @@ fn usage() -> i32 {
     64
 }
 
-/// Human-readable labels for `nicely top` and the server's log.
 pub mod labels;
 
-/// `nicely: waiting for 6 cpu / 2.7G: position 2, blocked by reservation for fix-login… ›
-/// web:e2e, expected start ~1m40s`, from a WAIT line's fields.
 pub(crate) fn wait_line(kv: &[&str]) -> String {
     let m: std::collections::HashMap<&str, String> = kv
         .iter()
@@ -180,7 +127,6 @@ pub(crate) fn wait_line(kv: &[&str]) -> String {
     )
 }
 
-/// The pid of the nearest ancestor process named `moon`: the run this task is part of.
 fn moon_ancestor() -> Option<String> {
     let mut pid = std::os::unix::process::parent_id() as i32;
     while pid > 1 {
@@ -207,34 +153,24 @@ fn on_path(exe: &str) -> bool {
 struct TaskOptions {
     #[arg(long, value_parser = |v: &str| cpu_range(v).ok_or("expected N, MIN..MAX, MIN.., or MIN..all"))]
     cpus: Option<CpuRange>,
-    /// The width when not governing (off, or no server), instead of the `--cpus` ceiling.
     #[arg(long, value_parser = |v: &str| v.parse::<usize>().ok().filter(|&n| n >= 1).ok_or("expected a whole number >= 1"))]
     off_cpus: Option<usize>,
     #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
     mem_per_worker: Option<usize>,
     #[arg(long = "mem", allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
     mem_fixed: Option<usize>,
-    /// Fixed memory (MB) of containers started by this task (booked against the macOS Docker VM
-    /// budget when present, and folded into the host memory booking everywhere).
     #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
     container_mem: Option<usize>,
-    /// Per-worker memory (MB) of containers started by this task: `C(w) = Cfix + Cpw * w` at the
-    /// granted width `w`.
     #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
     container_mem_per_worker: Option<usize>,
     #[arg(long = "class", allow_hyphen_values = true)]
     class: Option<String>,
     #[arg(long, allow_hyphen_values = true)]
     key: Option<String>,
-    /// Measure labelled containers through the local Docker Engine.
     #[arg(long, conflicts_with = "unmeasured")]
     docker: bool,
-    /// Its real work runs where nicely can't measure it (a `docker build`'s, in the daemon): it's
-    /// granted its declaration at its whole width, and its history sizes nothing.
     #[arg(long)]
     unmeasured: bool,
-    /// Join the share NAME the server was started with (`nicely serve --share NAME:MEM:MAX`): book
-    /// only this task's own cost, and wait while MAX of the share's members already run.
     #[arg(long, allow_hyphen_values = true)]
     share: Option<String>,
     #[arg(last = true, required = true)]
@@ -242,12 +178,6 @@ struct TaskOptions {
 }
 
 impl TaskOptions {
-    /// Highest minimum server version required by any task-wrapper flag set on this request, or
-    /// `None` if every flag used existed in v0.8.0.
-    ///
-    /// Every new task-wrapper flag must be mapped here with the release version that introduces it
-    /// (see `CONTRIBUTING.md`). Exhaustive destructuring ensures adding a field to `TaskOptions`
-    /// fails to compile until it is accounted for here.
     fn required_server_version(&self) -> Option<handoff::MinServerVersion> {
         let Self {
             cpus: _,
@@ -316,13 +246,14 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         return usage();
     };
     let required_ver = options.required_server_version();
+    // Constraint: the class never changes OS priority: on a saturated Mac a background-QoS
+    // task starves outright.
     let cls = options
         .class
         .unwrap_or_else(|| std::env::var("NICELY_CLASS").unwrap_or_else(|_| "background".into()));
     if class(&cls).is_none() {
         return usage();
     }
-    // A stale test fixture must not stop a command.
     let machine_cpus = crate::machine::from_env()
         .ok()
         .flatten()
@@ -344,11 +275,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let container_mem_mb = options.container_mem.unwrap_or(0);
     let container_mem_per_worker_mb = options.container_mem_per_worker.unwrap_or(0);
     let container_flags_given = container_mem_mb > 0 || container_mem_per_worker_mb > 0;
-    // Only a declaration limits memory: history sizes what an undeclared task is charged, but a
-    // measurement can miss its real work (a `docker build`'s, in the daemon), so it never caps it.
-    // `--container-mem` also counts as declared memory when the server folds it into the host booking.
     let client_mem_declared = want.mem_fixed + want.mem_per_worker > 0;
-    // Ungoverned width: --off-cpus when given (capped at the machine), else the ceiling.
     let off_cpus = options.off_cpus.map_or(cpu_max, |n| n.min(machine_cpus));
     let key = options.key;
     let cmd = &options.command;
@@ -359,8 +286,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     if unmeasured {
         want.cpu_min = want.cpu_max;
     }
-    // Governed, maybe by the config file: tell a server binary we hand off to and the wrappers in
-    // CMD, which may be older versions that read only NICELY. (No threads yet.)
+    // Constraint: wrappers in CMD may be older nicely versions that read only NICELY.
+    // Constraint: std::env::set_var is sound only while the process is single-threaded.
     unsafe { std::env::set_var("NICELY", "1") };
     let moon_target = std::env::var("MOON_TARGET").ok();
     let task_label = labels::task_label(moon_target.as_deref(), key.as_deref(), cmd);
@@ -368,11 +295,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let run_label = labels::run_label(std::env::var("NICELY_LABEL").ok().as_deref(), &cwd);
     let repo = labels::repo(&cwd);
 
-    // Memory: what it declared, raised to what this task measured on its recent runs.
     let key = key.or(moon_target).unwrap_or_else(|| cmd.join(" "));
     let hist = history::load(&key);
-    // What ran here of an unmeasured run says nothing of its work: its runs size nothing, and an
-    // unmeasured task is sized by nothing. (Wall time is wall time: its duration still counts.)
     let measured: Vec<history::Run> = if unmeasured {
         vec![]
     } else {
@@ -402,20 +326,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         .or_else(moon_ancestor)
         .unwrap_or_else(|| std::process::id().to_string());
 
-    // A nested task stays in its parent's scope: a scope of its own would be a sibling, and its
-    // memory would escape the parent's measurement and MemoryMax. Its own cap is then the watchdog's.
+    // Constraint: a systemd scope of a nested task's own would be a sibling of its parent's,
+    // outside the parent's memory measurement and MemoryMax.
     let top_level_linux = cfg!(target_os = "linux") && !nested;
-    // Why a top-level Linux task can't have a scope though nothing turned scopes off.
-    let no_scope = (top_level_linux && !cgroup_off())
-        .then(no_user_manager)
+    let scope_missing_reason = (top_level_linux && !cgroup_off())
+        .then(user_manager_missing_reason)
         .flatten();
-    let scoped = top_level_linux && !cgroup_off() && no_scope.is_none();
-    // No cgroup of its own or its parent's: the kernel doesn't hold it to its grant.
+    let scoped = top_level_linux && !cgroup_off() && scope_missing_reason.is_none();
     let unscoped = top_level_linux && !scoped;
 
-    // Nested: ask the wrapper we run under; otherwise the server.
     let target = std::env::var_os("NICELY_PARENT").map_or_else(sock_path, PathBuf::from);
-    // Fail closed if the target socket or our nested socket exceeds `sun_path` or `NAME_MAX` (43-16).
     let dir = runtime_dir();
     let sub = dir.join(format!("n{}.sock", std::process::id()));
     for sock_check in [&target, &sub] {
@@ -424,24 +344,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             return 70;
         }
     }
-    // The hand-off markers are for this wrapper alone, not for the command. (No threads yet.)
-    let mut handed = std::env::var_os("NICELY_HANDOFF").map(|v| v.to_string_lossy().into_owned());
-    unsafe { std::env::remove_var("NICELY_HANDOFF") };
-    // A queued wrapper that handed off passes on its original arrival, for this one to re-ask with.
-    let handed_arrival_ms = std::env::var("NICELY_REQUEUE")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok());
-    unsafe { std::env::remove_var("NICELY_REQUEUE") };
+    let (mut handed, handed_arrival_ms) = unsafe { handoff::take_handoff_markers() };
     if let Some(ms) = handed_arrival_ms {
         handoff::REQUEUE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
     }
     unsafe { crate::supervise::take_handoff_no_job_control() };
-    // A supervisor owns the server: nothing asks it to retire, and nothing starts one.
     let supervised = crate::config::supervised();
     let conn = loop {
         if !nested
             && handed.is_none()
-            && let Some(rc) = hand_off(&target, required_ver, supervised)
+            && let HandOffOutcome::ExitWith(rc) = hand_off(&target, required_ver, supervised)
         {
             return rc;
         }
@@ -451,8 +363,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         };
         match conn {
             Ok(s) if !nested => {
-                // A server may have started after the lookup above or, for a request handed off,
-                // replaced the one it was handed to: rediscover it.
                 if let Some(id) = server_to_hand_to(&target, handed.as_deref()) {
                     drop(s);
                     if handed.take().is_some()
@@ -524,16 +434,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 repo.as_deref()
                     .map_or_else(String::new, |r| format!(" repo={r}"))
             );
-            // While it waits, the server says where it stands once a second; say so on stderr every
-            // NICELY_WAIT_EVERY seconds (15), so whoever reads the output knows it's queued, not hung.
             let every = wait_every();
             let asked = std::time::Instant::now();
             let mut said: Option<std::time::Instant> = None;
-            // How often the server went away while this task waited.
             let mut lost = 0;
             let arrived_ms = handed_arrival_ms.unwrap_or_else(|| now_ms() as u64);
             'ask: loop {
-                // Re-asking after the server went away: keep the original place in the queue.
                 if lost > 0 || handed_arrival_ms.is_some() {
                     let _ = writeln!(s, "{want_line} arrived_ms={arrived_ms}");
                 } else {
@@ -543,8 +449,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 loop {
                     let mut line = String::new();
                     let n = r.read_line(&mut line).unwrap_or(0);
-                    // The server stopped before granting (a supervisor restarting it, an upgrade): ask
-                    // the one that replaces it with the original arrival, so the task keeps its place.
                     if n == 0 && !nested && lost < REQUEUES {
                         lost += 1;
                         handoff::REQUEUE_MS.store(arrived_ms, std::sync::atomic::Ordering::Relaxed);
@@ -626,7 +530,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let cmem_vm_mb = grant_reply.cmem_vm_mb;
     grant_reply.log(&key);
 
-    // Nested wrappers subdivide this grant; their records go up the way this grant came down.
     let _ = crate::private_runtime_dir();
     let _ = std::fs::remove_file(&sub);
     sweep_private_fifos(&sub);
@@ -655,21 +558,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let n = grant.cpus.to_string();
     let mem = grant.mem.to_string();
     let mut argv = substitute(cmd, &n, &mem);
-    // Named after this wrapper's host pid, from the server: a sandbox's pid namespace gives
-    // another wrapper this one's own pid, and the server finds a task's units by the host pid.
+    // Constraint: in a sandbox's pid namespace another wrapper can have this one's pid; the server
+    // finds a task's units by its host pid.
     let unit_pid = grant_reply
         .host_pid
         .unwrap_or_else(|| std::process::id() as i32);
     let unit = format!("nicely-{unit_pid}");
-    // The hard memory limit, MB; 0: none.
-    // Never kill a job for exceeding a booking the machine couldn't hold: when an oversize job
-    // runs alone and its grant was clamped to the budget, compute its cap from what it ASKED for
-    // at its lowest width, bounded on Linux by the host's hard memory ceiling if one exists.
-    // On a Linux task slice, client processes and containers share the slice's MemoryMax, so the
-    // slice cap covers client + host-booked container memory (`cap_mb(asked_client + asked_cmem)`).
-    // Without a slice (macOS watchdog, or Linux without a slice), enforcement covers only the
-    // client's process tree while containers get their own `--memory` cap via
-    // `NICELY_CONTAINER_ARGS`, so the client cap stays `cap_mb(asked_client)`.
     let declared_cmem_at_grant =
         container_mem_at(container_mem_mb, container_mem_per_worker_mb, grant.cpus);
     let (cap_client_mb, cap_cmem_host_mb) =
@@ -682,19 +576,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         cap_cmem_host_mb,
         grant_reply.mem_ceiling_mb,
     );
-    // A hard CPU ceiling at the grant (cpu.max). NICELY_CPU_LIMIT=none leaves CPU to the worker
-    // count alone, so a task may use cores that sit idle.
     let cpu_limit = std::env::var("NICELY_CPU_LIMIT").as_deref() != Ok("none");
-    // The grant's limits go on a slice of the task's own, with CMD's scope in it, so work CMD hands
-    // to a daemon placed there (`docker create --cgroup-parent "$NICELY_CGROUP_PARENT"`) is capped
-    // and measured with the task. (`-` nests slices, hence `_`.) Without one, the scope has them.
+    // Constraint: systemd reads `-` in a slice name as nesting, hence `_`.
     let slice = format!("nicely_{unit_pid}.slice");
-    // Held from before the slice is made until it is torn down: the user's sweep stops only a slice
-    // whose lock it can take (ADR 0002 §5).
     let slice_lock = scoped.then(|| slice::lock_and_sweep(&slice)).flatten();
     let sliced = slice_lock.is_some() && start_slice(&slice, grant.cpus, slice_cap, cpu_limit);
-    // No command runs before the server holds the slice's kill handle, and CMD starts through a
-    // launch gate, so a wrapper that dies first leaves nothing to start late (ADR 0002 §4).
     let registered = if sliced && governed {
         up.register_kill_handle(&slice, unit_pid)
     } else {
@@ -710,8 +596,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         );
         return 70;
     }
-    // Without a gate, a wrapper that dies before CMD enters the slice could leave it starting
-    // after the server has seen the slice empty and released its charge.
     let gate = match registered {
         slice::Registration::Kept => match slice::Gate::new() {
             Ok(gate) => Some(gate),
@@ -760,8 +644,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         if let Some(gate) = &gate {
             pre.extend(gate.launcher());
         }
-        // Chromium moves itself into a scope of its own over the session bus, escaping the limits;
-        // without a bus it stays. (systemd-run itself needs the bus, so this goes on CMD only.)
+        // Constraint: Chromium moves itself into a scope of its own over the session bus, escaping the
+        // limits. systemd-run itself needs the bus, so only CMD loses it.
         pre.extend(["env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent"].map(String::from));
         argv.splice(0..0, pre);
     }
@@ -781,9 +665,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         c.env_remove("NICELY_PARENT_START");
     }
     if scoped {
-        c.env("DBUS_SESSION_BUS_ADDRESS", user_bus()); // for systemd-run; CMD goes without (`env`)
+        c.env("DBUS_SESSION_BUS_ADDRESS", user_bus());
     }
-    // A nested task keeps its parent's: its containers count in the parent's grant, as it does.
     if sliced {
         c.env("NICELY_CGROUP_PARENT", &slice);
     } else if !nested {
@@ -812,12 +695,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         c.env("NICELY_TASK_ID", &task_id);
     }
 
-    // Every 200 ms: the task's memory (Linux: its slice's memory.peak, containers in it included,
-    // plus CMD's scope peak so folded --container-mem history stays client-only, else its scope's,
-    // which is gone with the scope; otherwise its process tree plus process group, phys_footprint
-    // on macOS). Without a cgroup this is also the enforcement: past the cap the whole task is
-    // killed. Its CPU time likewise: the slice's or scope's cpu.stat, else the tree's own plus
-    // reaped children's time.
     let stats = Arc::new(watch::Watch::default());
     let twin = Arc::new(Mutex::new(
         crate::runtime::sampler::RootfulTwinTracker::new(Path::new("/sys/fs/cgroup"), unit_pid),
@@ -825,7 +702,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let docker_usage = docker.map(|d| {
         d.start(
             task_id,
-            sliced.then(|| PathBuf::from(cgroup(true, unit_pid))),
+            sliced.then(|| PathBuf::from(slice_cgroup(unit_pid))),
             stats.done.clone(),
         )
     });
@@ -838,7 +715,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         docker: docker_usage.clone(),
     };
     let counters = stats.clone();
-    if let Some(why) = &no_scope {
+    if let Some(why) = &scope_missing_reason {
         eprintln!(
             "nicely: {why}: running without a systemd scope, so the kernel won't hold this task to \
              its grant (NICELY_CGROUP=0 runs so without this warning)"
@@ -847,7 +724,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let reaped_before = reaped_peak_mb();
     let reaped_cpu_before = reaped_cpu_ms();
     let started = std::time::Instant::now();
-    // This wrapper and its descendants write complete lines to the same connection.
     let Some(outcome) = supervise(
         c,
         move |pid, own_pgrp| {
@@ -864,10 +740,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let stopped = outcome.cancelled;
     let stopped_sig = outcome.stopped_sig;
     let dur_ms = started.elapsed().as_millis() as u64;
-    // Before this wrapper reaps any child of its own (systemctl, below).
+    // Constraint: RUSAGE_CHILDREN counts every reaped child, so read it before reaping systemctl.
     let reaped_cpu = reaped_cpu_ms().saturating_sub(reaped_cpu_before);
-    // Nested wrappers have exited with the task: let their records go up before this one closes.
-    // (Bounded: a daemon the task left behind may keep a nested grant.)
     let _ = nest
         .1
         .wait_timeout_while(nest.0.lock().unwrap(), Duration::from_secs(5), |n| {
@@ -875,13 +749,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         });
     let _ = std::fs::remove_file(&sub);
     sweep_private_fifos(&sub);
-    // Linux without a scope: the sampler can miss a short peak on a busy machine; the kernel's
-    // high-water mark for the reaped tree can't. It's the largest single process, a floor under the
-    // tree's peak, and it survives exec, so it counts only if it rose during the task. In a scope,
-    // memory.peak is already the kernel's high-water mark, of what was charged to the task; resident
-    // size would add file pages charged elsewhere. macOS: resident size counts clean file pages,
-    // which phys_footprint leaves out; there the sampler reads each process's own high-water mark
-    // instead (largest_peak_kb).
+    // Constraint: ru_maxrss is the largest single reaped process and survives exec. In a scope,
+    // memory.peak is already the kernel's high-water mark, and resident size would add file pages
+    // charged elsewhere. On macOS resident size counts clean file pages that phys_footprint omits.
     let reaped = if cfg!(target_os = "macos") || scoped {
         0
     } else {
@@ -892,12 +762,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     stats.done.store(true, Relaxed);
     let docker_summary = docker::finish(docker_usage);
 
-    // The slice outlives CMD: read it last, then stop it, and with it any work left in it (a
-    // container still running would go on using a grant that's been given back). On an unclean
-    // close (e.g. SIGKILL), the server stops the slice immediately (reap_task_slice), and a
-    // starting server and this user's next sliced wrapper sweep any leftovers (sweep_stale_slices).
     let (slice_oom, twin_detected, container_left_running) = if sliced {
-        let cg = cgroup(true, unit_pid);
+        let cg = slice_cgroup(unit_pid);
         let (ms, mb, thr, detected, leftovers) = {
             let mut t = twin.lock().unwrap_or_else(|e| e.into_inner());
             let (ms, mb, thr) = sample_sliced(Path::new(&cg), &mut t);
@@ -918,8 +784,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             v.lines()
                 .any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n != "0"))
         });
-        // SIGKILL first: `stop` alone waits out each unit's stop timeout (90 s) for a container
-        // whose PID 1 ignores the SIGTERM. (cgroup.kill: Linux 5.14+; older, just the wait.)
+        // Constraint: `systemctl stop` alone waits out each unit's 90 s stop timeout for a container
+        // whose PID 1 ignores SIGTERM. cgroup.kill needs Linux 5.14+.
         let _ = std::fs::write(format!("{cg}/cgroup.kill"), "1");
         stop_slice(&slice);
         (oom, detected, leftovers.0)
@@ -933,13 +799,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         .max(reaped)
         .max(outcome.leader_peak_kb >> 10);
     let kernel_oom = (scoped && oom_killed(&unit)) || slice_oom;
-    // Without a cap, nothing of nicely's killed it: the machine ran out of memory.
     let killed = stats.over.load(Relaxed) || (cap > 0 && kernel_oom);
     if kernel_oom && cap == 0 {
         eprintln!("nicely: the kernel OOM-killed in the task (no memory declared, so no cap)");
     }
     if killed {
-        // Otherwise it looks like a flaky test: say why it died.
         let shown = if peak > 0 {
             format!("{peak} MB")
         } else {
@@ -954,16 +818,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             peak.max(cap as u64)
         ));
     }
-    let (reported_peak, history_peak) = docker_summary.memory_peaks(
+    let peaks = docker_summary.memory_peaks(
         peak,
         stats.combined_peak.load(Relaxed),
         cmem_vm_mb > 0,
         separate_container_booking,
     );
     let reported_peak = if killed {
-        reported_peak.max(cap as u64)
+        peaks.reported.max(cap as u64)
     } else {
-        reported_peak
+        peaks.reported
     };
     let scope_peak_mb = stats.scope_peak.load(Relaxed);
     let container_peak_mb =
@@ -981,14 +845,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         sliced,
         &grant_reply,
         declared_cmem_at_grant,
-        history_peak,
+        peaks.history,
         scope_peak_mb,
         killed,
         cap,
     );
     let workers = grant.cpus;
-    // A run torn down because CMD stopped (SIGTTIN/SIGTTOU/SIGSTOP/SIGTSTP) must never feed
-    // sizing: omit it from the memory history ring, width fit, and duration estimate.
     if stopped_sig.is_none() {
         history::record(
             &key,
@@ -1014,27 +876,17 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     rc
 }
 
-/// The request: the declaration, its memory raised to what recent runs measured
-/// (`history::size_memory`), which never lowers the declared booking across the declared CPU range.
-/// A task that declared no memory (0) asks for what it measured. When `client_only` is true
-/// (`--container-mem` declared), only runs with `client_only == true` size memory so containers
-/// are not double-counted. Otherwise only runs with `client_only == false` size memory so
-/// undeclared containers are not under-booked. Also returns the history estimate itself, or `None`
-/// when no matching history exists. Uses no kept fit ([`history::kept_fit`]): for tests and the
-/// simulator; the wrapper calls `history::size_memory` with the key's kept fit.
 #[cfg(test)]
 pub(crate) fn sized(want: Want, h: &[history::Run], client_only: bool) -> (Want, Option<usize>) {
     history::size_memory(h, None, want, client_only)
 }
 
-/// The WANT line's optional booking ceiling key: `" mem_cap_mb=N"`, or nothing when uncapped.
 pub(crate) fn mem_cap_key(w: &Want) -> String {
     w.mem_cap
         .filter(|&c| c > 0)
         .map_or_else(String::new, |cap| format!(" mem_cap_mb={cap}"))
 }
 
-/// The WANT line's model key: " model=serial:work:spread,..." per run, or nothing.
 pub(crate) fn model_key(m: &[(u64, u64, f64)]) -> String {
     let runs: Vec<String> = m.iter().map(|(s, p, w)| format!("{s}:{p}:{w}")).collect();
     if runs.is_empty() {
@@ -1044,16 +896,12 @@ pub(crate) fn model_key(m: &[(u64, u64, f64)]) -> String {
     }
 }
 
-/// The most cores a task keeps busy at once over a `PEAK_WINDOW`, from its cumulative CPU time.
 struct PeakWindow(VecDeque<(std::time::Instant, u64)>);
 
 impl PeakWindow {
-    /// Counting from `start`, with no CPU time yet, so a burst at startup is measured too.
     fn new(start: std::time::Instant) -> Self {
         PeakWindow(VecDeque::from([(start, 0)]))
     }
-    /// The milli-cores over the latest window ending `now`, at `total` ms of CPU time: from the
-    /// latest sample at least `PEAK_WINDOW` old; None until one is.
     fn observe(&mut self, now: std::time::Instant, total: u64) -> Option<u64> {
         let w = &mut self.0;
         w.push_back((now, total));
@@ -1066,12 +914,8 @@ impl PeakWindow {
     }
 }
 
-/// What a run's peak cores are averaged over: the server's window for the load on the machine, so
-/// a learned limit and the load it is compared with mean the same thing.
 const PEAK_WINDOW: Duration = Duration::from_secs(1);
 
-/// Validates a Unix domain socket path against `sizeof(sockaddr_un.sun_path)` and `NAME_MAX`
-/// before connecting or creating anything (43-16).
 pub(crate) fn check_socket_path(path: &Path) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
     let sun_limit = {
@@ -1099,13 +943,14 @@ pub(crate) fn check_socket_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// For `nicely serve --supervised`: retires the unsupervised server on `sock` if it's idle. False
-/// if it stays: busy, supervised itself, or unknown.
 pub fn took_over(sock: &Path) -> bool {
     let Some(id) = crate::identity::live(sock) else {
         return false;
     };
-    if id.supervised || handoff::server_predates_shutdown_if_idle(&id.version) || !retired(sock) {
+    if id.supervised
+        || handoff::server_predates_shutdown_if_idle(&id.version)
+        || !matches!(try_retire(sock), RetireOutcome::Retired)
+    {
         return false;
     }
     eprintln!(
@@ -1116,15 +961,10 @@ pub fn took_over(sock: &Path) -> bool {
 }
 
 pub(super) enum RetireOutcome {
-    /// Server replied `BYE` and released its lock.
     Retired,
-    /// Server replied `BUSY`: tasks or other clients are still active.
     Busy,
-    /// Read timed out before the server replied (for example, a heavily loaded server).
     TimedOut,
-    /// Could not connect or peer closed without a reply (server exiting or gone).
     Disconnected,
-    /// Server refused permanently (`SUPERVISED` or another unexpected reply).
     Refused,
 }
 
@@ -1139,10 +979,6 @@ fn retire_read_timeout() -> Duration {
     Duration::from_secs(30)
 }
 
-/// Sends `SHUTDOWN_IF_IDLE` to the server on `sock`. If the server replies `BYE`, waits for its
-/// process to exit and release `<sock>.lock` before returning [`RetireOutcome::Retired`].
-/// Returns [`RetireOutcome::TimedOut`] when the read times out so callers can keep waiting on a
-/// loaded server, and [`RetireOutcome::Refused`] on `SUPERVISED` or any unknown reply.
 pub(super) fn try_retire(sock: &Path) -> RetireOutcome {
     let Ok(mut s) = UnixStream::connect(sock) else {
         return RetireOutcome::Disconnected;
@@ -1167,8 +1003,6 @@ pub(super) fn try_retire(sock: &Path) -> RetireOutcome {
     }
     match reply.trim() {
         "BYE" => {
-            // The server releases `<sock>.lock` when its process exits; wait for that so the
-            // replacement server can take the lock immediately.
             if let Ok(lock) = File::open(sock.with_extension("lock")) {
                 let t = Instant::now();
                 while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0
@@ -1182,12 +1016,6 @@ pub(super) fn try_retire(sock: &Path) -> RetireOutcome {
         "BUSY" => RetireOutcome::Busy,
         _ => RetireOutcome::Refused,
     }
-}
-
-/// Asks the server to exit if it's idle, and waits until it has (its lock is free). False if it
-/// stays: busy, supervised, or a version that doesn't know the request.
-fn retired(sock: &Path) -> bool {
-    matches!(try_retire(sock), RetireOutcome::Retired)
 }
 
 const PROBE_MAX_BYTES: usize = 64 * 1024;
@@ -1215,7 +1043,6 @@ fn start_timeout() -> Duration {
     Duration::from_secs(30)
 }
 
-/// Outcome of a bounded subprocess probe, distinguishing wall-clock timeout from fast failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProbeOutcome {
     Ok(String),
@@ -1223,8 +1050,8 @@ pub(crate) enum ProbeOutcome {
     Failed,
 }
 
-/// Runs a probe command in its own process group with a strict wall deadline and output cap;
-/// does not wait on lingering child helpers that keep stdout open after the probe exits (43-4, 43-5).
+// Constraint: a probe's helpers can keep its stdout open after it exits, so this never waits
+// for EOF.
 pub(crate) fn run_bounded_probe_outcome(
     mut cmd: Command,
     deadline: Instant,
@@ -1286,7 +1113,6 @@ pub(crate) fn run_bounded_probe_outcome(
         }
         match child.try_wait() {
             Ok(Some(st)) => {
-                // One final non-blocking drain of bytes written before exit (ignoring lingering helpers).
                 drain_nonblock(fd, &mut out, &mut buf, &mut overflow);
                 unsafe { libc::killpg(pgid, libc::SIGKILL) };
                 break st;
@@ -1322,8 +1148,6 @@ pub(crate) fn run_bounded_probe_outcome(
     }
 }
 
-/// Runs a probe command in its own process group with a strict wall deadline and 64 KiB output
-/// cap; does not wait on lingering child helpers that keep stdout open after the probe exits (43-4, 43-5).
 pub(crate) fn run_bounded_probe(
     cmd: Command,
     deadline: Instant,
@@ -1361,7 +1185,6 @@ fn mise_env_fingerprint(home: &Path) -> String {
     if let Ok(v) = std::env::var("NICELY_TEST_MISE") {
         parts.push(format!("TEST_MISE={v}"));
     }
-    // Include mtimes of common global mise config paths so config edits recover immediately.
     let cfg_dir = std::env::var_os("MISE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config/mise"));
@@ -1408,8 +1231,6 @@ fn write_fail_marker(sock: &Path, key: &str) {
     let _ = std::fs::write(&p, key.as_bytes());
 }
 
-/// Probes `mise which nicely` from `$HOME` with sanitized `MISE_*` env and verifies the returned
-/// single absolute executable path reports a newer `nicely X.Y.Z` version (43-1..43-7).
 fn find_default_binary(sock: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1436,7 +1257,6 @@ fn find_default_binary(sock: &Path) -> Option<PathBuf> {
 
     let mut c = Command::new(&mise_bin);
     c.args(["which", "nicely"]).current_dir(&home);
-    // Clear every MISE_* except the five data/config/cache/state vars, and disable auto-install.
     for (k, _) in std::env::vars_os() {
         let ks = k.to_string_lossy();
         if ks.starts_with("MISE_")
@@ -1482,7 +1302,6 @@ fn find_default_binary(sock: &Path) -> Option<PathBuf> {
         return None;
     }
 
-    // Probe `<candidate> --version` within the same 5 s deadline.
     let mut vc = Command::new(&cand_canon);
     vc.arg("--version");
     let Some(ver_out) = run_bounded_probe(vc, deadline, PROBE_MAX_BYTES) else {
@@ -1508,8 +1327,6 @@ fn find_default_binary(sock: &Path) -> Option<PathBuf> {
 enum AutostartOutcome {
     Connected(UnixStream),
     HandOff(i32),
-    /// Another older server won the start race and predates a flag in this request; loop back
-    /// through `hand_off` to wait/retire or refuse instead of handing off.
     Retry,
     Failed(io::Error),
 }
@@ -1558,9 +1375,10 @@ fn spawn_and_wait(
             match server.try_wait() {
                 Ok(Some(st)) => {
                     let code = st.code();
+                    // Constraint: the binary started may be another nicely version. It exits 75 when
+                    // another server holds the lock and 0 when it daemonizes; either way a server
+                    // comes up on the socket.
                     if code == Some(75) || code == Some(0) {
-                        // Exit 75: another server holds the lock — keep polling for incumbent (43-15).
-                        // Exit 0: daemonized / forked server (43-11) — keep polling for socket.
                         exited_code = code;
                     } else {
                         return Err(io::Error::other(format!(
@@ -1586,13 +1404,6 @@ fn spawn_and_wait(
     }
 }
 
-/// Starts a server via [`start_server`] when none is listening.
-///
-/// If another binary won the race and now serves the socket, this wrapper normally hands off to
-/// it. A request already handed off (`handed`, its `NICELY_HANDOFF` value) connects as it is
-/// unless that server has changed version since ([`server_to_hand_to`]). When it has, or when
-/// the winning server is older than `required_ver`, we return [`AutostartOutcome::Retry`] so the
-/// caller goes back through [`hand_off`] to hand off, wait, replace, or refuse.
 fn autostart(
     sock: &Path,
     handed: Option<&str>,
@@ -1615,8 +1426,6 @@ fn autostart(
     }
 }
 
-/// Supervised and no server answers: wait for the supervisor to (re)start it. Waits as long as a
-/// wrapper waits for a server it starts itself (`start_timeout`).
 pub(crate) fn wait_for_server(sock: &Path) -> io::Result<UnixStream> {
     let timeout = start_timeout();
     let t = Instant::now();
@@ -1634,8 +1443,6 @@ pub(crate) fn wait_for_server(sock: &Path) -> io::Result<UnixStream> {
     }
 }
 
-/// `nicely ensure`, for a supervisor: a server answers on `sock` afterwards. A live one is left
-/// alone, whatever its version (wrappers own upgrades); otherwise one starts as a wrapper's would.
 pub fn ensure(sock: &Path) -> i32 {
     if crate::config::supervised() {
         if UnixStream::connect(sock).is_ok() {
@@ -1662,7 +1469,6 @@ pub fn ensure(sock: &Path) -> i32 {
     }
 }
 
-/// Whether `start` ran: only when no server answers on `sock`.
 fn ensure_with(sock: &Path, start: impl FnOnce() -> io::Result<UnixStream>) -> io::Result<bool> {
     if UnixStream::connect(sock).is_ok() {
         return Ok(false);
@@ -1670,9 +1476,6 @@ fn ensure_with(sock: &Path, start: impl FnOnce() -> io::Result<UnixStream>) -> i
     start().map(|_| true)
 }
 
-/// No server: start the user's newer default `nicely` (with `try_default`, if any) or our own
-/// binary detached, and connect once it listens. Serializes racing starters under `<sock>.start`;
-/// a server that started meanwhile is connected to as it is (43-1..43-15).
 pub(crate) fn start_server(sock: &Path, try_default: bool) -> io::Result<UnixStream> {
     use std::os::unix::fs::MetadataExt;
 
@@ -1681,8 +1484,6 @@ pub(crate) fn start_server(sock: &Path, try_default: bool) -> io::Result<UnixStr
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // Always check for a live socket first (43-13, 43-14): another wrapper may have started a
-    // server while we waited on the lock.
     if let Ok(s) = UnixStream::connect(sock) {
         return Ok(s);
     }
@@ -1695,7 +1496,6 @@ pub(crate) fn start_server(sock: &Path, try_default: bool) -> io::Result<UnixStr
         eprintln!("{warn}");
     }
 
-    // Try a newer default nicely first (unless already handed off or recently failed).
     if try_default && let Some(cand) = find_default_binary(sock) {
         let cand_key = std::fs::metadata(&cand)
             .ok()
@@ -1732,7 +1532,6 @@ pub(crate) fn start_server(sock: &Path, try_default: bool) -> io::Result<UnixStr
     )
 }
 
-/// CMD with `{cpus}` and `{workers}` replaced by the CPUs, `{mem}` by the MB.
 fn substitute(cmd: &[String], cpus: &str, mem: &str) -> Vec<String> {
     cmd.iter()
         .map(|a| {
@@ -1743,11 +1542,6 @@ fn substitute(cmd: &[String], cpus: &str, mem: &str) -> Vec<String> {
         .collect()
 }
 
-/// Ungoverned fallback grant when no server is reachable: keeps the declared client booking at
-/// `off_cpus` as a floor even when `--off-cpus` lies outside the declared `--cpus` range
-/// (including `off_cpus > want.cpu_max`, where a flatter learned fit could otherwise drop below
-/// `declared.mem_fixed + off_cpus * declared.mem_per_worker`), and books container memory
-/// `C(off_cpus) = container_mem_mb + container_mem_per_worker_mb * off_cpus`.
 fn fallback_grant(
     sized_want: &Want,
     declared: &Want,
@@ -1767,7 +1561,6 @@ fn fallback_grant(
     )
 }
 
-/// Off: exec CMD at its ungoverned width (`--off-cpus`, else the ceiling), capped by available CPUs.
 fn run_off(want: &Want, width: usize, nproc: usize, cmd: &[String]) -> i32 {
     let cpus = width.min(nproc);
     let n = cpus.to_string();
@@ -1785,32 +1578,27 @@ fn run_off(want: &Want, width: usize, nproc: usize, cmd: &[String]) -> i32 {
     127
 }
 
-/// The largest resident size, MB, of any descendant this process has reaped (directly, or through
-/// children that reaped theirs): getrusage(RUSAGE_CHILDREN).ru_maxrss.
 fn reaped_peak_mb() -> u64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut ru) };
     let maxrss = ru.ru_maxrss.max(0) as u64;
+    // Constraint: ru_maxrss is in bytes on macOS and in KB on Linux.
     if cfg!(target_os = "macos") {
-        maxrss >> 20 // bytes
+        maxrss >> 20
     } else {
-        maxrss >> 10 // KB
+        maxrss >> 10
     }
 }
 
-/// A cgroup's CPU time (ms) from its `cpu.stat` (`usage_usec`: user + system, every process ever in
-/// it, so a descendant that left the process tree still counts).
 fn cpu_stat_ms(stat: &str) -> Option<u64> {
     crate::runtime::sampler::parse_cpu_stat_usec(stat).map(|us| us / 1000)
 }
 
-/// A cgroup's CPU throttled time (microseconds) from its `cpu.stat` (`throttled_usec`).
 fn cpu_stat_throttled_usec(stat: &str) -> Option<u64> {
     stat.lines()
         .find_map(|l| l.strip_prefix("throttled_usec ")?.parse::<u64>().ok())
 }
 
-/// User + system CPU time (ms) of this process's reaped children and the descendants they reaped.
 fn reaped_cpu_ms() -> u64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut ru) };
@@ -1818,8 +1606,6 @@ fn reaped_cpu_ms() -> u64 {
     ms(ru.ru_utime) + ms(ru.ru_stime)
 }
 
-/// The cgroup directory of CMD's own scope: inside `nicely_<pid>.slice` when `sliced`, else under
-/// `app.slice`.
 fn task_scope_dir(cgroup_root: &Path, uid: u32, pid: i32, sliced: bool) -> PathBuf {
     let slice = crate::runtime::sampler::task_slice_dir(cgroup_root, uid, pid);
     let parent = if sliced {
@@ -1830,27 +1616,20 @@ fn task_scope_dir(cgroup_root: &Path, uid: u32, pid: i32, sliced: bool) -> PathB
     parent.join(format!("nicely-{pid}.scope"))
 }
 
-/// The cgroup a task's usage is read from: its slice, else its scope, named after `pid`.
-fn cgroup(sliced: bool, pid: i32) -> String {
+fn slice_cgroup(pid: i32) -> String {
     let uid = unsafe { libc::getuid() };
-    let dir = if sliced {
-        crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, pid)
-    } else {
-        task_scope_dir(Path::new("/sys/fs/cgroup"), uid, pid, false)
-    };
-    dir.display().to_string()
-}
-
-/// The cgroup of CMD's own scope (excluding sibling container units in a task slice).
-fn scope_cgroup(pid: i32) -> String {
-    let uid = unsafe { libc::getuid() };
-    task_scope_dir(Path::new("/sys/fs/cgroup"), uid, pid, true)
+    crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, pid)
         .display()
         .to_string()
 }
 
-/// A cgroup's memory high-water mark (MB): `memory.peak` (Linux 5.19+), falling back to
-/// `memory.current` when `memory.peak` is unavailable. Returns `0` if the cgroup does not exist.
+fn scope_cgroup(pid: i32, sliced: bool) -> String {
+    let uid = unsafe { libc::getuid() };
+    task_scope_dir(Path::new("/sys/fs/cgroup"), uid, pid, sliced)
+        .display()
+        .to_string()
+}
+
 fn cgroup_mem_peak_mb(cg: &str) -> u64 {
     let read_mb = |file: &str| {
         std::fs::read_to_string(format!("{cg}/{file}"))
@@ -1858,12 +1637,12 @@ fn cgroup_mem_peak_mb(cg: &str) -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|b| b >> 20)
     };
+    // Constraint: memory.peak needs Linux 5.19+.
     read_mb("memory.peak")
         .or_else(|| read_mb("memory.current"))
         .unwrap_or(0)
 }
 
-/// A cgroup's CPU time (ms), memory high-water mark (MB), and `throttled_usec` so far.
 fn cgroup_usage(cg: &str) -> (u64, u64, Option<u64>) {
     let stat = std::fs::read_to_string(format!("{cg}/cpu.stat")).ok();
     let ms = stat.as_deref().and_then(cpu_stat_ms);
@@ -1872,8 +1651,6 @@ fn cgroup_usage(cg: &str) -> (u64, u64, Option<u64>) {
     (ms.unwrap_or(0), mb, throttled)
 }
 
-/// Formats the single-line stderr warning emitted when containers in rootful Docker's root-level
-/// slice (`/sys/fs/cgroup/nicely_<pid>.slice`) are still running after the wrapped command exits.
 pub(crate) fn format_leftover_warning(slice: &str, ids: &[String]) -> String {
     if ids.is_empty() {
         format!(
@@ -1887,12 +1664,6 @@ pub(crate) fn format_leftover_warning(slice: &str, ids: &[String]) -> String {
     }
 }
 
-/// Samples a sliced Linux task's `(cpu_ms, mem_mb, throttled_usec)`:
-/// - Without containers in a rootful Docker root-level slice: reads the user slice's `cpu.stat`
-///   and `memory.peak`.
-/// - With containers detected by `tracker`: sums the user slice's `memory.current` and the
-///   root-level slice's `memory.current` (caller takes the max of the sum, never summing two
-///   `memory.peak`s) and sums both slices' `cpu.stat` `usage_usec`.
 pub(crate) fn sample_sliced(
     own_cg: &Path,
     tracker: &mut crate::runtime::sampler::RootfulTwinTracker,
@@ -1907,7 +1678,6 @@ pub(crate) fn sample_sliced(
     if let Some(twin) = tracker.sample() {
         let own_mem_bytes =
             crate::runtime::sampler::read_cgroup_u64(own_cg, "memory.current").unwrap_or(0);
-        // The kernel's own-slice peak catches client spikes between samples.
         let sum_mb = (own_mem_bytes.saturating_add(twin.mem_bytes) >> 20)
             .max(cgroup_mem_peak_mb(&own_cg.display().to_string()));
         let total_ms = own_usec.saturating_add(twin.cpu_usec) / 1000;
@@ -1970,11 +1740,6 @@ fn history_for_run(
     (mb, client_only)
 }
 
-/// Memory peak (MB) recorded in history for a completed run: the client's own when its container
-/// memory went to the host booking of a sliced run (the slice's peak includes the containers),
-/// else the observed peak. A killed run records at least twice the client's own cap
-/// (`cap_mb(client_mem)`), so the next run gets past it even when the sampler never saw the scope
-/// (gone once CMD exits).
 fn history_peak_mb(
     sliced: bool,
     cmem_host_mb: usize,
@@ -1998,17 +1763,10 @@ fn history_peak_mb(
     }
 }
 
-/// Returns whether the recorded history peak covers only the wrapped command without its
-/// containers. True when container memory was declared (`--container-mem` or
-/// `--container-mem-per-worker`) and either the run has no Linux task slice (its process-tree peak
-/// already excludes containers) or the task slice booked container memory on the host
-/// (`cmem_host_mb > 0`, so `history_peak_mb` recorded the wrapped command's own cgroup scope peak).
 fn history_client_only(sliced: bool, container_mem_declared: bool, cmem_host_mb: usize) -> bool {
     container_mem_declared && (!sliced || cmem_host_mb > 0)
 }
 
-/// Slice peak minus client scope peak on a Linux task slice with declared container memory; `None`
-/// otherwise (telemetry only; approximate because the two peaks can occur at different moments).
 fn observed_container_peak_mb(
     sliced: bool,
     container_mem_declared: bool,
@@ -2019,17 +1777,16 @@ fn observed_container_peak_mb(
         .then(|| slice_peak_mb.saturating_sub(scope_peak_mb))
 }
 
-/// Starts the transient slice `name` with the grant's limits (`cpus`, and `cap` MB of memory, 0:
-/// none), which hold for everything in it. (systemd-run can't make a slice, and `systemctl
-/// set-property` on one leaves its drop-ins in /run.) A slice of that name that already exists is
-/// never stopped: it isn't this wrapper's (a dead wrapper's is the server's to reap), so the task
-/// runs without one.
+// Constraint: systemd-run can't make a slice, and `systemctl set-property` on one leaves its
+// drop-ins in /run.
 fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
     let mut props: Vec<String> = vec![];
     let mut prop = |k: &str, v: usize| props.extend([k.into(), "t".into(), v.to_string()]);
     if cpu_limit {
         prop("CPUQuotaPerSecUSec", cpus * 1_000_000);
     }
+    // Constraint: no MemoryHigh: past it the kernel throttles the task in D state
+    // indefinitely when there is nothing to reclaim.
     if cap > 0 {
         prop("MemoryMax", cap << 20);
         prop("MemorySwapMax", 0);
@@ -2056,8 +1813,8 @@ fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
             .status()
             .is_ok_and(|s| s.success())
     };
-    // The start job, not just its queueing: until it ends the slice may have no cgroup.
-    let started = || {
+    // Constraint: until the start job ends, the slice may have no cgroup.
+    let wait_for_start_job = || {
         systemctl()
             .args(["start", name])
             .stdout(std::process::Stdio::null())
@@ -2065,10 +1822,11 @@ fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
             .status()
             .is_ok_and(|s| s.success())
     };
-    on_path("busctl") && start() && started()
+    // Constraint: systemd refuses StartTransientUnit for a name already loaded, so a failed start
+    // may mean a dead wrapper's slice, which the server reaps: never stop it here.
+    on_path("busctl") && start() && wait_for_start_job()
 }
 
-/// Stops a slice and everything in it.
 pub(super) fn stop_slice(name: &str) -> bool {
     systemctl()
         .args(["stop", name])
@@ -2078,7 +1836,6 @@ pub(super) fn stop_slice(name: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Parsed `GRANT <cpus> <mem> [key=value ...]` response from the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GrantReply {
     grant: Grant,
@@ -2087,7 +1844,6 @@ struct GrantReply {
     alone: Option<crate::engine::types::OversizeKind>,
     asked_client_mb: Option<usize>,
     mem_ceiling_mb: Option<usize>,
-    /// This wrapper's pid as the server sees it (absent from an older server).
     host_pid: Option<i32>,
 }
 
@@ -2110,8 +1866,7 @@ impl GrantReply {
     }
 }
 
-/// Parses `GRANT <cpus> <mem> [cmem_host=<MB> cmem_vm=<MB> alone=... asked_client=<MB> ceiling=<MB> ...]`.
-/// Unknown trailing key=value fields are ignored for additive wire compatibility.
+// Constraint: other nicely server versions send key=value fields this one doesn't know.
 fn parse_grant_line(line: &str) -> Option<GrantReply> {
     let parts: Vec<&str> = line.split_whitespace().collect();
     let ["GRANT", c, m, rest @ ..] = parts.as_slice() else {
@@ -2183,18 +1938,6 @@ fn parse_grant_line(line: &str) -> Option<GrantReply> {
     })
 }
 
-/// Hard host memory cap (MB), or `0` when no memory was declared for the enforced domain.
-///
-/// - On a Linux task slice (`sliced == true`), the slice encloses both the client and its
-///   containers, so `--container-mem` counts as declared memory and the cap is
-///   `cap_mb(client_mem + cmem_host_mb)` (computed from what the job asked for, not a clamped
-///   grant).
-/// - Without a slice (`sliced == false`: macOS watchdog, or Linux without a task slice), the cap
-///   enforces only the client's own process tree while containers get `--memory` via
-///   `NICELY_CONTAINER_ARGS`, so the client cap stays `cap_mb(client_mem)` when client memory was
-///   declared (and `0` otherwise).
-/// - When `ceiling_mb` is `Some(c)` (Linux cgroup hard ceiling), the cap is additionally bounded
-///   by `c`.
 fn hard_cap_mb(
     sliced: bool,
     client_mem_declared: bool,
@@ -2224,9 +1967,6 @@ fn bound_by_ceiling(cap: usize, ceiling_mb: Option<usize>) -> usize {
     }
 }
 
-/// Hard memory cap (MB) for `NICELY_CONTAINER_ARGS --memory` when no task slice is active:
-/// `cap_mb(container_mem_mb)` when `--container-mem` was declared, else the client `cap`, bounded
-/// by any positive hard memory ceiling.
 fn container_cap_mb(
     container_mem_mb: usize,
     client_cap: usize,
@@ -2240,21 +1980,16 @@ fn container_cap_mb(
     bound_by_ceiling(raw, ceiling_mb)
 }
 
-/// The hard cap for a grant of `mem` MB: 1.5x, but at least 256 MB over the grant, so a small task's
-/// noise (an interpreter's start-up spike over a 25 MB grant) doesn't get it killed.
 fn cap_mb(mem: usize) -> usize {
     (mem * 3 / 2).max(mem + 256)
 }
 
-/// A fresh 16-character lowercase hex task ID (`nicely.task=<id>`), from OS-seeded entropy.
 fn new_task_id() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     format!("{:016x}", RandomState::new().build_hasher().finish())
 }
 
-/// Resolves a governed task's ID: nested tasks inherit `NICELY_TASK_ID` only when valid; an
-/// invalid or absent inherited value (and any top-level task) mints a fresh ID.
 fn resolve_task_id(nested: bool, inherited: Option<&str>) -> String {
     if nested
         && let Some(id) = inherited
@@ -2265,12 +2000,8 @@ fn resolve_task_id(nested: bool, inherited: Option<&str>) -> String {
     new_task_id()
 }
 
-/// Docker flags for this task's containers, space-separated `--flag=value` so an unquoted
-/// `$NICELY_CONTAINER_ARGS` splits into one word per flag.
-/// - With a task slice: `--cgroup-parent=<slice>`; the slice's limits and accounting then cover them.
-/// - Otherwise: `--memory`/`--memory-swap` at the declared cap, if any. No `--cpus`: dockerd rejects
-///   one above its VM's CPU count, which the wrapper can't see.
-/// - Always carries `--label=nicely.task=<task_id>`.
+// Constraint: callers expand $NICELY_CONTAINER_ARGS unquoted, so each flag is one word. dockerd
+// rejects a --cpus above its VM's CPU count, which the wrapper can't see.
 fn container_args(slice: Option<&str>, cap: usize, task_id: &str) -> String {
     let limits = match slice {
         Some(s) => format!("--cgroup-parent={s} "),
@@ -2280,8 +2011,7 @@ fn container_args(slice: Option<&str>, cap: usize, task_id: &str) -> String {
     format!("{limits}--label=nicely.task={task_id}")
 }
 
-/// After the task: did the kernel OOM-kill in its scope? (systemd keeps a failed scope with
-/// Result=oom-kill until reset; reset it.)
+// Constraint: systemd keeps a failed scope with Result=oom-kill until reset-failed.
 fn oom_killed(unit: &str) -> bool {
     let scope = format!("{unit}.scope");
     let out = systemctl().args(["show", "-p", "Result", &scope]).output();
@@ -2296,20 +2026,15 @@ fn oom_killed(unit: &str) -> bool {
     })
 }
 
-/// Start the server in a systemd user scope: Linux with a user manager (its bus is there), unless
-/// NICELY_CGROUP=0 turns systemd off.
 fn server_scope() -> bool {
-    cfg!(target_os = "linux") && !cgroup_off() && no_user_manager().is_none()
+    cfg!(target_os = "linux") && !cgroup_off() && user_manager_missing_reason().is_none()
 }
 
-/// NICELY_CGROUP=0: systemd scopes turned off on purpose.
 fn cgroup_off() -> bool {
     std::env::var("NICELY_CGROUP").as_deref() == Ok("0")
 }
 
-/// Why systemd can't give this user a scope, `None` when it can: `systemd-run` on PATH and the
-/// user bus at its standard place.
-fn no_user_manager() -> Option<String> {
+fn user_manager_missing_reason() -> Option<String> {
     if !on_path("systemd-run") {
         return Some("systemd-run is not on PATH".into());
     }
@@ -2318,8 +2043,8 @@ fn no_user_manager() -> Option<String> {
     (!Path::new(path).exists()).then(|| format!("no systemd user bus at {path}"))
 }
 
-/// systemd-run / systemctl need the user bus at its standard place, whatever the caller's
-/// environment says (a caller may hide the bus from its tools, or point XDG_RUNTIME_DIR elsewhere).
+// Constraint: systemd-run and systemctl need the user bus at its standard place; a caller may
+// hide it from its tools or point XDG_RUNTIME_DIR elsewhere.
 fn user_bus() -> String {
     format!("unix:path=/run/user/{}/bus", unsafe { libc::getuid() })
 }
@@ -2330,11 +2055,8 @@ fn systemctl() -> Command {
     c
 }
 
-/// Times a queued wrapper asks again after its server went away before granting.
 const REQUEUES: usize = 3;
 
-/// A connection to the server that replaces one that went away while this task waited, or the
-/// exit code to fail with. Supervised: the supervisor brings it back. Otherwise one may start.
 fn reconnect(
     sock: &Path,
     supervised: bool,
@@ -2351,10 +2073,9 @@ fn reconnect(
         };
         let err = match conn {
             Ok(s) => {
-                // The replacement server may be another binary.
                 if other_server(sock).is_some() {
                     drop(s);
-                    if let Some(rc) = hand_off(sock, required_ver, supervised) {
+                    if let HandOffOutcome::ExitWith(rc) = hand_off(sock, required_ver, supervised) {
                         return Err(rc);
                     }
                     continue;
@@ -2365,7 +2086,7 @@ fn reconnect(
                 AutostartOutcome::Connected(s) => return Ok(s),
                 AutostartOutcome::HandOff(rc) => return Err(rc),
                 AutostartOutcome::Retry => {
-                    if let Some(rc) = hand_off(sock, required_ver, supervised) {
+                    if let HandOffOutcome::ExitWith(rc) = hand_off(sock, required_ver, supervised) {
                         return Err(rc);
                     }
                     continue;
@@ -2379,8 +2100,6 @@ fn reconnect(
     }
 }
 
-/// Exit code when the host cannot satisfy the request even alone (for example, it exceeds a Linux
-/// cgroup memory ceiling). Matches BSD `EX_UNAVAILABLE` (69).
 pub(crate) const EXIT_UNAVAILABLE: i32 = 69;
 
 pub(crate) fn unavailable(line: &str) -> i32 {
@@ -2403,21 +2122,15 @@ struct Nested {
     free_cmem: usize,
     queue: VecDeque<u64>,
     next: u64,
-    /// Nested connections not yet done (their records not yet sent up).
     open: usize,
 }
 
-/// Where nested tasks' records go: the connection this wrapper's own grant came from (the server's,
-/// or its parent wrapper's), and this wrapper's task label, their parent.
 #[derive(Clone)]
 struct Up {
     stream: Arc<Mutex<Option<UnixStream>>>,
     parent: String,
 }
 
-/// Removes every private jobserver FIFO (`<sock>-r*.fifo`) created under this task's nested
-/// socket without consulting any PID (safe against PID reuse; keeps the socket and other tasks'
-/// FIFOs untouched).
 pub(crate) fn sweep_private_fifos(sock: &Path) {
     let Some(parent) = sock.parent() else {
         return;
@@ -2445,19 +2158,16 @@ impl Up {
         if s.write_all(format!("{}\n", line.trim_end()).as_bytes())
             .is_err()
         {
-            // Drop stalled/broken upward connection so a paused peer can never hold up reaping.
             *guard = None;
         }
     }
 
-    /// Passes the server the kill handle of this task's slice (named after `unit_pid`) and waits
-    /// for its answer. True only once the server holds it.
     fn register_kill_handle(&self, slice: &str, unit_pid: i32) -> slice::Registration {
         use std::os::unix::fs::OpenOptionsExt;
         let Ok(kill) = OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_CLOEXEC)
-            .open(Path::new(&cgroup(true, unit_pid)).join("cgroup.kill"))
+            .open(Path::new(&slice_cgroup(unit_pid)).join("cgroup.kill"))
         else {
             return slice::Registration::Refused;
         };
@@ -2475,8 +2185,6 @@ impl Up {
         got
     }
 
-    /// Half-closes the upward socket after `EXIT` so the server can flush any final `DAEMON`
-    /// telemetry line before closing the connection. Returns `(dmb, dsh, danon)` when received.
     fn finish_and_read_daemon_stats(&self) -> (Option<u64>, Option<usize>, Option<u64>) {
         let stream = self.stream.lock().unwrap().take();
         let Some(s) = stream else {
@@ -2515,9 +2223,6 @@ fn parse_daemon_stats_line(line: &str) -> Option<(Option<u64>, Option<usize>, Op
     (dmb.is_some() || danon.is_some()).then_some((dmb, dsh, danon))
 }
 
-/// Grants nested wrappers parts of `total` (client CPUs and client memory) and `total_cmem`
-/// (container memory, tracked separately so a parent's container reservation never alters or
-/// expands child client-memory metering), in arrival order, by the same rules as the server.
 fn serve_nested(
     listener: UnixListener,
     total: Grant,
@@ -2579,11 +2284,8 @@ fn nested(
         mem_fixed: f[3],
         mem_cap,
     };
-    // Never more than the parent holds: a request that can't ever fit is cut down, not left waiting.
     w.cpu_max = w.cpu_max.min(total.cpus);
     w.cpu_min = w.cpu_min.min(w.cpu_max);
-    // Client memory metering depends solely on the parent's client grant (`total.mem`), never on
-    // the parent's container reservation.
     let mut client_metered = total.mem > 0;
     if client_metered && pool::fit(&w, total.cpus, total.mem, 0).is_none() {
         eprintln!(
@@ -2690,7 +2392,6 @@ fn nested(
         mut stopped_sig,
     ) = (None, false, None, false, None, None, None, None);
     while r.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
-        // PGID / DONE: the nested task is in our process tree anyway.
         if line.starts_with("NESTED ") {
             up.send(&line);
         }
@@ -2750,7 +2451,6 @@ fn nested(
     cv.notify_all();
 }
 
-/// How a nested task went, as the wrapper that scheduled it saw.
 struct Done {
     grant: Grant,
     mem_cap_bound: bool,
@@ -2776,8 +2476,6 @@ struct Done {
     cap_reason: &'static str,
 }
 
-/// A nested task's line in the event record, the same fields as the server writes for its own
-/// tasks, plus its parent's task label; its wait is all for the parent's grant.
 fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
     let f: Vec<&str> = want.split_whitespace().collect();
     let num = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok());
@@ -2845,9 +2543,6 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
     obj
 }
 
-/// Measured memory per task: a flat file per task key, one "workers peak_mb" line per run, the last
-/// 10 kept, and the last 2x-span fit (a `fit` line), under $XDG_STATE_HOME/nicely/mem (default
-/// ~/.local/state).
 pub(crate) mod history {
     use crate::pool::Want;
     use std::collections::BTreeMap;
@@ -2875,49 +2570,27 @@ pub(crate) mod history {
             .join(format!("{name}-{hash:016x}"))
     }
 
-    /// One recorded run: its workers, its peak MB (0: not measured), how long it ran, its tree's
-    /// CPU time (None: recorded before it was), the most cores it kept busy at once, in thousandths
-    /// (over `PEAK_WINDOW`; None: recorded before it was), and whether it was killed at its cap (then
-    /// the peak is a guess: twice what was seen).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Run {
         pub workers: usize,
         pub mb: u64,
         pub killed: bool,
-        /// It ended some other way than finishing (a nonzero exit, a signal): what it measured is
-        /// a floor for memory, but says nothing about how long it takes, or that it fits.
         pub failed: bool,
-        /// Its task ran with `--unmeasured`: what was measured isn't its work.
         pub unmeasured: bool,
-        /// True when `mb` measures only the wrapped command without its containers. Set for
-        /// `--container-mem` runs that recorded the command's own cgroup scope peak (on a Linux
-        /// task slice) or process-tree peak (without a slice).
         pub client_only: bool,
         pub dur_ms: u64,
         pub cpu_ms: Option<u64>,
         pub peak_mc: Option<u64>,
-        /// Observed container peak memory (MB) when measurable (`cmb=<MB>`). Telemetry only.
         pub container_peak_mb: Option<u64>,
-        /// Measured labelled containers only. Legacy cmb= values can be differences of peaks.
         pub docker_mb: Option<u64>,
-        /// Max positive delta (MB) of the Linux Docker daemon cgroup over an `--unmeasured`
-        /// task's window (`dmb=<MB>`). Telemetry only.
         pub daemon_peak_mb: Option<u64>,
-        /// Max positive delta (MB) of Linux daemon cgroup `memory.stat` `anon` over an
-        /// `--unmeasured` task's window (`danon=<MB>`). Telemetry only.
         pub daemon_anon_peak_mb: Option<u64>,
-        /// Concurrent `--unmeasured` tasks sharing the Docker daemon (`dsh=<N>`; `1` is usable,
-        /// `>1` is an upper bound). Telemetry only.
         pub daemon_shared: Option<usize>,
-        /// True when containers were measured through rootful Docker's root-level slice
-        /// (`cg=rootful-twin` token on disk).
         pub rootful_twin: bool,
     }
 
-    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured] [client_only] [cmb=<MB>] [dmb=<MB>] [dsh=<N>] [danon=<MB>] [cg=rootful-twin]"
-    /// (optional fields may be omitted). A reader that does not know a trailing token ignores it,
-    /// and skips a `failed` line (its first field is not a number) rather than reading it as
-    /// finished.
+    // Constraint: older nicely versions read these files: they ignore unknown trailing tokens and
+    // skip a line whose first field is not a number.
     pub fn parse(l: &str) -> Option<Run> {
         let mut f: Vec<&str> = l.split_whitespace().collect();
         let failed = f.first() == Some(&"failed");
@@ -2953,7 +2626,6 @@ pub(crate) mod history {
         })
     }
 
-    /// Recorded runs from `path`, oldest first.
     pub fn load_from(path: &std::path::Path) -> Vec<Run> {
         std::fs::read_to_string(path)
             .unwrap_or_default()
@@ -2962,15 +2634,10 @@ pub(crate) mod history {
             .collect()
     }
 
-    /// Recorded runs, oldest first.
     pub fn load(key: &str) -> Vec<Run> {
         load_from(&path(key))
     }
 
-    /// The raw upper-envelope fit `fixed + per_worker * w` (before headroom) of the last ring whose
-    /// clean evidence spanned at least 2x in width, `widest` its widest clean width. Kept so an
-    /// undeclared ranged task keeps its slope after the narrow run ages out of the ring, until a
-    /// run in the ring peaks above it at its own width.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Fit {
         pub fixed: f64,
@@ -2980,7 +2647,6 @@ pub(crate) mod history {
     }
 
     impl Fit {
-        /// No measured run of its `client_only` kind peaked above it at its own width.
         fn holds(&self, h: &[Run]) -> bool {
             evidence(h, self.client_only)
                 .iter()
@@ -2988,8 +2654,6 @@ pub(crate) mod history {
         }
     }
 
-    /// A line: "fit fixed per_worker widest [client_only]". Its first field is not a number, so
-    /// [`parse`] (and an older reader) skips it.
     fn parse_fit(l: &str) -> Option<Fit> {
         let f: Vec<&str> = l.split_whitespace().collect();
         if f.first() != Some(&"fit") {
@@ -3003,7 +2667,6 @@ pub(crate) mod history {
         })
     }
 
-    /// The fit kept in `path`, if any.
     pub fn kept_fit_from(path: &std::path::Path) -> Option<Fit> {
         std::fs::read_to_string(path)
             .unwrap_or_default()
@@ -3011,37 +2674,18 @@ pub(crate) mod history {
             .find_map(parse_fit)
     }
 
-    /// The fit kept for `key`, if any.
     pub fn kept_fit(key: &str) -> Option<Fit> {
         kept_fit_from(&path(key))
     }
 
-    /// Expected run time (ms) for a scheduler's reservations when it can't model one: the longest
-    /// recent run that finished (a killed run says little about how long it would have taken); 0 =
-    /// unknown.
     pub fn duration(h: &[Run]) -> u64 {
         finished(h).map(|r| r.dur_ms).max().unwrap_or(0)
     }
 
-    /// The share of a measured value added before acting on it (memory, cores, the cap): a quarter,
-    /// so a run a little heavier than the heaviest seen still fits.
     pub const HEADROOM: f64 = 1.25;
 
-    /// Runs shorter than this carry no memory-shape evidence: the wrapper samples memory every
-    /// 200 ms, so a shorter run can finish before its peak is seen (reported as ~1 MB).
     pub const MIN_MEM_EVIDENCE_MS: u64 = 400;
 
-    /// Fits the smallest non-decreasing affine upper envelope `mem(w) = fixed + per_worker * w`
-    /// (`fixed >= 0`, `per_worker >= 0`) lying on or above every `(width, peak_mb)` observation's
-    /// per-width maximum, before headroom is applied.
-    ///
-    /// Minimizes `fixed + per_worker * w_mid` at the midpoint `w_mid = (w_min + w_max) / 2` of the
-    /// observed width span (equivalently the area under the line over `[w_min, w_max]`), breaking
-    /// ties toward gentler slopes. Every extreme point of the feasible polyhedron
-    /// `{ (F, p) : F >= 0, p >= 0, F + p*w_i >= y_i }` is either `p = 0`, `F = 0`, or an edge of
-    /// the upper convex hull of `(w_i, y_i)`, so checking those vertices is globally optimal.
-    ///
-    /// Returns `None` when fewer than two distinct widths are present.
     pub fn fit_upper_envelope(points: &[(usize, u64)]) -> Option<(f64, f64)> {
         let mut by_width: BTreeMap<usize, u64> = BTreeMap::new();
         for &(w, peak) in points {
@@ -3056,8 +2700,6 @@ pub(crate) mod history {
             return None;
         }
 
-        // Upper convex hull of the width-sorted envelope points via Andrew's monotone chain.
-        // Point B lies on or below segment AC iff slope(AB) <= slope(BC) in exact i128 arithmetic.
         let mut hull: Vec<(usize, u64)> = Vec::with_capacity(env.len());
         for pt in &env {
             while hull.len() >= 2 {
@@ -3091,22 +2733,18 @@ pub(crate) mod history {
             }
         };
 
-        // Boundary vertex F = 0 (pure per-worker scaling through the origin).
         consider(0.0, p_zero_fixed);
 
-        // Interior vertices: edges of the upper convex hull with positive slope and F >= 0.
         for edge in hull.windows(2) {
             let (wa, ya) = edge[0];
             let (wb, yb) = edge[1];
             if yb <= ya {
                 continue;
             }
-            // Intercept `ya - ((yb - ya) / (wb - wa)) * wa >= 0` iff `ya * wb >= yb * wa`.
             if (ya as u128) * (wb as u128) < (yb as u128) * (wa as u128) {
                 continue;
             }
             let p = (yb - ya) as f64 / (wb - wa) as f64;
-            // Recompute intercept across all points to absorb any 1-ULP slope rounding.
             let f = env
                 .iter()
                 .map(|&(w, y)| y as f64 - p * w as f64)
@@ -3117,8 +2755,6 @@ pub(crate) mod history {
         Some(best)
     }
 
-    /// Measured runs with the same `client_only` flag, dropping entries before any rootful-twin
-    /// sighting.
     fn evidence(h: &[Run], client_only: bool) -> Vec<&Run> {
         drop_pre_twin_runs(
             h.iter()
@@ -3127,7 +2763,6 @@ pub(crate) mod history {
         )
     }
 
-    /// `(width, peak)` of the clean runs long enough to show their peak.
     fn fit_points(eligible: &[&Run]) -> Vec<(usize, u64)> {
         eligible
             .iter()
@@ -3136,8 +2771,6 @@ pub(crate) mod history {
             .collect()
     }
 
-    /// The upper-envelope fit of `points` when they span at least 2x in width (`widest >= 2 *
-    /// narrowest`, which also implies at least two distinct widths).
     fn span_fit(points: &[(usize, u64)], client_only: bool) -> Option<Fit> {
         let w_min = points.iter().map(|&(w, _)| w).min()?;
         let widest = points.iter().map(|&(w, _)| w).max()?;
@@ -3153,8 +2786,6 @@ pub(crate) mod history {
         })
     }
 
-    /// The ring's own 2x-span fit, unless a kept fit that still holds over the ring was built from
-    /// wider runs: then the kept one, so a slope seen at w29 isn't lost to one from w1..w3.
     fn wider_fit(ring: Option<Fit>, kept: Option<Fit>, h: &[Run]) -> Option<Fit> {
         match (ring, kept.filter(|k| k.holds(h))) {
             (Some(r), Some(k)) if k.widest > r.widest => Some(k),
@@ -3162,7 +2793,6 @@ pub(crate) mod history {
         }
     }
 
-    /// Drops runs without `rootful_twin` that precede the first `rootful_twin` run.
     fn drop_pre_twin_runs(runs: Vec<&Run>) -> Vec<&Run> {
         match runs.iter().position(|r| r.rootful_twin) {
             Some(first_twin) => runs[first_twin..].to_vec(),
@@ -3170,37 +2800,6 @@ pub(crate) mod history {
         }
     }
 
-    /// Sizes `want`'s fixed and per-worker memory from history `h`, never lowering the declared
-    /// booking across `1..=want.cpu_max`.
-    ///
-    /// - When `want.mem_per_worker > 0` and the ring holds clean evidence runs (`!unmeasured`,
-    ///   `!killed`, `!failed`, `mb > 0`, matching `client_only`, `dur_ms >= MIN_MEM_EVIDENCE_MS`) at
-    ///   two or more distinct widths, fits `mem(w) = F + p * w` (`F >= 0, p >= 0`) from the per-width
-    ///   upper envelope and applies [`HEADROOM`] (1.25).
-    /// - When a ranged task (`hi > lo`) declares no memory
-    ///   (`want.mem_fixed == 0 && want.mem_per_worker == 0`), runs the same upper-envelope fit
-    ///   once clean evidence runs span at least 2x in width (`widest >= 2 * narrowest`, which also
-    ///   requires at least two distinct widths), capping extrapolation past the widest observed
-    ///   clean width `W` at `max(flat, fit(W)) + p * (w - W)` up to `2 * W` and holding the
-    ///   booking flat at the `2 * W` value beyond `2 * W` via `want.mem_cap` when `p > 0` and
-    ///   `2 * W < hi`, while keeping `w >= W` at or above the flat figure and honouring every
-    ///   active per-run floor.
-    /// - When an undeclared ranged task's ring spans less than 2x, or its `kept` fit (from
-    ///   [`kept_fit`]) was built from wider runs and no run in the ring peaks above it, uses the
-    ///   kept fit the same way, its widest width raised to the ring's widest clean width.
-    /// - Otherwise (declared fixed-only `--mem`, fixed-width undeclared `--cpus N`, fewer than two
-    ///   distinct clean widths, or undeclared evidence spanning less than 2x with no kept fit),
-    ///   falls back to [`estimate`] unchanged.
-    ///
-    /// **Hard invariant:** at every width `w` in `1..=hi` (covering both the declared range
-    /// `lo..=hi` and any grant clamped below `lo` by the server, a nested parent, or `--off-cpus`),
-    /// the resulting booking `mem_for(want, w)` is never below
-    /// `ceil(max_{r in active, r.workers <= w} r.mb * HEADROOM)` (and in particular never below
-    /// any active run's `peak * 1.25` at its own width `<= hi`), nor below the declared booking
-    /// `declared.mem_fixed + w * declared.mem_per_worker`. Beyond the widest observed width, the
-    /// booking extrapolates linearly with non-negative slope `mem_per_worker` (flat when
-    /// `mem_per_worker == 0`, and held flat past `2 * W` for undeclared ranged fits when
-    /// `2 * W < hi`), so it never falls below `(widest observed peak) * 1.25`.
     pub fn size_memory(
         h: &[Run],
         kept: Option<Fit>,
@@ -3215,9 +2814,6 @@ pub(crate) mod history {
         if want.mem_per_worker > 0 || undeclared_ranged {
             let eligible = evidence(h, client_only);
 
-            // shortcut: `history::Run` does not record host `mem_pressure` (only the server
-            // sampler and monthly event log observe it), so runs under non-OOM memory pressure are
-            // not excluded from the fit. OOM-killed runs are marked `killed` and excluded below.
             let fit_points = fit_points(&eligible);
 
             let settled = |i: usize| {
@@ -3237,15 +2833,10 @@ pub(crate) mod history {
                     let l_hi = f_fit + p_fit * hi as f64;
 
                     let (mut f_out, mut p_out) = if d_lo >= l_lo && d_hi >= l_hi {
-                        // Declaration already covers the fitted envelope across [lo, hi].
                         (want.mem_fixed, want.mem_per_worker)
                     } else if (l_lo >= d_lo && l_hi >= d_hi) || lo == hi {
-                        // Fitted envelope covers the declaration across [lo, hi].
                         (f_fit.ceil() as usize, p_fit.ceil() as usize)
                     } else {
-                        // Declared and fitted lines cross inside (lo, hi). Because `max(D, L)` is
-                        // convex on [lo, hi], the integer secant through `(lo, y_lo)` and `(hi, y_hi)`
-                        // is the tightest non-decreasing line dominating both everywhere on [lo, hi].
                         let y_lo = d_lo.max(l_lo).ceil() as usize;
                         let y_hi = d_hi.max(l_hi).ceil() as usize;
                         let p = y_hi.saturating_sub(y_lo).div_ceil(hi - lo);
@@ -3253,12 +2844,6 @@ pub(crate) mod history {
                         (f, p)
                     };
 
-                    // Clamped server grants (`nominal < lo`), nested grants under a smaller parent,
-                    // and `--off-cpus < lo` evaluate widths in `1..lo`. Flat/sub-linear fits
-                    // (`p_out <= declared.mem_per_worker`) already stay at or above `D(w)` down to
-                    // width 1 and are left untouched; steeper fits that drop below `D(1)` switch to
-                    // the integer secant over `[1, hi]`, which dominates `max(D, L)` everywhere on
-                    // `[1, hi]` by convexity (including `lo == hi > 1`).
                     let d_1 = want.mem_fixed.saturating_add(want.mem_per_worker);
                     if lo > 1 && f_out.saturating_add(p_out) < d_1 {
                         let l_1 = f_fit + p_fit;
@@ -3271,11 +2856,6 @@ pub(crate) mod history {
                         f_out = y_1.saturating_sub(p_out);
                     }
 
-                    // Enforce the hard invariant by construction over all active floor runs (clean
-                    // runs including short `< MIN_MEM_EVIDENCE_MS` spikes, failed runs, and unsettled
-                    // OOM-killed runs). Checking each run at its own width `w_r <= hi` (and because
-                    // `p_out >= 0`) guarantees coverage for every width `w` in `w_r..=hi` and beyond,
-                    // including grants clamped below `lo`.
                     let max_deficit = eligible
                         .iter()
                         .enumerate()
@@ -3303,9 +2883,6 @@ pub(crate) mod history {
                     return (want, Some(hist_mb));
                 }
             } else {
-                // Only fit a slope for undeclared ranged memory when clean evidence spans at least
-                // 2x, in the ring or in the fit kept from an earlier ring (which `record_to` drops
-                // once a run peaks above it); otherwise fall through to flat `estimate`.
                 let ring_widest = fit_points.iter().map(|&(w, _)| w).max().unwrap_or(0);
                 let fit = wider_fit(
                     span_fit(&fit_points, client_only),
@@ -3332,10 +2909,6 @@ pub(crate) mod history {
                     let flat_need = active.iter().map(|&(_, need)| need).max().unwrap_or(0);
                     let anchor = flat_need.max(fit_w_max.ceil() as usize);
 
-                    // Pivot the integer line `F + p * w` through `(w_max, anchor)` with the
-                    // steepest slope `p <= floor(p_fit)` that clears every active floor run at
-                    // `w_r < w_max` (`w_r <= hi`); flooring `p_fit` keeps extrapolation within
-                    // the cap and guarantees `F >= 0`.
                     let mut p_out = p_fit.floor() as usize;
                     for &(w_r, need_r) in &active {
                         if w_r < w_max && w_r <= hi {
@@ -3373,16 +2946,6 @@ pub(crate) mod history {
         (want, est)
     }
 
-    /// MB to ask for: the highest recorded peak (per worker, or for the whole task) plus 25%, over the
-    /// runs that finished and the kills no finished run has settled since (a measured peak beats a
-    /// killed run's guess, but only one that ran after it, at no more workers), with failed runs'
-    /// peaks as a floor; with only failed runs, only above what it declared. Per worker when it
-    /// declared memory per worker (`per`), beside its fixed memory (`fixed`, which stays): one run
-    /// can't tell its fixed part from its workers', so taking its real fixed part to be anywhere up
-    /// to the declared one, what each worker may need at any width up to its widest (`hi`):
-    /// peak/workers less fixed/max(hi, workers). None without history. The max, not a p90: over 10
-    /// runs a p90 is the 9th value, so one spike in ten would be ignored and then OOM-killed the
-    /// next time it happens.
     pub fn estimate(
         h: &[Run],
         fixed: usize,
@@ -3392,11 +2955,7 @@ pub(crate) mod history {
     ) -> Option<usize> {
         let (per_worker, declared) = if per > 0 { (true, per) } else { (false, fixed) };
         let h = evidence(h, client_only);
-        // Without a finished run or a kill, what failed runs used (they may have stopped early)
-        // only ever raises its declaration.
         let floor_only = h.iter().all(|r| r.failed);
-        // Settled by a run that finished after it at no more workers (any number, when memory
-        // isn't per worker): a finished run at 8 says nothing about each worker's share at 2.
         let settled = |i: usize| {
             h[i + 1..]
                 .iter()
@@ -3407,10 +2966,7 @@ pub(crate) mod history {
             .filter(|&(i, r)| !r.killed || !settled(i))
             .map(|(_, r)| {
                 if per_worker {
-                    // Its real fixed part is somewhere up to the declared one: the most each
-                    // worker may then need at any width up to `hi`.
                     let w = r.workers.max(1);
-                    // (Below the width it ran at, its fixed part may be all that's declared.)
                     (r.mb as f64 / w as f64 - fixed as f64 / hi.max(w) as f64).max(0.0)
                 } else {
                     r.mb as f64
@@ -3421,15 +2977,10 @@ pub(crate) mod history {
             .filter(|&m| !floor_only || m > declared)
     }
 
-    /// Raw highest 1 s peak (millicores) across recent clean runs (no extra headroom margin;
-    /// ADR 0001 §4). Killed runs only without a finished one.
     pub fn peak_mc(h: &[Run]) -> Option<u64> {
         clean(h).filter_map(|r| r.peak_mc).max()
     }
 
-    /// Cores to expect it to use: the highest average (CPU time over wall time) of its recent runs,
-    /// plus a quarter, as for memory; killed runs only without a finished one. None without a
-    /// measured run. One decimal.
     pub fn cores(h: &[Run]) -> Option<f64> {
         let h: Vec<&Run> = h
             .iter()
@@ -3443,20 +2994,9 @@ pub(crate) mod history {
             .map(|c| (c * HEADROOM * 10.0).round() / 10.0)
     }
 
-    /// How long each finished run says it takes, as (serial ms, parallel CPU-ms, the cores that
-    /// work was spread over), so the server can expect the longest of `serial + work / width` at the
-    /// width it grants (Amdahl), never spread wider than that run was. From a run's wall time T and
-    /// CPU time C at the cores it kept busy at once (w, its workers or its peak if lower): its CPU
-    /// time is at most all parallel work, p = min(C, T·w) (no more than w cores do in T), and the
-    /// rest of the wall time serial, s = T - p/w. A serial phase may wait rather than compute, so no other split is safe: at fewer workers
-    /// than it had this is the longest it can take, and at its own width it gives back T. A run on
-    /// one core, without CPU time, or busier on average than its workers past the quarter (its own
-    /// threads, whatever its width), is all serial. Each run on its own: one run's serial time
-    /// with another's spread would say faster than either. Empty without a finished run with a
-    /// duration.
     pub fn model(h: &[Run]) -> Vec<(u64, u64, f64)> {
         finished(h)
-            .filter(|r| r.dur_ms > 0) // a line from before durations were recorded
+            .filter(|r| r.dur_ms > 0)
             .map(|r| {
                 let (t, workers) = (r.dur_ms as f64, r.workers as f64);
                 let Some(c) = r.cpu_ms.map(|c| c as f64) else {
@@ -3469,29 +3009,18 @@ pub(crate) mod history {
                 if w <= 1.0 || c > t * workers * HEADROOM {
                     return (r.dur_ms, 0, 1.0);
                 }
-                // Its work spread over w cores fits in its time (more CPU is its own threads, or a
-                // peak read a hair low from its average), so at its own width it takes T, no more.
                 let p = c.min(t * w);
                 ((t - p / w).max(0.0).round() as u64, p.round() as u64, w)
             })
             .collect()
     }
 
-    /// The most cores worth granting it: the most it kept busy at once in a run that had more
-    /// workers than that (plus a quarter, as for memory; one decimal). A run that kept (nearly)
-    /// every worker busy at once, within that quarter, says nothing about how many more it could
-    /// use, unless a wider run kept at least as many busy and still stopped short of its own width
-    /// (so a run capped at its limit, peaking there again, keeps the cap): otherwise None, no limit
-    /// known, until such a run shows one. So a suite with serial phases started narrow isn't
-    /// held there, and a no-op build that never got past one core doesn't cap a full one. Killed
-    /// runs only without a finished one.
     pub fn cap(h: &[Run]) -> Option<f64> {
         let h: Vec<(usize, f64)> = clean(h)
             .filter_map(|r| Some((r.workers, r.peak_mc? as f64 / 1000.0)))
             .collect();
         let (busy, short): (Vec<_>, Vec<_>) =
             h.iter().partition(|(w, p)| p * HEADROOM >= *w as f64);
-        // Busy, but no busier than a wider run that stopped short: still that run's limit.
         let explained = |&(w, bp): &(usize, f64)| short.iter().any(|&(sw, sp)| sw > w && sp >= bp);
         if !busy.iter().all(explained) {
             return None;
@@ -3503,12 +3032,10 @@ pub(crate) mod history {
             .map(|c| (c * 10.0).round() / 10.0)
     }
 
-    /// Runs that finished.
     fn finished(h: &[Run]) -> impl Iterator<Item = &Run> {
         h.iter().filter(|r| !r.killed && !r.failed)
     }
 
-    /// Runs that finished, or every run if none did.
     fn clean(h: &[Run]) -> impl Iterator<Item = &Run> {
         let any = h.iter().any(|r| !r.killed && !r.failed);
         h.iter().filter(move |r| !r.failed && (!any || !r.killed))
@@ -3546,8 +3073,6 @@ pub(crate) mod history {
         )
     }
 
-    /// Appends `run`, keeps the last [`KEEP`] runs, and writes the fit chosen by [`wider_fit`] as a
-    /// `fit` line.
     pub fn record_to(path: &std::path::Path, run: Run) {
         let mut h = load_from(path);
         h.push(run);

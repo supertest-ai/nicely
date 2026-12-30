@@ -1,10 +1,3 @@
-//! The privacy boundary for exporting input logs (docs/replay-export.md).
-//!
-//! Every exported record is rebuilt field by field from the typed wire and engine values. The
-//! strings the scheduler compares, a run's group and a share's name, become pseudonyms keyed by
-//! this host's export key, and so does every uid; every other free string is emptied or checked against its known format. [`guard`]
-//! then probes the rebuilt record through its own type and refuses any string that could still
-//! carry arbitrary text, so a field added later fails closed until it is classified here.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -25,8 +18,8 @@ use crate::engine::wire::{
 
 const KEY_FILE: &str = "export-key";
 const CANARY: &str = "nicely-export-canary";
+const UID_DOMAIN: &[u8] = b"\0uid";
 
-/// Host-keyed pseudonyms, and the set issued so far (the only non-empty free text an export holds).
 pub struct Scrubber {
     key: [u8; 32],
     issued: HashSet<String>,
@@ -42,8 +35,6 @@ impl Scrubber {
         }
     }
 
-    /// The host's export key from `dir`, made once from `/dev/urandom` (mode `0600`). It never
-    /// leaves the host, so a pseudonym can't be reversed by hashing guessed names elsewhere.
     pub fn for_host(dir: &Path) -> io::Result<Self> {
         let path = dir.join(KEY_FILE);
         let mut key = [0u8; 32];
@@ -61,7 +52,8 @@ impl Scrubber {
                     .open(&tmp)?;
                 f.write_all(&key)?;
                 f.sync_all()?;
-                // A hard link publishes the whole key or fails if another export made one first.
+                // Constraint: hard_link publishes the whole key at once, or fails if another export
+                // linked one first.
                 let linked = std::fs::hard_link(&tmp, &path);
                 let _ = std::fs::remove_file(&tmp);
                 match linked {
@@ -77,9 +69,6 @@ impl Scrubber {
         Ok(Self::with_key(key))
     }
 
-    /// The pseudonym of a name the scheduler compares, a run group or a share name: equal names
-    /// stay equal, `""` (no group) stays empty, and a `task-N` group stays as is, because the
-    /// engine names a task's own run that way.
     fn pseudonym(&mut self, name: &str) -> String {
         if name.is_empty() || is_own_run(name) {
             return name.to_owned();
@@ -103,11 +92,9 @@ impl Scrubber {
         }
     }
 
-    /// The pseudonym of a uid. ADR 0002 keeps uids on the host; the engine only compares them.
     fn user(&self, user: Option<UserId>) -> Option<UserId> {
         user.map(|UserId(uid)| {
-            // A NUL prefix keeps a uid's input apart from any group's text.
-            let msg = [&[0u8][..], b"uid", &uid.to_be_bytes()].concat();
+            let msg = [UID_DOMAIN, &uid.to_be_bytes()].concat();
             let mac = hmac_sha256(&self.key, &msg);
             UserId(u32::from_be_bytes([mac[0], mac[1], mac[2], mac[3]]))
         })
@@ -185,7 +172,6 @@ impl Scrubber {
                 pgid,
                 leader_start_time,
             },
-            // The engine keeps whether a handle came, never its slice's path.
             F::KillHandle {
                 slice: _,
                 cgroup,
@@ -215,7 +201,6 @@ impl Scrubber {
                 cap_mb,
                 peak_mb,
             },
-            // A nested record is only ever written out as telemetry, never scheduled on.
             F::Nested { record: _ } => F::Nested {
                 record: RawNested {
                     fields: serde_json::Map::new(),
@@ -237,8 +222,6 @@ impl Scrubber {
         }
     }
 
-    /// Keeps what the scheduler reads from a `WANT`; drops its labels, thread, task id, repo and tags,
-    /// and pseudonymises its group and share.
     fn want(&mut self, want: WantFrame) -> WantFrame {
         let WantFrame {
             want,
@@ -279,7 +262,6 @@ impl Scrubber {
             tags: BTreeMap::new(),
             repo: None,
             pid,
-            // The engine only asks whether this is `watchdog`; anything else it treats alike.
             enforce: enforce.map(|e| {
                 if matches!(e.as_str(), "watchdog" | "cgroup") {
                     e
@@ -296,7 +278,6 @@ impl Scrubber {
             container_mem_mb,
             container_mem_per_worker_mb,
             unmeasured,
-            // Pseudonymised as the server's share names are, so a member still matches its share.
             share: share.map(|s| self.pseudonym(&s)),
             docker_declared,
             unscoped,
@@ -352,7 +333,6 @@ impl Scrubber {
         }
     }
 
-    /// Rebuilds a checkpoint's engine state the same way its packets are rebuilt.
     pub fn state(&mut self, state: &mut EngineState) {
         for conn in state.sessions.conns.values_mut() {
             conn.user = self.user(conn.user);
@@ -380,8 +360,6 @@ impl Scrubber {
         blank_text(state);
     }
 
-    /// Fails with the masked path of the first string in `value` that `T` would let hold any
-    /// text and that is neither empty, an issued pseudonym, nor in its field's format.
     pub fn guard<T: Serialize + DeserializeOwned>(&mut self, value: &Value) -> Result<(), String> {
         let mut path = Vec::new();
         self.walk::<T>(value, value, &mut path, std::any::type_name::<T>())
@@ -392,24 +370,24 @@ impl Scrubber {
         root: &Value,
         v: &Value,
         path: &mut Vec<Step>,
-        shape: &str,
+        type_path: &str,
     ) -> Result<(), String> {
         match v {
             Value::String(s) if !self.plain(s) && !known_format(path.last(), s) => {
-                if self.free::<T>(root, path, None, shape) {
+                if self.is_free_text::<T>(root, path, None, type_path) {
                     return Err(masked(path));
                 }
             }
             Value::Object(map) => {
-                // A variant's tags join its shape: one variant's field never vouches for another's.
                 let tags: String = ["type", "cmd", "state", "kind", "frame"]
                     .iter()
                     .filter_map(|t| Some(format!("({t}={})", map.get(*t)?.as_str()?)))
                     .collect();
                 for (k, x) in map {
-                    let at = format!("{shape}{tags}.{k}");
+                    let at = format!("{type_path}{tags}.{k}");
                     path.push(Step::Key(k.clone()));
-                    if !self.plain(k) && self.free::<T>(root, &path[..path.len() - 1], Some(k), &at)
+                    if !self.plain(k)
+                        && self.is_free_text::<T>(root, &path[..path.len() - 1], Some(k), &at)
                     {
                         return Err(masked(path));
                     }
@@ -420,7 +398,7 @@ impl Scrubber {
             Value::Array(items) => {
                 for (i, x) in items.iter().enumerate() {
                     path.push(Step::Index(i));
-                    self.walk::<T>(root, x, path, &format!("{shape}[]"))?;
+                    self.walk::<T>(root, x, path, &format!("{type_path}[]"))?;
                     path.pop();
                 }
             }
@@ -429,32 +407,27 @@ impl Scrubber {
         Ok(())
     }
 
-    /// [`accepts_any_text`], remembered per shape. A shape is a value's path with array indexes
-    /// dropped and each enclosing variant's tag added, so every record of a kind shares its shapes.
-    fn free<T: Serialize + DeserializeOwned>(
+    fn is_free_text<T: Serialize + DeserializeOwned>(
         &mut self,
         root: &Value,
         path: &[Step],
         key: Option<&str>,
-        shape: &str,
+        type_path: &str,
     ) -> bool {
-        let shape = format!("{shape}{}", if key.is_some() { "#key" } else { "" });
-        if let Some(&free) = self.memo.get(&shape) {
+        let type_path = format!("{type_path}{}", if key.is_some() { "#key" } else { "" });
+        if let Some(&free) = self.memo.get(&type_path) {
             return free;
         }
         let free = accepts_any_text::<T>(root, path, key);
-        self.memo.insert(shape, free);
+        self.memo.insert(type_path, free);
         free
     }
 
-    /// True for the strings an export may hold in any free-text field: empty, a pseudonym this
-    /// scrubber issued, or a task's own run name.
     fn plain(&self, s: &str) -> bool {
         s.is_empty() || is_own_run(s) || self.issued.contains(s)
     }
 }
 
-/// Empties a state's labels, cgroup paths, error text, and the text saying why each task waits.
 pub fn blank_text(state: &mut EngineState) {
     let w = &mut state.world;
     w.config.mem_ceiling_cgroup = w.config.mem_ceiling_cgroup.take().map(|_| String::new());
@@ -477,7 +450,6 @@ pub fn blank_text(state: &mut EngineState) {
     }
 }
 
-/// `task-N`: the engine's name for the run of a task that gave no group. It holds only a number.
 fn is_own_run(s: &str) -> bool {
     s.strip_prefix("task-")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -516,7 +488,6 @@ fn known_signal(sig: String) -> String {
     }
 }
 
-/// `normal`, `warn`, `critical`, or Linux's `psi N.NN%`; anything else is emptied.
 fn known_pressure(label: String) -> String {
     let psi = label
         .strip_prefix("psi ")
@@ -529,7 +500,6 @@ fn known_pressure(label: String) -> String {
     }
 }
 
-/// True for `<pid>-<ms>`, the form a server gives its instance id.
 pub(super) fn is_instance_id(s: &str) -> bool {
     s.split('-').count() == 2
         && s.split('-')
@@ -545,7 +515,6 @@ fn is_version(s: &str) -> bool {
         && pre.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
 }
 
-/// Free strings whose fields hold a fixed format rather than anyone's text.
 fn known_format(field: Option<&Step>, s: &str) -> bool {
     let Some(Step::Key(field)) = field else {
         return false;
@@ -568,7 +537,6 @@ enum Step {
     Index(usize),
 }
 
-/// The path with every key that isn't an identifier masked, so a refusal never echoes data.
 fn masked(path: &[Step]) -> String {
     let ident = |k: &str| {
         k.len() <= 32
@@ -585,8 +553,6 @@ fn masked(path: &[Step]) -> String {
         .join(".")
 }
 
-/// True when `T` still holds a canary put in place of the string at `path` (or of its key `key`):
-/// the field takes any text. A field `T` refuses the canary for, or drops it from, is fixed by code.
 fn accepts_any_text<T: Serialize + DeserializeOwned>(
     root: &Value,
     path: &[Step],
@@ -616,11 +582,13 @@ fn accepts_any_text<T: Serialize + DeserializeOwned>(
         .is_some_and(|s| s.contains(CANARY))
 }
 
-/// HMAC-SHA256 (RFC 2104) for a key of at most one block.
+const HMAC_BLOCK_BYTES: usize = 64;
+
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut inner = [0x36u8; 64];
-    let mut outer = [0x5cu8; 64];
-    for (i, k) in key.iter().take(64).enumerate() {
+    assert!(key.len() <= HMAC_BLOCK_BYTES);
+    let mut inner = [0x36u8; HMAC_BLOCK_BYTES];
+    let mut outer = [0x5cu8; HMAC_BLOCK_BYTES];
+    for (i, k) in key.iter().enumerate() {
         inner[i] ^= k;
         outer[i] ^= k;
     }
@@ -647,6 +615,28 @@ mod tests {
             hex,
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
+    }
+
+    #[test]
+    fn one_variants_fixed_field_never_vouches_for_anothers_free_text() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        enum Mode {
+            On,
+        }
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(tag = "type")]
+        enum Probe {
+            Fixed { x: Mode },
+            Free { x: String },
+        }
+        let mut scrubber = Scrubber::with_key([7; 32]);
+        let fixed = serde_json::to_value(Probe::Fixed { x: Mode::On }).unwrap();
+        assert_eq!(scrubber.guard::<Probe>(&fixed), Ok(()));
+        let free = serde_json::to_value(Probe::Free {
+            x: "/home/someone/secret".into(),
+        })
+        .unwrap();
+        assert!(scrubber.guard::<Probe>(&free).is_err());
     }
 
     #[test]

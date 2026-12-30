@@ -1,39 +1,19 @@
-//! Native OS swap usage and swap I/O rate telemetry (Linux and macOS).
-//!
-//! Reads kernel counters directly with no subprocesses:
-//! - Linux: `/proc/meminfo` (`SwapTotal`, `SwapFree` in KiB -> bytes) and `/proc/vmstat`
-//!   (`pswpin`, `pswpout` in OS pages, scaled by `sysconf(_SC_PAGESIZE)`).
-//! - macOS: `sysctlbyname("vm.swapusage")` (`xsw_usage.xsu_used`, bytes) and
-//!   `host_statistics64(HOST_VM_INFO64)` (`vm_statistics64.swapins` / `swapouts` in OS pages,
-//!   scaled by `sysconf(_SC_PAGESIZE)`).
-//!
-//! Telemetry only: omitted on startup, counter reset/decrease, non-positive monotonic elapsed
-//! time, or unavailable counters rather than emitting fake zeros.
 use std::time::Instant;
 
 use crate::machine;
 
-/// Optional host swap telemetry emitted on a machine sample.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SwapTelemetry {
-    /// Current host swap space used (bytes), when readable.
     pub used_bytes: Option<u64>,
-    /// Host swap-in rate over the sample interval (bytes/s), when computable.
     pub in_bytes_per_sec: Option<f64>,
-    /// Host swap-out rate over the sample interval (bytes/s), when computable.
     pub out_bytes_per_sec: Option<f64>,
 }
 
-/// Raw OS swap counters observed at one monotonic instant.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RawSwapReading {
-    /// Current swap space used in bytes (`None` if unavailable/unreadable).
     pub used_bytes: Option<u64>,
-    /// Cumulative OS pages swapped in (`None` if unavailable/unreadable).
     pub swap_in_pages: Option<u64>,
-    /// Cumulative OS pages swapped out (`None` if unavailable/unreadable).
     pub swap_out_pages: Option<u64>,
-    /// Runtime OS page size in bytes for converting page counts (`None` if unavailable/invalid).
     pub page_size_bytes: Option<u64>,
 }
 
@@ -43,7 +23,6 @@ struct PrevCounter {
     pages: u64,
 }
 
-/// Stateful swap sampler tracking previous monotonic timestamps and cumulative page counters.
 #[derive(Default)]
 pub struct SwapSampler {
     prev_in: Option<PrevCounter>,
@@ -51,13 +30,10 @@ pub struct SwapSampler {
 }
 
 impl SwapSampler {
-    /// Creates a sampler with no prior counter baseline so the first sample omits swap I/O rates.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Reads swap counters at `Instant::now()` and returns telemetry for the interval.
-    /// Under `NICELY_TEST_MACHINE`, uses deterministic test-machine counters instead of host OS calls.
     pub fn sample(&mut self) -> SwapTelemetry {
         let now = Instant::now();
         let reading = match machine::fixed() {
@@ -67,7 +43,6 @@ impl SwapSampler {
         self.sample_with_reading(now, reading)
     }
 
-    /// Pure deterministic step over an injected monotonic timestamp and raw OS counter reading.
     pub fn sample_with_reading(&mut self, now: Instant, reading: RawSwapReading) -> SwapTelemetry {
         let in_bytes_per_sec = step_counter(
             &mut self.prev_in,
@@ -128,7 +103,6 @@ fn os_page_size_bytes() -> Option<u64> {
     u64::try_from(size).ok().filter(|&bytes| bytes > 0)
 }
 
-/// Parses Linux `/proc/meminfo` and returns `(SwapTotal - SwapFree) * 1024` bytes.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub fn parse_linux_meminfo_swap_used_bytes(text: &str) -> Option<u64> {
     let mut total_kib = None;
@@ -151,7 +125,6 @@ pub fn parse_linux_meminfo_swap_used_bytes(text: &str) -> Option<u64> {
     total_kib?.checked_sub(free_kib?)?.checked_mul(1024)
 }
 
-/// Parses Linux `/proc/vmstat` and returns cumulative `(pswpin, pswpout)` page counts.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub fn parse_linux_vmstat_swap_pages(text: &str) -> (Option<u64>, Option<u64>) {
     let mut pswpin = None;
@@ -174,7 +147,6 @@ pub fn parse_linux_vmstat_swap_pages(text: &str) -> (Option<u64>, Option<u64>) {
     (pswpin, pswpout)
 }
 
-/// Reads native OS swap counters without spawning subprocesses.
 pub fn read_os_swap() -> RawSwapReading {
     #[cfg(target_os = "linux")]
     {
@@ -272,7 +244,6 @@ SwapFree:              0 kB
 ";
         assert_eq!(parse_linux_meminfo_swap_used_bytes(zero_swap), Some(0));
 
-        // Missing either key, inverted free > total, wrong unit, or overflow -> None (no fake 0).
         for bad in [
             "",
             "SwapTotal: 100 kB\n",
@@ -323,7 +294,6 @@ pswpout 16844232
         let mut sampler = SwapSampler::new();
         let t0 = Instant::now();
 
-        // First sample: gauge is reported, rates are omitted (startup, no baseline).
         let startup = sampler.sample_with_reading(
             t0,
             RawSwapReading {
@@ -337,8 +307,6 @@ pswpout 16844232
         assert_eq!(startup.in_bytes_per_sec, None);
         assert_eq!(startup.out_bytes_per_sec, None);
 
-        // Second sample after 2.0s with 16 KiB pages (Apple Silicon / ARM64):
-        // +10 pages in = 163_840 B / 2 s = 81_920 B/s; +0 pages out = true 0.0 B/s.
         let t1 = t0 + Duration::from_secs(2);
         let second = sampler.sample_with_reading(
             t1,
@@ -353,8 +321,6 @@ pswpout 16844232
         assert_eq!(second.in_bytes_per_sec, Some(81_920.0));
         assert_eq!(second.out_bytes_per_sec, Some(0.0));
 
-        // Third sample after 0.5s with 4 KiB pages:
-        // +5 pages in = 20_480 B / 0.5 s = 40_960 B/s; +20 pages out = 81_920 B / 0.5 s = 163_840 B/s.
         let t2 = t1 + Duration::from_millis(500);
         let third = sampler.sample_with_reading(
             t2,
@@ -381,13 +347,11 @@ pswpout 16844232
                 page_size_bytes,
             };
 
-        // Baseline.
         let _ = sampler.sample_with_reading(
             t0,
             make_reading(Some(1024), Some(500), Some(800), Some(4096)),
         );
 
-        // Independent counter reset on swap_in (500 -> 10), while swap_out advances normally (+4 pages / 1s).
         let t1 = t0 + Duration::from_secs(1);
         let after_reset = sampler.sample_with_reading(
             t1,
@@ -400,7 +364,6 @@ pswpout 16844232
         );
         assert_eq!(after_reset.out_bytes_per_sec, Some(4.0 * 4096.0));
 
-        // Next sample recovers swap_in from its new baseline (10 -> 15 over 1s).
         let t2 = t1 + Duration::from_secs(1);
         let recovered_reset = sampler.sample_with_reading(
             t2,
@@ -409,7 +372,6 @@ pswpout 16844232
         assert_eq!(recovered_reset.in_bytes_per_sec, Some(5.0 * 4096.0));
         assert_eq!(recovered_reset.out_bytes_per_sec, Some(0.0));
 
-        // Zero monotonic elapsed time must omit both rates without dividing by zero or clamping.
         let zero_elapsed = sampler.sample_with_reading(
             t2,
             make_reading(Some(2048), Some(20), Some(810), Some(4096)),
@@ -417,7 +379,6 @@ pswpout 16844232
         assert_eq!(zero_elapsed.in_bytes_per_sec, None);
         assert_eq!(zero_elapsed.out_bytes_per_sec, None);
 
-        // Non-monotonic (earlier) timestamp must omit rates without underflow.
         let backward_time = sampler.sample_with_reading(
             t1,
             make_reading(Some(2048), Some(25), Some(815), Some(4096)),
@@ -425,8 +386,6 @@ pswpout 16844232
         assert_eq!(backward_time.in_bytes_per_sec, None);
         assert_eq!(backward_time.out_bytes_per_sec, None);
 
-        // Transient unavailability clears baseline: recovery sample establishes fresh baseline (None),
-        // then the sample after recovery produces an accurate rate.
         let t3 = t2 + Duration::from_secs(1);
         let unavailable =
             sampler.sample_with_reading(t3, make_reading(None, None, None, Some(4096)));
@@ -445,7 +404,6 @@ pswpout 16844232
         assert_eq!(recovered.in_bytes_per_sec, Some(2.0 * 4096.0));
         assert_eq!(recovered.out_bytes_per_sec, Some(3.0 * 4096.0));
 
-        // Invalid page size (0 or None) omits rates while preserving used_bytes.
         let t6 = t5 + Duration::from_secs(1);
         let zero_page_size = sampler
             .sample_with_reading(t6, make_reading(Some(4096), Some(110), Some(210), Some(0)));

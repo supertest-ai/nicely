@@ -6,7 +6,6 @@ use std::ptr;
 use crate::engine::types::ProcKey;
 use crate::runtime::sampler::proc_key_of;
 
-/// Remains alive after a SIGKILL of the wrapper supervising a verified macOS handoff.
 pub(super) struct Watchdog(libc::pid_t);
 
 impl Watchdog {
@@ -18,8 +17,8 @@ impl Watchdog {
         if unsafe { libc::pipe(ready.as_mut_ptr()) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        // The wrapper has not started its signal-forwarding thread yet. The forked guard
-        // uses OS calls and stack storage, and exits without running Rust destructors.
+        // Constraint: fork only before the signal-forwarding thread starts; the forked child may use
+        // only OS calls and stack storage and must leave by _exit.
         let pid = unsafe { libc::fork() };
         if pid == 0 {
             unsafe { libc::close(ready[0]) };
@@ -43,7 +42,7 @@ impl Watchdog {
 
 impl Drop for Watchdog {
     fn drop(&mut self) {
-        // This is still our child PID, and cannot be reused until we reap it.
+        // Constraint: an unreaped child's pid cannot be reused, so this signal reaches the watchdog.
         unsafe { libc::kill(self.0, libc::SIGKILL) };
         reap(self.0);
     }
@@ -70,20 +69,21 @@ fn watch(supervisor: libc::pid_t, child: ProcKey, ready: libc::c_int) -> ! {
         udata: ptr::null_mut(),
     };
     unsafe {
-        // Detach from the caller's terminal and tolerate the caller dying before the ack.
-        let detached = libc::setsid() >= 0;
+        let own_session = libc::setsid() >= 0;
+        // Constraint: `supervisor` can die before the write to `ready`, whose SIGPIPE would otherwise
+        // kill this watchdog before it can cancel the child.
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         let queue = libc::kqueue();
         let notes = [event(child.pid), event(supervisor)];
-        let registered = detached
+        let can_watch = own_session
             && queue >= 0
             && libc::kevent(queue, notes.as_ptr(), 2, ptr::null_mut(), 0, ptr::null()) == 0;
         let mut cancel_child = libc::getppid() != supervisor;
-        if registered && !cancel_child {
+        if can_watch && !cancel_child {
             libc::write(ready, b"1".as_ptr().cast(), 1);
         }
         libc::close(ready);
-        if registered && !cancel_child {
+        if can_watch && !cancel_child {
             let mut notification: libc::kevent = std::mem::zeroed();
             loop {
                 let result = libc::kevent(queue, ptr::null(), 0, &mut notification, 1, ptr::null());
@@ -97,8 +97,8 @@ fn watch(supervisor: libc::pid_t, child: ProcKey, ready: libc::c_int) -> ! {
                 }
             }
         }
-        // If the child exited first, it needs no signal. If the supervisor exited first,
-        // recheck the child identity before closing its server connection by termination.
+        // Constraint: the handoff child is not this process's child, so its pid may be recycled once
+        // it exits.
         if cancel_child && proc_key_of(child.pid) == Some(child) {
             libc::kill(child.pid, libc::SIGKILL);
         }

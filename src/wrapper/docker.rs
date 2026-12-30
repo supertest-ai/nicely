@@ -1,4 +1,3 @@
-//! Per-task read-only Docker Engine client. No Docker socket in the shared server.
 use super::{history, run_bounded_probe};
 use crate::engine::types::OversizeKind;
 use crate::pool::Want;
@@ -19,7 +18,7 @@ struct Engine(PathBuf);
 
 impl Engine {
     fn local() -> Option<Self> {
-        // Explicit contexts override DOCKER_HOST, as in the Docker CLI.
+        // Constraint: as in the Docker CLI, DOCKER_CONTEXT overrides DOCKER_HOST.
         let endpoint = if std::env::var("DOCKER_CONTEXT")
             .unwrap_or_default()
             .is_empty()
@@ -42,7 +41,7 @@ impl Engine {
     }
 
     fn get(&self, path: &str) -> Option<Value> {
-        // HTTP/1.0 gives a close-delimited body without chunked transfer encoding.
+        // Constraint: an HTTP/1.0 request gets a close-delimited reply; an HTTP/1.1 one may be chunked.
         let mut stream = UnixStream::connect(&self.0).ok()?;
         let timeout = Some(Duration::from_secs(2));
         stream.set_read_timeout(timeout).ok()?;
@@ -97,7 +96,8 @@ impl Engine {
         let dir = inspect["State"]["Pid"].as_u64().and_then(|pid| {
             let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
             let path = Path::new(cg.lines().find_map(|l| l.strip_prefix("0::/"))?);
-            // A namespace-local or recycled PID must never select another task's counters.
+            // Constraint: Docker reports State.Pid in the daemon's pid namespace, and it may be recycled,
+            // so it counts only when its cgroup is this container's.
             let leaf = path.file_name()?.to_str()?;
             (leaf == format!("docker-{id}.scope") || leaf == id)
                 .then(|| Path::new("/sys/fs/cgroup").join(path))
@@ -142,9 +142,13 @@ impl Location {
     }
 }
 
+pub(super) struct MemoryPeaks {
+    pub reported: u64,
+    pub history: u64,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Usage {
-    /// True for a `--docker` task, whose labelled containers this measured.
     pub docker: bool,
     pub peak_mb: Option<u64>,
     pub extra_cpu_ms: u64,
@@ -153,8 +157,6 @@ pub(super) struct Usage {
 }
 
 impl Usage {
-    /// The `CONTAINER_PEAK_MB` to send: a `--docker` task's labelled containers' peak, which the
-    /// server records as `docker_peak_mb`, else the task's own `container_peak_mb`.
     pub fn sent_peak_mb(&self, container_peak_mb: Option<u64>) -> Option<u64> {
         if self.docker {
             self.peak_mb
@@ -163,22 +165,22 @@ impl Usage {
         }
     }
 
-    /// Return the host event peak and the input to client memory learning.
-    /// Colima has its own budget. On Linux the event includes external work,
-    /// but a separate container booking must never inflate client history.
     pub fn memory_peaks(
         &self,
         host: u64,
         simultaneous: u64,
-        vm: bool,
-        separate: bool,
-    ) -> (u64, u64) {
-        let total = if vm {
+        in_vm: bool,
+        history_host_only: bool,
+    ) -> MemoryPeaks {
+        let total = if in_vm {
             host
         } else {
             host.max(simultaneous).max(self.extra_peak_mb)
         };
-        (total, if separate { host } else { total })
+        MemoryPeaks {
+            reported: total,
+            history: if history_host_only { host } else { total },
+        }
     }
 }
 
@@ -235,7 +237,7 @@ impl Meter {
                 extra = extra.saturating_add(sample.current);
                 self.usage.extra_peak_mb =
                     self.usage.extra_peak_mb.max(sample.peak.div_ceil(1 << 20));
-                // A restart can reset the cumulative counter under the same container ID.
+                // Constraint: a container restart resets its cumulative CPU counter under the same ID.
                 let previous = self.last_cpu_ns.insert(id, sample.cpu_ns).unwrap_or(0);
                 let change = sample.cpu_ns.checked_sub(previous).unwrap_or(sample.cpu_ns);
                 self.extra_cpu_ns = self.extra_cpu_ns.saturating_add(change);
@@ -247,11 +249,12 @@ impl Meter {
     }
 }
 
-/// The WANT key `docker=F,P` naming a `--docker` task's declared floors, which the server records
-/// as its `container_mem_*` while booking the learned amounts sent in `cmem=`/`cmem_pw=`.
 pub(super) fn want_key(docker: Option<&Docker>) -> String {
     docker.map_or_else(String::new, |d| {
-        format!(" docker={},{}", d.declared.0, d.declared.1)
+        format!(
+            " docker={},{}",
+            d.declared.fixed_mb, d.declared.per_worker_mb
+        )
     })
 }
 
@@ -271,11 +274,16 @@ pub(super) fn finish(usage: Option<Arc<Mutex<Usage>>>) -> Usage {
     }
 }
 
+#[derive(Default)]
+struct DeclaredContainerMem {
+    fixed_mb: usize,
+    per_worker_mb: usize,
+}
+
 pub(super) struct Docker {
     engine: Engine,
     vm_budget: Option<usize>,
-    /// The `--container-mem` and `--container-mem-per-worker` floors the task declared.
-    declared: (usize, usize),
+    declared: DeclaredContainerMem,
 }
 
 impl Docker {
@@ -289,13 +297,16 @@ impl Docker {
         if !enabled {
             return Ok((None, fixed, per));
         }
-        let Some(mut engine) = Self::connect() else {
+        let Some(mut docker) = Self::connect() else {
             eprintln!("nicely: --docker requires a reachable local Linux Docker Engine socket");
             return Err(super::EXIT_UNAVAILABLE);
         };
-        engine.declared = (fixed, per);
-        let (fixed, per) = engine.booking(history, range, fixed, per);
-        Ok((Some(engine), fixed, per))
+        docker.declared = DeclaredContainerMem {
+            fixed_mb: fixed,
+            per_worker_mb: per,
+        };
+        let (fixed, per) = docker.book_memory_or_pin_width(history, range, fixed, per);
+        Ok((Some(docker), fixed, per))
     }
 
     fn connect() -> Option<Self> {
@@ -323,11 +334,11 @@ impl Docker {
         Some(Self {
             engine,
             vm_budget,
-            declared: (0, 0),
+            declared: DeclaredContainerMem::default(),
         })
     }
 
-    fn booking(
+    fn book_memory_or_pin_width(
         &self,
         history: &[history::Run],
         range: &mut Want,
@@ -335,7 +346,6 @@ impl Docker {
         per: usize,
     ) -> (usize, usize) {
         if self.vm_budget.is_none() && fixed == 0 && per == 0 {
-            // Linux already learns the entire host footprint in this mode.
             return (0, 0);
         }
         let runs: Vec<_> = history
@@ -355,8 +365,6 @@ impl Docker {
         };
         let (sized, _) = history::size_memory(&runs, None, want, false);
         if sized.mem_fixed == 0 && sized.mem_per_worker == 0 {
-            // A first observation at the widest width could make even a single
-            // worker look impossible on a small VM. Learn the minimum first.
             range.cpu_max = range.cpu_min;
             (self.vm_budget.unwrap_or(0), 0)
         } else {
@@ -364,11 +372,12 @@ impl Docker {
         }
     }
 
-    /// True when the grant fits this Engine. With no VM budget (Linux) every grant fits. With a VM
-    /// budget the grant must be positive and within it, or the server ran the task alone under
-    /// that same budget.
-    pub fn fits_vm_grant(&self, vm_grant: usize, alone: Option<&OversizeKind>) -> bool {
-        let alone_budget = match alone {
+    pub fn fits_vm_grant(
+        &self,
+        vm_grant: usize,
+        oversize_if_run_alone: Option<&OversizeKind>,
+    ) -> bool {
+        let vm_budget_when_run_alone = match oversize_if_run_alone {
             Some(
                 OversizeKind::ContainerVm { budget_mb, .. }
                 | OversizeKind::Both {
@@ -379,7 +388,7 @@ impl Docker {
             _ => None,
         };
         self.vm_budget.is_none_or(|budget| {
-            vm_grant > 0 && (vm_grant <= budget || alone_budget == Some(budget))
+            vm_grant > 0 && (vm_grant <= budget || vm_budget_when_run_alone == Some(budget))
         })
     }
 
@@ -444,7 +453,7 @@ mod tests {
         let docker = Docker {
             engine: Engine(PathBuf::new()),
             vm_budget: Some(3000),
-            declared: (0, 0),
+            declared: DeclaredContainerMem::default(),
         };
         let mut want = Want {
             cpu_min: 1,
@@ -458,7 +467,10 @@ mod tests {
             ..Default::default()
         };
         let mut first = want;
-        assert_eq!(docker.booking(&[legacy], &mut first, 0, 0), (3000, 0));
+        assert_eq!(
+            docker.book_memory_or_pin_width(&[legacy], &mut first, 0, 0),
+            (3000, 0)
+        );
         assert_eq!(first.cpu_max, 1);
         let run = |w, mb| history::Run {
             workers: w,
@@ -466,7 +478,8 @@ mod tests {
             dur_ms: 1500,
             ..Default::default()
         };
-        let (fixed, per) = docker.booking(&[legacy, run(1, 800), run(4, 2000)], &mut want, 0, 0);
+        let (fixed, per) =
+            docker.book_memory_or_pin_width(&[legacy, run(1, 800), run(4, 2000)], &mut want, 0, 0);
         assert_eq!(want.cpu_max, 8);
         assert_eq!(fixed + per, 1000);
         assert_eq!(fixed + per * 4, 2500);
@@ -474,11 +487,44 @@ mod tests {
     }
 
     #[test]
+    fn without_a_vm_budget_or_floors_booking_leaves_the_width_alone() {
+        let docker = Docker {
+            engine: Engine(PathBuf::new()),
+            vm_budget: None,
+            declared: DeclaredContainerMem::default(),
+        };
+        let mut want = Want {
+            cpu_min: 1,
+            cpu_max: 8,
+            mem_fixed: 0,
+            mem_per_worker: 0,
+            mem_cap: None,
+        };
+        assert_eq!(
+            docker.book_memory_or_pin_width(&[], &mut want, 0, 0),
+            (0, 0)
+        );
+        assert_eq!(want.cpu_max, 8);
+    }
+
+    #[test]
+    fn a_separate_container_booking_never_inflates_client_history() {
+        let usage = Usage {
+            extra_peak_mb: 900,
+            ..Default::default()
+        };
+        let separate = usage.memory_peaks(100, 300, false, true);
+        assert_eq!(separate.history, 100);
+        assert_eq!(separate.reported, 900);
+        assert_eq!(usage.memory_peaks(100, 300, false, false).history, 900);
+    }
+
+    #[test]
     fn vm_grant_above_budget_fits_only_when_running_alone_in_the_same_vm() {
         let docker = Docker {
             engine: Engine(PathBuf::new()),
             vm_budget: Some(3000),
-            declared: (0, 0),
+            declared: DeclaredContainerMem::default(),
         };
         let alone = |budget_mb| OversizeKind::ContainerVm {
             asked_mb: 5000,
