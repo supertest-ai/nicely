@@ -754,15 +754,18 @@ fn unmeasured_runs_time_later_requests_but_never_size_them() {
         assert!(finish(e.nicely(&args).spawn().unwrap()).success());
     };
     run(&[]);
-    let history = history_file(&e, "h");
+    let history_path = history_file(&e, "h");
+    let kept_fit = "fit 100 50 8";
+    let measured_1s_2_cores = "8 300 1000 2000 2000";
+    let unmeasured_5s_8_cores = "8 300 5000 40000 8000 unmeasured";
     let request = |requests_before: usize, flags: &[&str]| {
         fs::write(
-            &history,
-            "fit 100 50 8\n8 300 1000 2000 2000\n8 300 5000 40000 8000 unmeasured\n",
+            &history_path,
+            [kept_fit, measured_1s_2_cores, unmeasured_5s_8_cores].join("\n") + "\n",
         )
         .unwrap();
         run(flags);
-        let inputs = fs::read_dir(e.dir.join("nicely"))
+        let server_trace = fs::read_dir(e.dir.join("nicely"))
             .unwrap()
             .map(|f| f.unwrap().path())
             .find(|p| {
@@ -773,7 +776,7 @@ fn unmeasured_runs_time_later_requests_but_never_size_them() {
             })
             .unwrap();
         until("the server logs the request", || {
-            fs::read_to_string(&inputs)
+            fs::read_to_string(&server_trace)
                 .unwrap()
                 .lines()
                 .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
