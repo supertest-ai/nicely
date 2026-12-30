@@ -443,6 +443,7 @@ pub fn blank_text(state: &mut EngineState) {
     }
     for lease in w.leases.values_mut() {
         lease.task.clear();
+        lease.kill_cgroup = lease.kill_cgroup.take().map(|_| String::new());
     }
     for run in w.runs.values_mut() {
         run.label.clear();
