@@ -75,15 +75,15 @@ fn watch(supervisor: libc::pid_t, child: ProcKey, ready: libc::c_int) -> ! {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         let queue = libc::kqueue();
         let notes = [event(child.pid), event(supervisor)];
-        let registered = own_session
+        let can_watch = own_session
             && queue >= 0
             && libc::kevent(queue, notes.as_ptr(), 2, ptr::null_mut(), 0, ptr::null()) == 0;
         let mut cancel_child = libc::getppid() != supervisor;
-        if registered && !cancel_child {
+        if can_watch && !cancel_child {
             libc::write(ready, b"1".as_ptr().cast(), 1);
         }
         libc::close(ready);
-        if registered && !cancel_child {
+        if can_watch && !cancel_child {
             let mut notification: libc::kevent = std::mem::zeroed();
             loop {
                 let result = libc::kevent(queue, ptr::null(), 0, &mut notification, 1, ptr::null());

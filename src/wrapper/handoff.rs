@@ -332,12 +332,8 @@ pub(super) unsafe fn take_handoff_markers() -> (Option<String>, Option<u64>) {
 fn exec_server_binary_for_run(id: &crate::identity::Identity) -> i32 {
     let min = crate::identity::parse_version(crate::identity::RUN_MIN_CLIENT_VERSION)
         .expect("RUN_MIN_CLIENT_VERSION must be valid semver");
-    let server_removes_marker_from_command_env =
-        crate::identity::parse_version(&id.version).is_some_and(|v| v >= min);
-    hand_to(
-        id,
-        server_removes_marker_from_command_env.then(|| handoff_marker(id)),
-    )
+    let pass_marker = crate::identity::parse_version(&id.version).is_some_and(|v| v >= min);
+    hand_to(id, pass_marker.then(|| handoff_marker(id)))
 }
 
 pub fn route_run(sock: &Path, handed: Option<&str>, mem_flag: Option<&'static str>) -> Option<i32> {

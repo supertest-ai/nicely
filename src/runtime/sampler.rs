@@ -1833,7 +1833,7 @@ pub struct ContainerVmProbe {
     last_checked: Option<Instant>,
     cached_vm_mem_mb: Option<usize>,
     consecutive_failures: u32,
-    logged_off: bool,
+    switched_off: bool,
 }
 
 impl ContainerVmProbe {
@@ -1882,7 +1882,7 @@ impl ContainerVmProbe {
             last_checked: None,
             cached_vm_mem_mb: None,
             consecutive_failures: 0,
-            logged_off: false,
+            switched_off: false,
         }
     }
 
@@ -1905,14 +1905,14 @@ impl ContainerVmProbe {
         match probe(cmd, self.timeout) {
             DockerProbeResult::Ok(mb) => {
                 self.cached_vm_mem_mb = Some(mb);
-                self.logged_off = false;
+                self.switched_off = false;
                 let budget = crate::engine::types::container_budget_from_vm_mb(mb);
                 eprintln!("nicely: container budget on (docker VM {mb} MB, budget {budget} MB)");
             }
             DockerProbeResult::TimedOut | DockerProbeResult::Failed => {
                 self.cached_vm_mem_mb = None;
-                if !self.logged_off {
-                    self.logged_off = true;
+                if !self.switched_off {
+                    self.switched_off = true;
                     eprintln!(
                         "nicely: container budget off (docker info unavailable or unparseable); only client memory will count against the host memory budget"
                     );
@@ -1932,8 +1932,8 @@ impl ContainerVmProbe {
             DockerProbeResult::Ok(mb) => {
                 self.consecutive_failures = 0;
                 self.cached_vm_mem_mb = Some(mb);
-                if self.logged_off {
-                    self.logged_off = false;
+                if self.switched_off {
+                    self.switched_off = false;
                     Some(ContainerVmTransition::SwitchedOn(mb))
                 } else {
                     None
@@ -1948,8 +1948,8 @@ impl ContainerVmProbe {
                     self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                     if self.consecutive_failures >= CONTAINER_VM_OFF_AFTER_FAILURES {
                         self.cached_vm_mem_mb = None;
-                        if !self.logged_off {
-                            self.logged_off = true;
+                        if !self.switched_off {
+                            self.switched_off = true;
                             return Some(ContainerVmTransition::SwitchedOff);
                         }
                     }
