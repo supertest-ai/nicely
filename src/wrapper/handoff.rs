@@ -318,9 +318,8 @@ pub(super) unsafe fn take_handoff_markers() -> (Option<String>, Option<u64>) {
     (handed, requeue_ms)
 }
 
-// Constraint: the server's binary runs this request, and one older than RUN_MIN_CLIENT_VERSION
-// leaves NICELY_HANDOFF in its command's environment, where a nested wrapper would take it for
-// its own.
+// Constraint: a server binary older than RUN_MIN_CLIENT_VERSION leaves NICELY_HANDOFF set in
+// the environment of the command it runs, where a nested wrapper would take it for its own.
 fn exec_server_binary_for_run(id: &crate::identity::Identity) -> i32 {
     let min = crate::identity::parse_version(crate::identity::RUN_MIN_CLIENT_VERSION)
         .expect("RUN_MIN_CLIENT_VERSION must be valid semver");

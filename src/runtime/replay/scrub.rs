@@ -584,7 +584,6 @@ fn accepts_any_text<T: Serialize + DeserializeOwned>(
 
 const HMAC_BLOCK_BYTES: usize = 64;
 
-// Constraint: RFC 2104 hashes a key longer than the block first.
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     assert!(key.len() <= HMAC_BLOCK_BYTES);
     let mut inner = [0x36u8; HMAC_BLOCK_BYTES];
