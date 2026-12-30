@@ -84,19 +84,19 @@ fn remote_urls(config: &str) -> Vec<(String, String)> {
 }
 
 fn owner_name(url: &str) -> Option<String> {
-    let (host, path) = match url.split_once("://") {
+    let (authority, path) = match url.split_once("://") {
         Some((scheme, rest)) if !scheme.eq_ignore_ascii_case("file") => rest.split_once('/')?,
         Some(_) => return None,
         None => {
-            let (host, path) = url.split_once(':')?;
+            let (authority, path) = url.split_once(':')?;
             // Constraint: git reads `host:path` as scp-like only when no slash comes before the colon.
-            if host.contains('/') || host.eq_ignore_ascii_case("file") {
+            if authority.contains('/') || authority.eq_ignore_ascii_case("file") {
                 return None;
             }
-            (host, path)
+            (authority, path)
         }
     };
-    if host.is_empty() || host.ends_with('@') {
+    if authority.is_empty() || authority.ends_with('@') {
         return None;
     }
     let path = path.trim_matches('/').to_ascii_lowercase();

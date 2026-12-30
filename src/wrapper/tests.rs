@@ -560,6 +560,8 @@ fn repo_is_the_origin_remotes_owner_and_name_lowercased_and_never_the_url() {
         "file:home/alice",
         "ssh:///home/alice",
         ":home/alice",
+        "git@:home/alice",
+        "ssh://git@/home/alice",
         "./home/alice",
         "home/alice",
     ]
