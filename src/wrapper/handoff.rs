@@ -582,7 +582,7 @@ fn verified_handoff(
         unsafe { libc::kill(child_pid, libc::SIGCONT) };
     }
 
-    let watch_stops = tty.handoff_applies() && job_control_parent;
+    let watch_stops = tty.handed_to_child() && job_control_parent;
     let wait_flags = if watch_stops { libc::WUNTRACED } else { 0 };
     loop {
         let mut st: libc::c_int = 0;

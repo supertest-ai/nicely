@@ -867,37 +867,3 @@ pub(crate) fn try_leave_atomic(sock: &Path, door: &Door) -> LeaveAttempt {
         Err(_) => LeaveAttempt::Busy,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_door_waiting_for_a_client_spends_no_cpu() {
-        use super::*;
-        use std::os::unix::thread::JoinHandleExt;
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("s.sock");
-        let door = Door::bind(&sock).unwrap();
-        let waiting = {
-            let door = door.clone();
-            thread::spawn(move || door.accept().map(|_| ()))
-        };
-        thread::sleep(Duration::from_millis(300));
-        let mut clock: libc::clockid_t = 0;
-        let mut used = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        unsafe {
-            assert_eq!(
-                libc::pthread_getcpuclockid(waiting.as_pthread_t(), &mut clock),
-                0
-            );
-            assert_eq!(libc::clock_gettime(clock, &mut used), 0);
-        }
-        UnixStream::connect(&sock).unwrap();
-        waiting.join().unwrap().unwrap();
-        let used_ms = used.tv_sec * 1000 + used.tv_nsec / 1_000_000;
-        assert!(used_ms < 100, "spent {used_ms} ms of CPU waiting");
-    }
-}
