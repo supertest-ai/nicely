@@ -309,13 +309,11 @@ impl PendingSignals {
                             }
                         }
                         let sig = buf[0] as i32;
-                        #[cfg(target_os = "linux")]
-                        let raised_by_kernel =
-                            i32::from_ne_bytes([buf[1], buf[2], buf[3], buf[4]]) != 0;
                         // Constraint: Linux itself raises SIGINT and SIGQUIT only for a terminal's
                         // Ctrl-C and Ctrl-\, the two signals this decides.
                         #[cfg(target_os = "linux")]
-                        let from_terminal = raised_by_kernel;
+                        let from_terminal =
+                            i32::from_ne_bytes([buf[1], buf[2], buf[3], buf[4]]) != 0;
                         #[cfg(target_os = "macos")]
                         let sender_pid = i32::from_ne_bytes([buf[1], buf[2], buf[3], buf[4]]);
                         #[cfg(target_os = "macos")]

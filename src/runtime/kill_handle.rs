@@ -312,7 +312,12 @@ mod tests {
         symlink(&populated, slice.join("events.next")).unwrap();
         std::fs::rename(slice.join("events.next"), slice.join("cgroup.events")).unwrap();
         let kill = slice.join("cgroup.kill");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !t.is_finished() && std::fs::read(&kill).unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never killed the slice once it could read it"
+            );
             std::thread::yield_now();
         }
         assert!(!t.is_finished(), "gave up on a slice it could not read");

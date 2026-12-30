@@ -70,6 +70,8 @@ fn watch(supervisor: libc::pid_t, child: ProcKey, ready: libc::c_int) -> ! {
     };
     unsafe {
         let own_session = libc::setsid() >= 0;
+        // Constraint: the caller can die before the write to `ready`, whose SIGPIPE would otherwise
+        // kill this watchdog before it can cancel the child.
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         let queue = libc::kqueue();
         let notes = [event(child.pid), event(supervisor)];
