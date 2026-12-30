@@ -872,7 +872,8 @@ fn list_docker_scopes(dir: &Path) -> Vec<(String, PathBuf, DirIdentity)> {
 }
 
 // Constraint: rootful Docker with the systemd cgroup driver puts a container started with
-// `--cgroup-parent=nicely_<pid>.slice` at the cgroup root, outside the user's systemd tree.
+// `--cgroup-parent=nicely_<pid>.slice` in a slice of that name at the cgroup root, a twin of the
+// task's own slice outside the user's systemd tree.
 pub(crate) fn rootful_twin_slice_dir(cgroup_root: &Path, wrapper_pid: i32) -> PathBuf {
     cgroup_root.join(format!("nicely_{wrapper_pid}.slice"))
 }

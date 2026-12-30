@@ -305,8 +305,8 @@ pub(super) fn sweep_slices(cgroup_root: &Path, locks: &Path, stop: impl Fn(&str)
         let slice_dir = dir.join(name);
         // Constraint: without a lock file, a process from another pid namespace that joins the
         // slice between this check and the cgroup.kill write is killed with the rest.
-        let gone = || lock.is_some() || !wrapper(pid) && slice_tree_visible(&slice_dir);
-        reap_slice_if(&slice_dir, name, gone, &stop);
+        let still_stale = || lock.is_some() || (!wrapper(pid) && slice_tree_visible(&slice_dir));
+        reap_slice_if(&slice_dir, name, still_stale, &stop);
     }
 }
 

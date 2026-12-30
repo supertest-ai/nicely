@@ -69,11 +69,11 @@ fn watch(supervisor: libc::pid_t, child: ProcKey, ready: libc::c_int) -> ! {
         udata: ptr::null_mut(),
     };
     unsafe {
-        let detached = libc::setsid() >= 0;
+        let own_session = libc::setsid() >= 0;
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         let queue = libc::kqueue();
         let notes = [event(child.pid), event(supervisor)];
-        let registered = detached
+        let registered = own_session
             && queue >= 0
             && libc::kevent(queue, notes.as_ptr(), 2, ptr::null_mut(), 0, ptr::null()) == 0;
         let mut cancel_child = libc::getppid() != supervisor;

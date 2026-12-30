@@ -374,7 +374,7 @@ impl Scrubber {
     ) -> Result<(), String> {
         match v {
             Value::String(s) if !self.plain(s) && !known_format(path.last(), s) => {
-                if self.free::<T>(root, path, None, shape) {
+                if self.is_free_text::<T>(root, path, None, shape) {
                     return Err(masked(path));
                 }
             }
@@ -386,7 +386,8 @@ impl Scrubber {
                 for (k, x) in map {
                     let at = format!("{shape}{tags}.{k}");
                     path.push(Step::Key(k.clone()));
-                    if !self.plain(k) && self.free::<T>(root, &path[..path.len() - 1], Some(k), &at)
+                    if !self.plain(k)
+                        && self.is_free_text::<T>(root, &path[..path.len() - 1], Some(k), &at)
                     {
                         return Err(masked(path));
                     }
@@ -406,7 +407,7 @@ impl Scrubber {
         Ok(())
     }
 
-    fn free<T: Serialize + DeserializeOwned>(
+    fn is_free_text<T: Serialize + DeserializeOwned>(
         &mut self,
         root: &Value,
         path: &[Step],

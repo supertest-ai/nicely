@@ -429,7 +429,7 @@ pub(crate) fn serve(
                 } => {
                     let wtx = wire_tx.clone();
                     thread::spawn(move || {
-                        let killed = safe_kill_pgid(pgid, leader);
+                        let killed = kill_handle::safe_kill_pgid(pgid, leader);
                         let _ = wtx.send(WireKind::KillDone { op, target, killed });
                     });
                 }
@@ -647,7 +647,7 @@ fn client_reader_thread(
     live: Live,
     kill_handles: KillHandles,
 ) {
-    let mut live = Some(live);
+    let mut connection_claim = Some(live);
     // Constraint: /proc/<pid> goes when the client exits, so its pid namespace depth is read while
     // it surely lives.
     let peer_depth = peer.and_then(|p| sampler::pid_ns_depth(p.pid));
@@ -720,7 +720,7 @@ fn client_reader_thread(
             };
         }
         if frame.spares_idle() {
-            live.take();
+            drop(connection_claim.take());
         }
         if wire_tx.send(WireKind::Frame { conn, frame }).is_err() {
             return;
@@ -742,70 +742,6 @@ fn append_event_record(dir: &Path, record: &EventRecord) {
             .open(path)?
             .write_all(line.as_bytes())
     });
-}
-
-fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
-    // Constraint: a bare pgid may name a recycled group, so only one whose leader's start time
-    // matches is signalled.
-    let Some(expected) = leader.filter(|l| pgid > 0 && l.pid == pgid) else {
-        return false;
-    };
-    if sampler::proc_key_of(expected.pid).map(|k| k.start_time) != Some(expected.start_time) {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pgid as libc::c_int, 0u32) };
-        if pidfd >= 0 {
-            let ok = sampler::proc_key_of(expected.pid).map(|k| k.start_time)
-                == Some(expected.start_time);
-            let sent_unless_unsupported = if ok {
-                let rc = unsafe {
-                    libc::syscall(
-                        libc::SYS_pidfd_send_signal,
-                        pidfd as libc::c_int,
-                        libc::SIGTERM,
-                        std::ptr::null::<libc::siginfo_t>(),
-                        libc::PIDFD_SIGNAL_PROCESS_GROUP,
-                    )
-                };
-                if rc == 0 {
-                    // Constraint: stopped group members act on the queued SIGTERM only after
-                    // SIGCONT.
-                    let _ = unsafe {
-                        libc::syscall(
-                            libc::SYS_pidfd_send_signal,
-                            pidfd as libc::c_int,
-                            libc::SIGCONT,
-                            std::ptr::null::<libc::siginfo_t>(),
-                            libc::PIDFD_SIGNAL_PROCESS_GROUP,
-                        )
-                    };
-                    Some(true)
-                } else {
-                    let err = io::Error::last_os_error().raw_os_error();
-                    if matches!(err, Some(libc::EINVAL) | Some(libc::ENOSYS)) {
-                        // Constraint: PIDFD_SIGNAL_PROCESS_GROUP needs Linux 6.9; older kernels fail
-                        // with EINVAL or ENOSYS, so None falls back to killpg.
-                        None
-                    } else {
-                        Some(false)
-                    }
-                }
-            } else {
-                Some(false)
-            };
-            unsafe { libc::close(pidfd as libc::c_int) };
-            if let Some(res) = sent_unless_unsupported {
-                return res;
-            }
-        }
-    }
-    let ok = unsafe { libc::killpg(pgid, libc::SIGTERM) == 0 };
-    if ok {
-        unsafe { libc::killpg(pgid, libc::SIGCONT) };
-    }
-    ok
 }
 
 // Constraint: wrappers of any nicely version wait on `<sock>.start` and then expect `<sock>.lock`

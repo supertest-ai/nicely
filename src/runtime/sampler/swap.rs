@@ -139,12 +139,17 @@ pub fn parse_linux_vmstat_swap_pages(text: &str) -> (Option<u64>, Option<u64>) {
             "pswpout" => &mut pswpout,
             _ => continue,
         };
-        *slot = parts
-            .next()
-            .filter(|_| parts.next().is_none())
-            .and_then(|value| value.parse::<u64>().ok());
+        *slot = single_u64_token(&mut parts);
     }
     (pswpin, pswpout)
+}
+
+fn single_u64_token<'a>(mut parts: impl Iterator<Item = &'a str>) -> Option<u64> {
+    let value = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    value.parse().ok()
 }
 
 pub fn read_os_swap() -> RawSwapReading {

@@ -120,8 +120,9 @@ until it exits:
   `nicely` always waits with `waitid(WEXITED | WSTOPPED | WNOWAIT)`:
   - When foreground ownership was transferred (Case 3) and a job-control parent in the same session
     can resume the wrapper (`getsid(0) != getpid()`, `getsid(getppid()) == getsid(0)`, and
-    `getpgid(getppid()) != getpgrp()`), job-control stops mirror to the parent (`tty.restore()`,
-    `raise(SIGSTOP)`, and on `SIGCONT` `tty.reacquire()` + `killpg(pgid, SIGCONT)`).
+    `getpgid(getppid()) != getpgrp()`), job-control stops mirror to the parent
+    (`tty.give_terminal_to_caller()`, `raise(SIGSTOP)`, and on `SIGCONT`
+    `tty.give_terminal_to_child()` + `killpg(pgid, SIGCONT)`).
   - Without interactive job control, a `SIGTTIN` or `SIGTTOU` stop fails fast (prints a stderr
     diagnostic, sends `SIGTERM` + `SIGCONT` then `SIGKILL` after 500 ms, emits `DONE` and
     `STOPPED <SIG>`, releases the grant, and exits `149` / `150`).

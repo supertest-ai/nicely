@@ -17,7 +17,7 @@ pub struct StatusHttpServer {
     bound_addr: SocketAddr,
     payload: Arc<RwLock<Arc<Vec<u8>>>>,
     active: Arc<AtomicUsize>,
-    stop_tx: Option<UnixStream>,
+    stop_signal: Option<UnixStream>,
     accept_thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -51,7 +51,7 @@ impl StatusHttpServer {
         let bound_addr = listener.local_addr().map_err(ctx)?;
         listener.set_nonblocking(true).map_err(ctx)?;
 
-        let (stop_tx, stop_rx) = UnixStream::pair().map_err(ctx)?;
+        let (stop_signal, stop_rx) = UnixStream::pair().map_err(ctx)?;
         stop_rx.set_nonblocking(true).map_err(ctx)?;
 
         let payload = Arc::new(RwLock::new(Arc::new(initial_json)));
@@ -68,7 +68,7 @@ impl StatusHttpServer {
             bound_addr,
             payload,
             active,
-            stop_tx: Some(stop_tx),
+            stop_signal: Some(stop_signal),
             accept_thread: Some(accept_thread),
         })
     }
@@ -84,7 +84,7 @@ impl StatusHttpServer {
     }
 
     pub fn stop(&mut self) {
-        self.stop_tx.take();
+        drop(self.stop_signal.take());
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
