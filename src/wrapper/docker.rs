@@ -274,10 +274,6 @@ pub(super) fn finish(usage: Option<Arc<Mutex<Usage>>>) -> Usage {
     }
 }
 
-fn pin_to_min_width(range: &mut Want) {
-    range.cpu_max = range.cpu_min;
-}
-
 #[derive(Default)]
 struct DeclaredContainerMem {
     fixed_mb: usize,
@@ -309,7 +305,7 @@ impl Docker {
             fixed_mb: fixed,
             per_worker_mb: per,
         };
-        let (fixed, per) = docker.booking(history, range, fixed, per);
+        let (fixed, per) = docker.book_memory_and_width(history, range, fixed, per);
         Ok((Some(docker), fixed, per))
     }
 
@@ -342,7 +338,7 @@ impl Docker {
         })
     }
 
-    fn booking(
+    fn book_memory_and_width(
         &self,
         history: &[history::Run],
         range: &mut Want,
@@ -369,7 +365,7 @@ impl Docker {
         };
         let (sized, _) = history::size_memory(&runs, None, want, false);
         if sized.mem_fixed == 0 && sized.mem_per_worker == 0 {
-            pin_to_min_width(range);
+            range.cpu_max = range.cpu_min;
             (self.vm_budget.unwrap_or(0), 0)
         } else {
             (sized.mem_fixed, sized.mem_per_worker)
@@ -467,7 +463,10 @@ mod tests {
             ..Default::default()
         };
         let mut first = want;
-        assert_eq!(docker.booking(&[legacy], &mut first, 0, 0), (3000, 0));
+        assert_eq!(
+            docker.book_memory_and_width(&[legacy], &mut first, 0, 0),
+            (3000, 0)
+        );
         assert_eq!(first.cpu_max, 1);
         let run = |w, mb| history::Run {
             workers: w,
@@ -475,7 +474,8 @@ mod tests {
             dur_ms: 1500,
             ..Default::default()
         };
-        let (fixed, per) = docker.booking(&[legacy, run(1, 800), run(4, 2000)], &mut want, 0, 0);
+        let (fixed, per) =
+            docker.book_memory_and_width(&[legacy, run(1, 800), run(4, 2000)], &mut want, 0, 0);
         assert_eq!(want.cpu_max, 8);
         assert_eq!(fixed + per, 1000);
         assert_eq!(fixed + per * 4, 2500);
@@ -496,7 +496,7 @@ mod tests {
             mem_per_worker: 0,
             mem_cap: None,
         };
-        assert_eq!(docker.booking(&[], &mut want, 0, 0), (0, 0));
+        assert_eq!(docker.book_memory_and_width(&[], &mut want, 0, 0), (0, 0));
         assert_eq!(want.cpu_max, 8);
     }
 

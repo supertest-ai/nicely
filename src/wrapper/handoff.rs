@@ -254,7 +254,9 @@ pub(super) fn hand_off(
             RetireOutcome::Retired => return None,
             RetireOutcome::Refused => return refuse(),
             RetireOutcome::Disconnected => {
-                other_server(sock)?;
+                if other_server(sock).is_none() {
+                    return None;
+                }
             }
             RetireOutcome::Busy | RetireOutcome::TimedOut => {
                 if checked_pid != Some(id.pid) {
@@ -306,6 +308,7 @@ pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
     (Path::new(&id.exe) != me).then_some(id)
 }
 
+// Constraint: std::env::remove_var is sound only while the process is single-threaded.
 pub(super) unsafe fn take_handoff_markers() -> (Option<String>, Option<u64>) {
     let handed = std::env::var_os("NICELY_HANDOFF").map(|v| v.to_string_lossy().into_owned());
     let requeue_ms = std::env::var("NICELY_REQUEUE")
