@@ -1370,7 +1370,7 @@ fn a_starter_that_gets_the_start_lock_never_finds_the_socket_gone_and_the_server
             std::fs::remove_file(&sock).unwrap();
         }
         let lock = locked("lock", libc::LOCK_EX).unwrap();
-        let copy_in_starting_child = lock.try_clone().unwrap();
+        let lock_held_by_forked_child = lock.try_clone().unwrap();
         let s = sock.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let t = thread::spawn(move || {
@@ -1378,11 +1378,11 @@ fn a_starter_that_gets_the_start_lock_never_finds_the_socket_gone_and_the_server
             drop(door);
             let _ = tx.send(());
         });
-        (t, rx, copy_in_starting_child)
+        (t, rx, lock_held_by_forked_child)
     };
 
     let starter = locked("start", libc::LOCK_EX).unwrap();
-    let (t, done, _copy_in_starting_child) = exit(false);
+    let (t, done, _lock_held_by_forked_child) = exit(false);
     assert!(
         done.recv_timeout(Duration::from_millis(500)).is_err(),
         "the server gave up its socket while a starter held the start lock"
@@ -1396,7 +1396,7 @@ fn a_starter_that_gets_the_start_lock_never_finds_the_socket_gone_and_the_server
     );
 
     let starter = locked("start", libc::LOCK_EX).unwrap();
-    let (t, done, _copy_in_starting_child) = exit(true);
+    let (t, done, _lock_held_by_forked_child) = exit(true);
     assert!(
         done.recv_timeout(Duration::from_secs(30)).is_ok(),
         "a server without a socket waited on the start lock"

@@ -847,12 +847,10 @@ pub(crate) fn exit_cleanup(sock: &Path, lock: File, mut start: Option<File>, lef
     }
     identity::remove_if_mine(sock);
     eprintln!("nicely: server exiting");
-    // Constraint: a child forked but not yet exec'd still holds copies of both descriptors, and
-    // closing ours would leave the flocks held; an explicit unlock releases them at once.
+    // Constraint: a child forked but not yet exec'd holds copies of both descriptors, so only an
+    // explicit unlock, not a close, releases the flocks at once.
     let _ = lock.unlock();
-    if let Some(start) = start {
-        let _ = start.unlock();
-    }
+    let _ = start.map(|start| start.unlock());
 }
 
 /// The server's socket and who is on it. Connections are accepted only under `gate`, so a check
