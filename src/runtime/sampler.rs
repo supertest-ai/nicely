@@ -1292,7 +1292,7 @@ pub(crate) fn task_slice_dir(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn user_task_scope_path(cgroup_root: &Path, uid: u32, wrapper_pid: i32) -> Option<PathBuf> {
+fn task_slice_or_scope_path(cgroup_root: &Path, uid: u32, wrapper_pid: i32) -> Option<PathBuf> {
     (wrapper_pid > 0).then(|| {
         let slice = task_slice_dir(cgroup_root, uid, wrapper_pid);
         if slice.exists() {
@@ -1324,7 +1324,7 @@ fn max_active_nicely_scope_psi(
         if let Some(dir) = from_pgid {
             scope_dirs.insert(dir);
         } else if let Some(wp) = root.root_proc
-            && let Some(dir) = user_task_scope_path(cgroup_root, uid, wp.pid)
+            && let Some(dir) = task_slice_or_scope_path(cgroup_root, uid, wp.pid)
         {
             scope_dirs.insert(dir);
         }

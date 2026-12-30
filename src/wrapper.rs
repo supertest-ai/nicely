@@ -287,7 +287,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         want.cpu_min = want.cpu_max;
     }
     // Constraint: wrappers in CMD may be older nicely versions that read only NICELY.
-    // Constraint: set_var and remove_var are sound only while no other thread runs.
+    // Constraint: std::env::set_var is sound only while the process is single-threaded.
     unsafe { std::env::set_var("NICELY", "1") };
     let moon_target = std::env::var("MOON_TARGET").ok();
     let task_label = labels::task_label(moon_target.as_deref(), key.as_deref(), cmd);

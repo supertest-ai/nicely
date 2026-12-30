@@ -566,7 +566,7 @@ fn verified_handoff(
         crate::tty::TtyForeground::none()
     };
 
-    let _active_signals = crate::supervise::PendingSignals::install(own_pgrp)
+    let _forwards_signals_until_dropped = crate::supervise::PendingSignals::install(own_pgrp)
         .ok()
         .map(|pending| {
             pending.spawn_forwarder(

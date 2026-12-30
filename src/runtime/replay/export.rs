@@ -205,7 +205,7 @@ fn checkpoint(line: &[u8], scrubber: &mut Scrubber) -> Result<Start, &'static st
         return Err("legacy_header");
     }
     let cp = parse_checkpoint(raw.clone()).map_err(|_| "unsupported_checkpoint")?;
-    if !serde_json::to_value(&cp).is_ok_and(|typed| subsumed(&raw, &typed)) {
+    if !serde_json::to_value(&cp).is_ok_and(|typed| typed_keeps_every_raw_field(&raw, &typed)) {
         return Err("unknown_checkpoint_fields");
     }
     let Checkpoint {
@@ -254,13 +254,17 @@ fn checkpoint(line: &[u8], scrubber: &mut Scrubber) -> Result<Start, &'static st
     })
 }
 
-fn subsumed(raw: &Value, typed: &Value) -> bool {
+fn typed_keeps_every_raw_field(raw: &Value, typed: &Value) -> bool {
     match (raw, typed) {
-        (Value::Object(r), Value::Object(t)) => r
-            .iter()
-            .all(|(k, v)| t.get(k).is_some_and(|tv| subsumed(v, tv))),
+        (Value::Object(r), Value::Object(t)) => r.iter().all(|(k, v)| {
+            t.get(k)
+                .is_some_and(|tv| typed_keeps_every_raw_field(v, tv))
+        }),
         (Value::Array(r), Value::Array(t)) => {
-            r.len() == t.len() && r.iter().zip(t).all(|(a, b)| subsumed(a, b))
+            r.len() == t.len()
+                && r.iter()
+                    .zip(t)
+                    .all(|(a, b)| typed_keeps_every_raw_field(a, b))
         }
         (r, t) => r == t,
     }
@@ -310,7 +314,9 @@ impl Segment {
         }
         let pkt = serde_json::from_value::<WirePacket>(value.clone())
             .ok()
-            .filter(|p| serde_json::to_value(p).is_ok_and(|t| subsumed(&value, &t)));
+            .filter(|p| {
+                serde_json::to_value(p).is_ok_and(|t| typed_keeps_every_raw_field(&value, &t))
+            });
         let Some(pkt) = pkt else {
             report.malformed_lines += 1;
             self.out.push(gap("unexportable_record", None));

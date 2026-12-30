@@ -682,7 +682,7 @@ fn supervise_inner(
 
     let cancelled_flag = Arc::new(AtomicBool::new(false));
     let forwarded_sig = Arc::new(AtomicI32::new(0));
-    let _active_signals =
+    let _forwards_signals_until_dropped =
         pending_signals.spawn_forwarder(child_pid, cancelled_flag.clone(), forwarded_sig.clone());
 
     let watch_stops = tty.handed_to_child() && job_control_parent;

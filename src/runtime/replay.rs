@@ -20,6 +20,7 @@ mod scrub;
 
 pub(super) const MAX_LINE_BYTES: usize = 64 * 1024;
 pub(super) const CHECKPOINT_SCHEMA_VERSION: u32 = 3;
+const SYNTHETIC_SAMPLE_OP: OpId = OpId(0);
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -506,7 +507,7 @@ pub fn convert_events_jsonl_to_trace(
                 ev.t,
                 6,
                 WireKind::Sampled {
-                    op: OpId(0),
+                    op: SYNTHETIC_SAMPLE_OP,
                     sample: Box::new(sample_from_event_json(&ev.v, mem_budget, mem_ceiling_mb)),
                 },
             ));
@@ -638,7 +639,7 @@ fn run_checked_replay(
         if approximate {
             for pkt in &mut batch {
                 if let WireKind::Sampled { op, .. } = &mut pkt.kind
-                    && op.0 == 0
+                    && *op == SYNTHETIC_SAMPLE_OP
                 {
                     let live_op = state.world.last_sample_op.unwrap_or_else(|| {
                         let o = state.world.alloc_op();

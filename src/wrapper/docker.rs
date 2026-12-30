@@ -372,8 +372,12 @@ impl Docker {
         }
     }
 
-    pub fn fits_vm_grant(&self, vm_grant: usize, alone: Option<&OversizeKind>) -> bool {
-        let alone_budget = match alone {
+    pub fn fits_vm_grant(
+        &self,
+        vm_grant: usize,
+        oversize_if_run_alone: Option<&OversizeKind>,
+    ) -> bool {
+        let alone_budget = match oversize_if_run_alone {
             Some(
                 OversizeKind::ContainerVm { budget_mb, .. }
                 | OversizeKind::Both {
