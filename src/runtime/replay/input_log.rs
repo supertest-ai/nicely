@@ -32,7 +32,7 @@ pub struct InputLogWriter {
 
 impl InputLogWriter {
     pub fn new(dir: &Path, instance_id: String) -> Self {
-        let closed = prune_old_inputs(dir, None, &instance_id);
+        let closed = prune_and_list_closed_inputs(dir, None, &instance_id);
         let _ = std::thread::Builder::new().spawn(move || gzip_segments(&closed));
         Self {
             dir: dir.to_path_buf(),
@@ -65,7 +65,7 @@ impl InputLogWriter {
         }
         if now.saturating_sub(self.last_prune_ms) >= SEGMENT_MS {
             self.last_prune_ms = now;
-            let closed = prune_old_inputs(
+            let closed = prune_and_list_closed_inputs(
                 &self.dir,
                 self.active.as_ref().map(|(_, path)| path.as_path()),
                 &self.instance_id,
@@ -151,7 +151,11 @@ impl InputLogWriter {
     }
 }
 
-fn prune_old_inputs(dir: &Path, active_path: Option<&Path>, instance: &str) -> Vec<PathBuf> {
+fn prune_and_list_closed_inputs(
+    dir: &Path,
+    active_path: Option<&Path>,
+    instance: &str,
+) -> Vec<PathBuf> {
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(INPUT_RETENTION_DAYS * 86_400))
         .unwrap_or(UNIX_EPOCH);
@@ -170,7 +174,7 @@ fn prune_old_inputs(dir: &Path, active_path: Option<&Path>, instance: &str) -> V
                 let _ = std::fs::remove_file(entry.path());
             } else if modified < closed_before
                 && s.ends_with(".jsonl")
-                && (s.contains(&format!("-{instance}-")) || writer_exited(&s))
+                && (s.contains(&format!("-{instance}-")) || segment_writer_exited(&s))
             {
                 closed.push(entry.path());
             }
@@ -181,10 +185,10 @@ fn prune_old_inputs(dir: &Path, active_path: Option<&Path>, instance: &str) -> V
 
 const DATED_PREFIX_LEN: usize = "inputs-YYYY-MM-DD-".len();
 
-pub(super) fn writer_exited(name: &str) -> bool {
-    let pid = name
+pub(super) fn segment_writer_exited(file_name: &str) -> bool {
+    let pid = file_name
         .get(DATED_PREFIX_LEN..)
-        .and_then(|r| r.split('-').next()?.parse::<i32>().ok());
+        .and_then(|after_date| after_date.split('-').next()?.parse::<i32>().ok());
     pid.is_some_and(|p| {
         (unsafe { libc::kill(p, 0) }) != 0
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
@@ -416,7 +420,7 @@ mod tests {
         std::fs::write(&ancient, "").unwrap();
         age(&ancient, (INPUT_RETENTION_DAYS + 1) * 86_400);
 
-        gzip_segments(&prune_old_inputs(dir.path(), None, "test-gz"));
+        gzip_segments(&prune_and_list_closed_inputs(dir.path(), None, "test-gz"));
         assert!(
             !ancient.exists(),
             "gzipped segments past retention are pruned"

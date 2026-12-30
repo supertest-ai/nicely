@@ -582,12 +582,14 @@ fn accepts_any_text<T: Serialize + DeserializeOwned>(
         .is_some_and(|s| s.contains(CANARY))
 }
 
-// Constraint: RFC 2104 hashes a key longer than the 64-byte block first.
+const HMAC_BLOCK_BYTES: usize = 64;
+
+// Constraint: RFC 2104 hashes a key longer than the block first.
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    assert!(key.len() <= 64);
-    let mut inner = [0x36u8; 64];
-    let mut outer = [0x5cu8; 64];
-    for (i, k) in key.iter().take(64).enumerate() {
+    assert!(key.len() <= HMAC_BLOCK_BYTES);
+    let mut inner = [0x36u8; HMAC_BLOCK_BYTES];
+    let mut outer = [0x5cu8; HMAC_BLOCK_BYTES];
+    for (i, k) in key.iter().enumerate() {
         inner[i] ^= k;
         outer[i] ^= k;
     }

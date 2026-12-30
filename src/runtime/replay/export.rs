@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::input_log::{SEGMENT_BYTES, SEGMENT_MS, utc_date_str, writer_exited};
+use super::input_log::{SEGMENT_BYTES, SEGMENT_MS, segment_writer_exited, utc_date_str};
 use super::scrub::{Scrubber, blank_text, is_instance_id};
 use super::{Checkpoint, MAX_LINE_BYTES, parse_checkpoint};
 use crate::engine::effect::Effect;
@@ -82,7 +82,7 @@ fn is_closed(path: &Path) -> bool {
     let no_plain_twin = || !path.with_extension("").exists();
     name.starts_with("inputs-")
         && ((name.ends_with(".jsonl.gz") && no_plain_twin())
-            || (name.ends_with(".jsonl") && stale() && writer_exited(&name)))
+            || (name.ends_with(".jsonl") && stale() && segment_writer_exited(&name)))
 }
 
 pub fn export_segment(path: &Path, out_dir: &Path, scrubber: &mut Scrubber) -> SegmentExport {

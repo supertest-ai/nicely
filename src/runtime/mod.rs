@@ -787,18 +787,18 @@ impl Door {
         }))
     }
 
-    fn waiting(&self, ms: i32) -> bool {
+    fn has_pending_connection(&self, timeout_ms: i32) -> bool {
         let mut p = libc::pollfd {
             fd: self.listener.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
-        unsafe { libc::poll(&mut p, 1, ms) > 0 && p.revents & libc::POLLIN != 0 }
+        unsafe { libc::poll(&mut p, 1, timeout_ms) > 0 && p.revents & libc::POLLIN != 0 }
     }
 
     pub(crate) fn accept(self: &Arc<Self>) -> io::Result<(UnixStream, Live)> {
         loop {
-            self.waiting(-1);
+            self.has_pending_connection(-1);
             let _g = self.gate.lock().unwrap();
             match self.listener.accept() {
                 Ok((stream, _)) => {
@@ -816,7 +816,7 @@ impl Door {
 
     pub(crate) fn quiet(&self) -> bool {
         let _no_accept_meanwhile = self.gate.lock().unwrap();
-        self.live.load(Ordering::SeqCst) == 0 && !self.waiting(0)
+        self.live.load(Ordering::SeqCst) == 0 && !self.has_pending_connection(0)
     }
 }
 
