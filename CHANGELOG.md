@@ -3,6 +3,29 @@
 Release notes for each version are on the [GitHub releases page](https://github.com/supertest-ai/nicely/releases).
 This file collects what the next release changes, so its notes are complete when it is tagged.
 
+## 0.12.2
+
+### Changes
+
+- **On Linux, a top-level `nicely run` command runs in its own systemd slice, as tasks do.** A
+  memory limit on the caller's cgroup no longer throttles work that nicely admitted against the
+  host's budget. The slice has no CPU or memory limit of its own. Inside a running task or another
+  `nicely run`, the command stays in the scope it is already in.
+  - Anything the command leaves running is killed when it exits or when `nicely run` dies. A build
+    daemon first started from a `nicely run` (Gradle, Bazel, sccache) therefore starts cold next time.
+  - The command can't reach the user's D-Bus session bus.
+  - `NICELY_CGROUP=0` keeps the old placement for one command. See
+    [Jobserver leases](docs/reference.md#jobserver-leases-nicely-run).
+  - A request runs through the running server's binary, so this needs a 0.12.2 server.
+
+### Fixes
+
+- **A stopping server unlocks its lock files explicitly.** A child it was starting at that moment
+  could keep the server lock held briefly, so the next server found it taken.
+- **On Linux, the server always finds the process group a client reports.** It could miss a live
+  child while another thread of the client was exiting. A client in its own pid namespace can still
+  hit this.
+
 ## 0.12.1
 
 ### Features
