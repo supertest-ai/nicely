@@ -24,8 +24,7 @@ impl RunSlice {
             return Ok(None);
         };
         std::thread::spawn(slice::sweep_stale_slices);
-        let (cpus, memory_cap, cpu_limit) = (0, 0, false);
-        if !start_slice(&name, cpus, memory_cap, cpu_limit) {
+        if !start_slice_without_limits(&name) {
             return Ok(None);
         }
         let mut started = RunSlice {
@@ -72,6 +71,10 @@ impl Drop for RunSlice {
     fn drop(&mut self) {
         slice::kill_and_stop(&self.name, &own_cgroup());
     }
+}
+
+fn start_slice_without_limits(name: &str) -> bool {
+    start_slice(name, 0, 0, false)
 }
 
 fn own_cgroup() -> PathBuf {

@@ -580,16 +580,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     );
     let cpu_limit = std::env::var("NICELY_CPU_LIMIT").as_deref() != Ok("none");
     // Constraint: systemd reads `-` in a slice name as nesting, hence `_`.
-    let slice = format!("nicely_{unit_pid}.slice");
-    let slice_lock = scoped.then(|| slice::lock_and_sweep(&slice)).flatten();
-    let sliced = slice_lock.is_some() && start_slice(&slice, grant.cpus, slice_cap, cpu_limit);
+    let slice_name = format!("nicely_{unit_pid}.slice");
+    let slice_lock = scoped.then(|| slice::lock_and_sweep(&slice_name)).flatten();
+    let sliced = slice_lock.is_some() && start_slice(&slice_name, grant.cpus, slice_cap, cpu_limit);
     let registered = if sliced && governed {
-        up.register_kill_handle(&slice, unit_pid)
+        up.register_kill_handle(&slice_name, unit_pid)
     } else {
         slice::Registration::Refused
     };
     if registered == slice::Registration::Lost {
-        stop_slice(&slice);
+        stop_slice(&slice_name);
         drop(slice_lock);
         eprintln!(
             "nicely: the server went away before {} started, so nothing would stop what it leaves \
@@ -602,7 +602,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         slice::Registration::Kept => match slice::Gate::new() {
             Ok(gate) => Some(gate),
             Err(err) => {
-                stop_slice(&slice);
+                stop_slice(&slice_name);
                 drop(slice_lock);
                 eprintln!(
                     "nicely: cannot make the launch gate for {} ({err}), so nothing would keep it \
@@ -631,7 +631,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     if scoped {
         let mut scope_options = vec![];
         if sliced {
-            scope_options.push(format!("--slice={slice}"));
+            scope_options.push(format!("--slice={slice_name}"));
         } else if cpu_limit {
             scope_options.extend(["-p".to_string(), format!("CPUQuota={}%", grant.cpus * 100)]);
         }
@@ -661,7 +661,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         c.env("DBUS_SESSION_BUS_ADDRESS", user_bus());
     }
     if sliced {
-        c.env("NICELY_CGROUP_PARENT", &slice);
+        c.env("NICELY_CGROUP_PARENT", &slice_name);
     } else if !nested {
         c.env_remove("NICELY_CGROUP_PARENT");
     }
@@ -682,7 +682,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         c.env("NICELY_TASK_ID", &task_id);
         c.env(
             "NICELY_CONTAINER_ARGS",
-            container_args(sliced.then_some(slice.as_str()), container_cap, &task_id),
+            container_args(sliced.then_some(&*slice_name), container_cap, &task_id),
         );
     } else {
         c.env("NICELY_TASK_ID", &task_id);
@@ -771,13 +771,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             stats.throttled_seen.store(true, Relaxed);
         }
         if leftovers.0 {
-            eprintln!("{}", format_leftover_warning(&slice, &leftovers.1));
+            eprintln!("{}", format_leftover_warning(&slice_name, &leftovers.1));
         }
         let oom = std::fs::read_to_string(format!("{cg}/memory.events")).is_ok_and(|v| {
             v.lines()
                 .any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n != "0"))
         });
-        slice::kill_and_stop(&slice, Path::new(&cg));
+        slice::kill_and_stop(&slice_name, Path::new(&cg));
         (oom, detected, leftovers.0)
     } else {
         (false, false, false)
@@ -2173,14 +2173,14 @@ impl Up {
         let Some(s) = guard.as_ref() else {
             return slice::Registration::Lost;
         };
-        let got = slice::register(s, slice_name, std::os::fd::AsFd::as_fd(&kill));
-        if got == slice::Registration::Refused {
+        let registration = slice::register(s, slice_name, std::os::fd::AsFd::as_fd(&kill));
+        if registration == slice::Registration::Refused {
             eprintln!(
                 "nicely: warning: the server refused {slice_name}'s kill handle, so it can't stop work \
                  this task leaves behind if this wrapper dies"
             );
         }
-        got
+        registration
     }
 
     fn finish_and_read_daemon_stats(&self) -> (Option<u64>, Option<usize>, Option<u64>) {

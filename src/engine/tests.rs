@@ -10313,7 +10313,7 @@ fn closing_a_task_with_a_kill_handle_kills_its_slice_and_holds_capacity_until_it
 }
 
 #[test]
-fn closing_a_lease_with_a_kill_handle_kills_its_slice_and_holds_capacity_until_it_is_empty() {
+fn a_closing_lease_frees_its_capacity_once_its_slice_is_empty() {
     for done_first in [true, false] {
         let mut cfg = EngineConfig::new(2, 8_000);
         cfg.reserve = 0;

@@ -1181,12 +1181,12 @@ fn user_bus() -> String {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn nicely_run_leaves_its_callers_cgroup_and_its_detached_work_dies_with_the_wrapper() {
+fn a_nicely_run_slice_dies_with_its_wrapper() {
     if !linux_has_user_slice_memory_stat() {
         // Constraint: libtest captures eprintln!, not a direct write to stderr.
         let _ = writeln!(
             std::io::stderr(),
-            "SKIPPED nicely_run_leaves_its_callers_cgroup_and_its_detached_work_dies_with_the_wrapper: \
+            "SKIPPED a_nicely_run_slice_dies_with_its_wrapper: \
              systemd user slices unavailable"
         );
         return;
@@ -1227,12 +1227,12 @@ fn nicely_run_leaves_its_callers_cgroup_and_its_detached_work_dies_with_the_wrap
 
 #[cfg(target_os = "linux")]
 #[test]
-fn nicely_run_that_lost_its_tasks_environment_stays_in_the_tasks_slice() {
+fn nicely_run_inside_a_task_stays_in_its_scope() {
     if !linux_has_user_slice_memory_stat() {
         // Constraint: libtest captures eprintln!, not a direct write to stderr.
         let _ = writeln!(
             std::io::stderr(),
-            "SKIPPED nicely_run_that_lost_its_tasks_environment_stays_in_the_tasks_slice: \
+            "SKIPPED nicely_run_inside_a_task_stays_in_its_scope: \
              systemd user slices unavailable"
         );
         return;

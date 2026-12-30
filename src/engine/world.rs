@@ -1060,7 +1060,7 @@ impl WorldState {
                         .map(|l| &mut l.kill_cgroup),
                     None => None,
                 }
-                .filter(|dir| dir.is_none());
+                .filter(|slot| slot.is_none());
                 let reply = match (empty_slot, cgroup, refused) {
                     (Some(slot), Some(dir), _) => {
                         *slot = Some(dir);

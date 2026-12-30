@@ -440,8 +440,9 @@ Key behavioral details:
   running task or another `nicely run`, `CMD` stays in the scope it is already in. The slice sets
   no CPU or memory limit. Anything `CMD` leaves running is killed when `CMD` exits or when
   `nicely run` dies. `CMD` can't reach the user's D-Bus session bus. Without a scope
-  (`NICELY_CGROUP=0`, no `systemd-run`, `busctl` or user bus, a sandbox's pid namespace, or another
-  wrapper holding the slice's lock), `CMD` stays in the caller's cgroup and what it leaves behind keeps running.
+  (`NICELY_CGROUP=0`, no `systemd-run`, `busctl` or user bus, a sandbox's pid namespace, a kernel
+  before 5.14, or another wrapper holding the slice's lock), `CMD` stays in the caller's cgroup and
+  what it leaves behind keeps running.
 - **Watching it:** A top-level lease holding tokens is one row in `nicely top`'s Running pane. The
   row's task is `<task> [run]`. The row's CPUs are the tokens the lease holds now. The lease
   also appears in `nicely status --json` (`leases`) and in each `sample` event record (`leases`).
