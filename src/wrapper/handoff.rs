@@ -253,11 +253,8 @@ pub(super) fn hand_off(
         match try_retire(sock) {
             RetireOutcome::Retired => return None,
             RetireOutcome::Refused => return refuse(),
-            RetireOutcome::Disconnected => {
-                if other_server(sock).is_none() {
-                    return None;
-                }
-            }
+            RetireOutcome::Disconnected if other_server(sock).is_none() => return None,
+            RetireOutcome::Disconnected => {}
             RetireOutcome::Busy | RetireOutcome::TimedOut => {
                 if checked_pid != Some(id.pid) {
                     if waiting_is_unsafe(sock, id.pid) {
