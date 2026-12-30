@@ -52,9 +52,11 @@ impl Env {
         wait_for(&e.dir.join("s"));
         // Constraint: run through `sh`: macOS scans a just-written executable on its first exec,
         // which takes seconds on a loaded machine.
+        // Constraint: `<>`, and a release that writes a line: with `<`, macOS can miss a writer
+        // that opens the FIFO and closes it at once, and `read` then blocks for good.
         fs::write(
             e.dir.join("hold"),
-            "f=\"$(dirname \"$0\")/${1:-go}\"\nmkfifo \"$f\" 2>/dev/null\n[ -e \"$f\" ] || exit 1\n[ -p \"$f\" ] || exit 0\nread _ < \"$f\"\nexit 0\n",
+            "f=\"$(dirname \"$0\")/${1:-go}\"\nmkfifo \"$f\" 2>/dev/null\n[ -e \"$f\" ] || exit 1\n[ -p \"$f\" ] || exit 0\nread _ <> \"$f\"\nexit 0\n",
         )
         .unwrap();
         e
@@ -167,7 +169,8 @@ impl Drop for Env {
                 let _ = fs::OpenOptions::new()
                     .write(true)
                     .custom_flags(libc::O_NONBLOCK)
-                    .open(entry.path());
+                    .open(entry.path())
+                    .and_then(|mut gate| gate.write_all(b"\n"));
             }
         }
         let _ = self.server.kill();
@@ -177,7 +180,7 @@ impl Drop for Env {
 }
 
 fn release(gate: PathBuf) -> thread::JoinHandle<io::Result<()>> {
-    thread::spawn(move || fs::write(gate, ""))
+    thread::spawn(move || fs::write(gate, "\n"))
 }
 
 struct Lines(std::sync::mpsc::Receiver<String>);
@@ -747,7 +750,7 @@ try:
     # The terminal's foreground group must remain untouched while the background task runs.
     assert os.tcgetpgrp(0) == fg_pgrp, f"background wrapper stole foreground: {os.tcgetpgrp(0)} != {fg_pgrp}"
 
-    open(go, "w").close()
+    open(go, "w").write("\n")
     rc = proc.wait()
     proc = None
     assert rc == 0, f"background run failed: rc={rc}"
@@ -935,7 +938,7 @@ try:
     for i, (name, fd, piped) in enumerate(ends):
         if piped == "stdin":
             os.close(fd)
-        open(os.path.join(work, f"{row}{i}"), "w").close()
+        open(os.path.join(work, f"{row}{i}"), "w").write("\n")
     for i, (name, fd, piped) in enumerate(ends):
         if piped == "stdout":
             data = os.read(fd, 4096)
@@ -1078,7 +1081,7 @@ try:
     os.tcsetpgrp(0, job_pgrp)
     os.killpg(job_pgrp, signal.SIGCONT)
 
-    open(os.path.join(work, f"{row}-go"), "w").close()
+    open(os.path.join(work, f"{row}-go"), "w").write("\n")
     wpid, st = os.waitpid(proc.pid, 0)
     proc = None
     assert wpid == job_pgrp and os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"{row}: bad exit st={st}"
@@ -1330,7 +1333,7 @@ try:
         f"redirected stdout wrapper took foreground: {os.tcgetpgrp(0)} != {caller_pgrp}"
     )
 
-    open(go, "w").close()
+    open(go, "w").write("\n")
     rc = proc.wait()
     proc = None
     assert rc == 0, f"redirected run failed: rc={rc}"
