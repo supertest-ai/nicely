@@ -702,7 +702,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let docker_usage = docker.map(|d| {
         d.start(
             task_id,
-            sliced.then(|| PathBuf::from(cgroup(true, unit_pid))),
+            sliced.then(|| PathBuf::from(slice_cgroup(unit_pid))),
             stats.done.clone(),
         )
     });
@@ -763,7 +763,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let docker_summary = docker::finish(docker_usage);
 
     let (slice_oom, twin_detected, container_left_running) = if sliced {
-        let cg = cgroup(true, unit_pid);
+        let cg = slice_cgroup(unit_pid);
         let (ms, mb, thr, detected, leftovers) = {
             let mut t = twin.lock().unwrap_or_else(|e| e.into_inner());
             let (ms, mb, thr) = sample_sliced(Path::new(&cg), &mut t);
@@ -1617,19 +1617,16 @@ fn task_scope_dir(cgroup_root: &Path, uid: u32, pid: i32, sliced: bool) -> PathB
     parent.join(format!("nicely-{pid}.scope"))
 }
 
-fn cgroup(sliced: bool, pid: i32) -> String {
+fn slice_cgroup(pid: i32) -> String {
     let uid = unsafe { libc::getuid() };
-    let dir = if sliced {
-        crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, pid)
-    } else {
-        task_scope_dir(Path::new("/sys/fs/cgroup"), uid, pid, false)
-    };
-    dir.display().to_string()
+    crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, pid)
+        .display()
+        .to_string()
 }
 
-fn scope_cgroup(pid: i32) -> String {
+fn scope_cgroup(pid: i32, sliced: bool) -> String {
     let uid = unsafe { libc::getuid() };
-    task_scope_dir(Path::new("/sys/fs/cgroup"), uid, pid, true)
+    task_scope_dir(Path::new("/sys/fs/cgroup"), uid, pid, sliced)
         .display()
         .to_string()
 }
@@ -2171,7 +2168,7 @@ impl Up {
         let Ok(kill) = OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_CLOEXEC)
-            .open(Path::new(&cgroup(true, unit_pid)).join("cgroup.kill"))
+            .open(Path::new(&slice_cgroup(unit_pid)).join("cgroup.kill"))
         else {
             return slice::Registration::Refused;
         };

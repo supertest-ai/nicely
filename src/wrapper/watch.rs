@@ -25,8 +25,12 @@ pub(super) struct CommandWatch {
 
 impl CommandWatch {
     pub fn start(self, stats: Arc<Watch>, child_pid: i32, own_pgrp: bool) {
-        let cg = cgroup(self.sliced, self.unit_pid);
-        let scope = self.sliced.then(|| scope_cgroup(self.unit_pid));
+        let cg = if self.sliced {
+            slice_cgroup(self.unit_pid)
+        } else {
+            scope_cgroup(self.unit_pid, false)
+        };
+        let scope = self.sliced.then(|| scope_cgroup(self.unit_pid, true));
         let mut window = PeakWindow::new(Instant::now());
         thread::spawn(move || {
             while !stats.done.load(Relaxed) {
