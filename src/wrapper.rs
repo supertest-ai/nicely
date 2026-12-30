@@ -1817,15 +1817,11 @@ fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
     on_path("busctl") && start() && wait_for_start_job()
 }
 
-fn scope_launcher(
-    unit: &str,
-    scope_options: Vec<String>,
-    gate: Option<&slice::Gate>,
-) -> Vec<String> {
+fn scope_launcher(unit: &str, options: Vec<String>, gate: Option<&slice::Gate>) -> Vec<String> {
     let mut argv: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "--unit", unit]
         .map(String::from)
         .into();
-    argv.extend(scope_options);
+    argv.extend(options);
     argv.push("--".into());
     argv.extend(gate.iter().flat_map(|gate| gate.launcher()));
     // Constraint: Chromium moves itself into a scope of its own over the session bus, leaving its
