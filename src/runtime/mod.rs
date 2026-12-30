@@ -757,8 +757,10 @@ pub(crate) fn exit_cleanup(sock: &Path, lock: File, mut start: Option<File>, lef
     }
     identity::remove_if_mine(sock);
     eprintln!("nicely: server exiting");
-    drop(lock);
-    drop(start);
+    // Constraint: a child forked but not yet exec'd holds copies of both descriptors, so only an
+    // explicit unlock, not a close, releases the flocks at once.
+    let _ = lock.unlock();
+    let _ = start.map(|start| start.unlock());
 }
 
 pub(crate) struct Door {
