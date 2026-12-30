@@ -370,11 +370,11 @@ impl Scrubber {
         root: &Value,
         v: &Value,
         path: &mut Vec<Step>,
-        shape: &str,
+        type_path: &str,
     ) -> Result<(), String> {
         match v {
             Value::String(s) if !self.plain(s) && !known_format(path.last(), s) => {
-                if self.is_free_text::<T>(root, path, None, shape) {
+                if self.is_free_text::<T>(root, path, None, type_path) {
                     return Err(masked(path));
                 }
             }
@@ -384,7 +384,7 @@ impl Scrubber {
                     .filter_map(|t| Some(format!("({t}={})", map.get(*t)?.as_str()?)))
                     .collect();
                 for (k, x) in map {
-                    let at = format!("{shape}{tags}.{k}");
+                    let at = format!("{type_path}{tags}.{k}");
                     path.push(Step::Key(k.clone()));
                     if !self.plain(k)
                         && self.is_free_text::<T>(root, &path[..path.len() - 1], Some(k), &at)
@@ -398,7 +398,7 @@ impl Scrubber {
             Value::Array(items) => {
                 for (i, x) in items.iter().enumerate() {
                     path.push(Step::Index(i));
-                    self.walk::<T>(root, x, path, &format!("{shape}[]"))?;
+                    self.walk::<T>(root, x, path, &format!("{type_path}[]"))?;
                     path.pop();
                 }
             }
@@ -412,14 +412,14 @@ impl Scrubber {
         root: &Value,
         path: &[Step],
         key: Option<&str>,
-        shape: &str,
+        type_path: &str,
     ) -> bool {
-        let shape = format!("{shape}{}", if key.is_some() { "#key" } else { "" });
-        if let Some(&free) = self.memo.get(&shape) {
+        let type_path = format!("{type_path}{}", if key.is_some() { "#key" } else { "" });
+        if let Some(&free) = self.memo.get(&type_path) {
             return free;
         }
         let free = accepts_any_text::<T>(root, path, key);
-        self.memo.insert(shape, free);
+        self.memo.insert(type_path, free);
         free
     }
 

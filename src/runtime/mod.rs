@@ -647,7 +647,7 @@ fn client_reader_thread(
     live: Live,
     kill_handles: KillHandles,
 ) {
-    let mut connection_claim = Some(live);
+    let mut live_guard = Some(live);
     // Constraint: /proc/<pid> goes when the client exits, so its pid namespace depth is read while
     // it surely lives.
     let peer_depth = peer.and_then(|p| sampler::pid_ns_depth(p.pid));
@@ -662,9 +662,7 @@ fn client_reader_thread(
             leader_start_time,
         } = frame
         {
-            // Constraint: a client in another pid namespace reports that namespace's pids, so only
-            // a group led by its own child, found from the kernel, is kept under its host pid and
-            // start time; any other is dropped, never signalled.
+            // Constraint: a client in another pid namespace reports that namespace's pids.
             let leader = peer.and_then(|p| {
                 sampler::own_child_group_leader(p, peer_depth, pgid, leader_start_time)
             });
@@ -720,7 +718,7 @@ fn client_reader_thread(
             };
         }
         if frame.spares_idle() {
-            drop(connection_claim.take());
+            drop(live_guard.take());
         }
         if wire_tx.send(WireKind::Frame { conn, frame }).is_err() {
             return;
@@ -748,13 +746,13 @@ fn append_event_record(dir: &Path, record: &EventRecord) {
 // free, so give up the socket, then the identity file, then the lock, and the start lock last. An
 // exit that did not Leave takes `<sock>.start` first, as Leave does. Dropping the lock before the
 // socket would let a replacement bind, then lose its socket to us.
-pub(crate) fn exit_cleanup(sock: &Path, lock: File, mut start: Option<File>, left: bool) {
-    if start.is_none() && !left && !socket_missing(sock) {
+pub(crate) fn exit_cleanup(sock: &Path, lock: File, mut start: Option<File>, left_via_leave: bool) {
+    if start.is_none() && !left_via_leave && !socket_missing(sock) {
         start = File::create(sock.with_extension("start"))
             .ok()
             .filter(|f| unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0);
     }
-    if !left {
+    if !left_via_leave {
         let _ = std::fs::remove_file(sock);
     }
     identity::remove_if_mine(sock);

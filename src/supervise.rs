@@ -682,7 +682,7 @@ fn supervise_inner(
     let _active_signals =
         pending_signals.spawn_forwarder(child_pid, cancelled_flag.clone(), forwarded_sig.clone());
 
-    let watch_stops = tty.child_owns_foreground() && job_control_parent;
+    let watch_stops = tty.handoff_applies() && job_control_parent;
     let mut cancelled = false;
     let mut stopped_sig: Option<i32> = None;
 

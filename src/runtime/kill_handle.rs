@@ -178,7 +178,7 @@ fn kill_until_empty(handle: &KillHandle) -> io::Result<()> {
 enum GroupSignal {
     Sent,
     Failed,
-    Unsupported,
+    UseKillpg,
 }
 
 #[cfg(target_os = "linux")]
@@ -198,7 +198,7 @@ fn send_group_signal(pidfd: libc::c_long, sig: i32) -> libc::c_long {
 fn signal_group_via_pidfd(pgid: i32, expected: ProcKey) -> GroupSignal {
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pgid as libc::c_int, 0u32) };
     if pidfd < 0 {
-        return GroupSignal::Unsupported;
+        return GroupSignal::UseKillpg;
     }
     let outcome =
         if sampler::proc_key_of(expected.pid).map(|k| k.start_time) != Some(expected.start_time) {
@@ -213,7 +213,7 @@ fn signal_group_via_pidfd(pgid: i32, expected: ProcKey) -> GroupSignal {
         ) {
             // Constraint: PIDFD_SIGNAL_PROCESS_GROUP needs Linux 6.9; older kernels fail with EINVAL or
             // ENOSYS.
-            GroupSignal::Unsupported
+            GroupSignal::UseKillpg
         } else {
             GroupSignal::Failed
         };
@@ -234,7 +234,7 @@ pub(crate) fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
     match signal_group_via_pidfd(pgid, expected) {
         GroupSignal::Sent => return true,
         GroupSignal::Failed => return false,
-        GroupSignal::Unsupported => {}
+        GroupSignal::UseKillpg => {}
     }
     let ok = unsafe { libc::killpg(pgid, libc::SIGTERM) == 0 };
     if ok {

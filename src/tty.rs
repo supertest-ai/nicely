@@ -138,7 +138,7 @@ impl PendingTtyForeground {
 
     pub(crate) fn attach(mut self, child_pgrp: libc::pid_t) -> TtyForeground {
         let tty = self.tty.take();
-        let child_owns_foreground = match tty.as_ref() {
+        let handoff_applies = match tty.as_ref() {
             Some(f) => {
                 let fd = f.as_raw_fd();
                 let fg = unsafe { libc::tcgetpgrp(fd) };
@@ -154,7 +154,7 @@ impl PendingTtyForeground {
             tty,
             caller_pgrp: self.caller_pgrp,
             child_pgrp,
-            child_owns_foreground,
+            handoff_applies,
         }
     }
 }
@@ -182,14 +182,14 @@ pub(crate) struct TtyForeground {
     tty: Option<File>,
     caller_pgrp: libc::pid_t,
     child_pgrp: libc::pid_t,
-    child_owns_foreground: bool,
+    handoff_applies: bool,
 }
 
 impl TtyForeground {
     #[cfg(target_os = "macos")]
     pub(crate) fn acquire(child_pgrp: libc::pid_t) -> Self {
         let disp = classify_tty();
-        let child_owns_foreground = disp
+        let handoff_applies = disp
             .tty
             .as_ref()
             .is_some_and(|f| unsafe { tcsetpgrp_masked(f.as_raw_fd(), child_pgrp) });
@@ -197,7 +197,7 @@ impl TtyForeground {
             tty: disp.tty,
             caller_pgrp: disp.caller_pgrp,
             child_pgrp,
-            child_owns_foreground,
+            handoff_applies,
         }
     }
 
@@ -207,16 +207,16 @@ impl TtyForeground {
             tty: None,
             caller_pgrp: 0,
             child_pgrp: 0,
-            child_owns_foreground: false,
+            handoff_applies: false,
         }
     }
 
-    pub(crate) fn child_owns_foreground(&self) -> bool {
-        self.child_owns_foreground
+    pub(crate) fn handoff_applies(&self) -> bool {
+        self.handoff_applies
     }
 
     pub(crate) fn give_terminal_to_caller(&self) {
-        if self.child_owns_foreground
+        if self.handoff_applies
             && let Some(ref f) = self.tty
             && still_foreground(f.as_raw_fd(), self.child_pgrp)
         {
@@ -225,7 +225,7 @@ impl TtyForeground {
     }
 
     pub(crate) fn give_terminal_to_child(&self) {
-        if self.child_owns_foreground
+        if self.handoff_applies
             && let Some(ref f) = self.tty
             && still_foreground(f.as_raw_fd(), self.caller_pgrp)
         {

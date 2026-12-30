@@ -274,7 +274,7 @@ pub(super) fn finish(usage: Option<Arc<Mutex<Usage>>>) -> Usage {
     }
 }
 
-fn learn_at_min_width(range: &mut Want) {
+fn pin_to_min_width(range: &mut Want) {
     range.cpu_max = range.cpu_min;
 }
 
@@ -369,7 +369,7 @@ impl Docker {
         };
         let (sized, _) = history::size_memory(&runs, None, want, false);
         if sized.mem_fixed == 0 && sized.mem_per_worker == 0 {
-            learn_at_min_width(range);
+            pin_to_min_width(range);
             (self.vm_budget.unwrap_or(0), 0)
         } else {
             (sized.mem_fixed, sized.mem_per_worker)
