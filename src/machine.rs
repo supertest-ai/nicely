@@ -1,12 +1,5 @@
-//! Test-only: `NICELY_TEST_MACHINE="cpus=N,mem_avail=MB"` fixes the machine seen by tests, so
-//! a test's verdict depends on the code, never on the host it runs on. Not a user setting, and not
-//! in the README: it overrides host CPUs in the off path, and CPUs, memory and pressure in the server.
-
 use std::sync::OnceLock;
 
-/// The machine a test fixes: its cores, the memory the OS reports available (MB), an optional
-/// hard memory ceiling (MB, simulating a Linux cgroup `memory.max` ceiling), and optional
-/// deterministic swap usage (bytes; omitted means unavailable swap counters).
 #[derive(Debug, PartialEq)]
 pub struct Fixed {
     pub cpus: usize,
@@ -18,12 +11,10 @@ pub struct Fixed {
 const VAR: &str = "NICELY_TEST_MACHINE";
 static FIXED: OnceLock<Fixed> = OnceLock::new();
 
-/// The fixed machine, if `nicely serve` was given one.
 pub fn fixed() -> Option<&'static Fixed> {
     FIXED.get()
 }
 
-/// Reads the variable and fixes the machine; None when unset (debug/test builds only).
 pub fn from_env() -> Result<Option<&'static Fixed>, String> {
     #[cfg(not(debug_assertions))]
     {
@@ -40,8 +31,6 @@ pub fn from_env() -> Result<Option<&'static Fixed>, String> {
     }
 }
 
-/// Parses `cpus=N,mem_avail=MB[,mem_ceiling=MB][,swap_used_bytes=BYTES]`: `cpus` and `mem_avail`
-/// required, optional `mem_ceiling` and `swap_used_bytes`, each at most once, nothing else.
 pub fn parse(v: &str) -> Result<Fixed, String> {
     let (mut cpus, mut mem_avail, mut mem_ceiling, mut swap_used_bytes) = (None, None, None, None);
     for kv in v.split(',') {

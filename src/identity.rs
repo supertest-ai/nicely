@@ -1,17 +1,10 @@
-//! Which server is running: per-socket `<sock>.identity.json` (carrying the loaded main image's
-//! `(exe_dev, exe_ino)`). Written atomically by `nicely serve` when it starts and removed when it
-//! exits cleanly.
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// The wire protocol. Bump it on any change a client or server of another version can't handle;
-/// a mismatch is refused loudly. 2: `REQ` says its protocol (`nicely run` hands off). 3: `REQ`
-/// carries the client's own jobserver FIFO by descriptor, and a lease's `GRANT` names no path.
-/// 4: the `KILL_HANDLE` frame and its reply, frozen from here on (ADR 0002 §8, §12).
+// Constraint: clients and servers of other versions run beside this one. Bump it on any wire
+// change they can't handle; the `KILL_HANDLE` frame and its reply are frozen (ADR 0002).
 pub const PROTOCOL: u32 = 4;
 
-/// The first release whose `nicely run` hands off to the server's binary and says its protocol on
-/// `REQ`. A server refuses a `REQ` from an older one (ADR 0002 §12).
 pub const RUN_MIN_CLIENT_VERSION: &str = "0.11.0";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -19,29 +12,22 @@ pub struct Identity {
     pub pid: i32,
     pub version: String,
     pub protocol: u32,
-    /// The server's own executable, canonicalised.
     pub exe: String,
-    /// The socket it serves.
     pub sock: String,
-    /// Loaded main executable image device & inode (captured without reopening the pathname).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe_dev: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe_ino: Option<u64>,
-    /// Run by a supervisor (`nicely serve --supervised`). Absent (false) from an older server.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supervised: bool,
-    /// Its state directory, where its events are. Absent from an older server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
 }
 
-/// Per-socket identity path (`<sock>.identity.json`).
-pub fn socket_path(sock: &Path) -> PathBuf {
+pub fn identity_path(sock: &Path) -> PathBuf {
     PathBuf::from(format!("{}.identity.json", sock.display()))
 }
 
-/// Effective version of this binary (overridable via `NICELY_TEST_VERSION` in debug builds only).
 pub fn current_version() -> String {
     #[cfg(debug_assertions)]
     if let Ok(v) = std::env::var("NICELY_TEST_VERSION")
@@ -52,8 +38,6 @@ pub fn current_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// Captures the `(st_dev, st_ino)` of process `pid`'s loaded main executable image without
-/// reopening its pathname.
 pub fn loaded_image_id(pid: i32) -> Option<(u64, u64)> {
     if pid <= 0 {
         return None;
@@ -104,8 +88,6 @@ pub fn loaded_image_id(pid: i32) -> Option<(u64, u64)> {
             prp_vip: libc::vnode_info_path,
         }
 
-        // Inspect the process's mapped regions via PROC_PIDREGIONPATHINFO to read the loaded
-        // main executable vnode's `(vst_dev, vst_ino)` directly from the kernel.
         let mut main_path_buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         let plen = unsafe {
             libc::proc_pidpath(
@@ -162,7 +144,6 @@ pub fn loaded_image_id(pid: i32) -> Option<(u64, u64)> {
     }
 }
 
-/// This process's identity as the server on `sock`.
 pub fn mine(sock: &Path, supervised: bool) -> std::io::Result<Identity> {
     let pid = std::process::id() as i32;
     let img = loaded_image_id(pid);
@@ -193,17 +174,15 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, target)
 }
 
-/// Writes `<sock>.identity.json` atomically.
 pub fn write(id: &Identity) -> std::io::Result<()> {
     write_atomic(
-        &socket_path(Path::new(&id.sock)),
+        &identity_path(Path::new(&id.sock)),
         &serde_json::to_vec_pretty(id)?,
     )
 }
 
-/// Removes `<sock>.identity.json` if this process owns it.
 pub fn remove_if_mine(sock: &Path) {
-    let p = socket_path(sock);
+    let p = identity_path(sock);
     let ours = std::fs::read(&p)
         .ok()
         .and_then(|b| serde_json::from_slice::<Identity>(&b).ok())
@@ -213,18 +192,14 @@ pub fn remove_if_mine(sock: &Path) {
     }
 }
 
-/// The live server on `sock`, from `<sock>.identity.json`.
 pub fn live(sock: &Path) -> Option<Identity> {
-    let id: Identity = serde_json::from_slice(&std::fs::read(socket_path(sock)).ok()?).ok()?;
+    let id: Identity = serde_json::from_slice(&std::fs::read(identity_path(sock)).ok()?).ok()?;
     let alive = id.pid > 0
         && (unsafe { libc::kill(id.pid, 0) } == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
     (alive && Path::new(&id.sock) == sock).then_some(id)
 }
 
-/// Strictly parses a single-line semver core `MAJOR.MINOR.PATCH` with optional `-pre` / `+build`.
-/// Rejects any `\n` or `\r` anywhere (including after `-`/`+`), leading `+`, whitespace, or
-/// non-3-component cores (43-7, 43-U3).
 pub fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
     if v.is_empty() || v.bytes().any(|b| b == b'\n' || b == b'\r') {
         return None;
@@ -244,8 +219,6 @@ pub fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
     Some((nums[0], nums[1], nums[2]))
 }
 
-/// `a` is a newer semver than `b` (pre-release and build suffixes are ignored after strict
-/// single-line validation).
 pub fn newer(a: &str, b: &str) -> bool {
     match (parse_version(a), parse_version(b)) {
         (Some(a), Some(b)) => a > b,
@@ -269,7 +242,6 @@ mod tests {
         assert!(!newer("0.1.0-rc1", "0.1.0"));
         assert!(!newer("garbage", "0.1.0"), "unparsable is never newer");
         assert!(newer("0.1.0", "garbage"), "anything beats unparsable");
-        // #43-7 & #43-U3 strict rejection cases:
         for bad in [
             "99.0.0.1",
             "99.0",
@@ -320,14 +292,12 @@ mod tests {
         assert_eq!(live(&sock), Some(me.clone()));
         assert_eq!(live(&d.join("other")), None, "another socket's server");
 
-        // Two sockets sharing the same state dir keep independent per-socket identities (#43-12).
         let sock2 = d.join("s2");
         let me2 = mine(&sock2, true).unwrap();
         write(&me2).unwrap();
         assert_eq!(live(&sock), Some(me.clone()));
         assert_eq!(live(&sock2), Some(me2.clone()));
 
-        // A dead pid: a server that crashed without cleaning up.
         let mut gone = std::process::Command::new("true").spawn().unwrap();
         gone.wait().unwrap();
         write(&Identity {
@@ -337,15 +307,15 @@ mod tests {
         .unwrap();
         assert_eq!(live(&sock), None, "stale");
 
-        std::fs::write(socket_path(&sock), "{not json").unwrap();
+        std::fs::write(identity_path(&sock), "{not json").unwrap();
         assert_eq!(live(&sock), None, "unreadable");
 
         write(&me).unwrap();
         remove_if_mine(&sock);
-        assert!(!socket_path(&sock).exists());
+        assert!(!identity_path(&sock).exists());
         write(&Identity { pid: 1, ..me }).unwrap();
         remove_if_mine(&sock);
-        assert!(socket_path(&sock).exists(), "another server's file stays");
+        assert!(identity_path(&sock).exists(), "another server's file stays");
         let _ = std::fs::remove_dir_all(&d);
         unsafe { std::env::remove_var("XDG_STATE_HOME") };
     }

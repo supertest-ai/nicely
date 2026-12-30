@@ -1,4 +1,3 @@
-//! The test reaper (`support/reap.rs`): a test killed outright leaves none of its fixtures running.
 use std::fs;
 use std::process::Stdio;
 use std::thread::sleep;
@@ -9,14 +8,9 @@ mod reap;
 #[path = "support/scrubbed.rs"]
 mod scrubbed;
 
-/// The environment variable naming the directory the fixture test writes its pids to. Only the
-/// test below sets it.
 const DIR_VAR: &str = "REAP_TEST_DIR";
 const GUARD: Duration = Duration::from_secs(30);
 
-/// Starts a fixture shaped like the suite's: a shell that loops until a file appears that no one
-/// ever writes. It runs in a process group of its own, as nicely runs a wrapped command, under a
-/// parent shell. The test then waits to be killed, giving up after GUARD.
 #[test]
 #[ignore = "run by a_killed_test_leaves_no_fixture_running"]
 fn a_test_holding_a_fixture() {
@@ -60,7 +54,7 @@ fn a_killed_test_leaves_no_fixture_running() {
         assert!(t.elapsed() < GUARD, "hang guard: the fixture never started");
         sleep(Duration::from_millis(20));
     };
-    test.kill().unwrap(); // SIGKILL: no Drop, no unwinding
+    test.kill().unwrap();
     test.wait().unwrap();
     let t = Instant::now();
     while let Some(p) = pids.iter().find(|&&p| unsafe { libc::kill(p, 0) } == 0) {

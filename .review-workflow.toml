@@ -1,11 +1,7 @@
-# Repository review configuration for supertest-ai/nicely (supertest-ai/review-workflow).
-# Both routing ([local_convergence]) and prompt rules ([prompts]) are read from
-# branch_base (origin/main at fork point), so unmerged changes here apply only
-# after merge and a PR changing this file runs under the base branch's config
-# (or package defaults before this file lands).
+# Constraint: review-workflow reads this file from branch_base (origin/main at the fork point),
+# so a change here applies only after it merges.
 
 [local_convergence]
-# No frontend, so no design specialist.
 full_specialists = [
   "security",
   "compliance",
@@ -27,8 +23,6 @@ max_changed_lines_before_full = 500
 max_production_additions_before_full = 200
 new_production_files = "full"
 
-# Rules add up: a change gets every specialist of every rule it matches.
-
 [[local_convergence.rules]]
 name = "documentation"
 match = "all"
@@ -40,8 +34,6 @@ name = "rust"
 paths = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "rust-toolchain"]
 specialists = ["behavior", "runtime", "tests", "economy", "coherence", "architecture"]
 
-# What old and new versions must agree on: task flags, running with governing off, the wire
-# protocol, <sock>.identity.json and hand-off.
 [[local_convergence.rules]]
 name = "compatibility and versions"
 paths = [
@@ -55,7 +47,6 @@ paths = [
 ]
 specialists = ["security", "schema"]
 
-# What the server records and reports: the event record and `nicely status --json`.
 [[local_convergence.rules]]
 name = "event record and status"
 paths = ["src/events.rs", "src/snapshot.rs", "tests/events.rs"]
@@ -66,9 +57,6 @@ name = "repo tooling"
 paths = [".github/**", "tools/**", "mise.toml", ".review-workflow.toml"]
 specialists = ["security", "behavior", "runtime", "tests", "economy", "coherence"]
 
-# nicely's own review prompt text, replacing the package's repository-agnostic
-# defaults block by block (review_workflow.prompt.RepositoryRules). Like routing
-# above, read from branch_base (origin/main at fork point).
 [prompts]
 review_rules = '''
 - Speculative hardening is not a finding: a guard against an input, caller or

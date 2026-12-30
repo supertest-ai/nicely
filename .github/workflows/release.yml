@@ -1,7 +1,7 @@
 name: Release
 
-# A tag vX.Y.Z publishes binaries that mise's github backend can install
-# (`mise use github:supertest-ai/nicely`). Pull requests that change this file only build them.
+# Constraint: mise's github backend installs the binaries a vX.Y.Z tag publishes
+# (`mise use github:supertest-ai/nicely`).
 on:
   push:
     tags: ['v*']

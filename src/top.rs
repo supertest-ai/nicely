@@ -1,15 +1,3 @@
-//! `nicely top`: a live view of the server (ratatui), fed by its WATCH stream. It shows what the server
-//! sends and computes nothing the server already knows.
-//!
-//! The layout adapts to the terminal: a header of machine load (CPU and memory bars), then runs,
-//! running tasks, the queue and recent events. Each section gets at least one row when it fits,
-//! spare rows fill `Running` first, then whichever of `Runs`/`Queue` has the most still hidden,
-//! and `Events` takes whatever is left; `1`–`4` toggle individual panes (`0` restores all), `e`
-//! cycles `Events` (wide → narrow → hidden), `Tab` moves pane focus, and `z` zooms the focused
-//! pane to full screen.
-//! Columns drop by rank as width runs out, and a small pane gets a one-line header and no column
-//! headers. Colours are the terminal's named ones, so its own theme (light or dark) picks the
-//! shades.
 use crate::snapshot::{Line as Msg, Snapshot, TaskView, dur, start_text};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -24,17 +12,14 @@ use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// Events kept: enough to fill a tall pane.
 const EVENTS: usize = 100;
 
-/// Governed work, the outside load on the machine, and good / caution / danger.
 const OURS: Color = Color::Cyan;
 const OUTSIDE: Color = Color::Yellow;
 const GOOD: Color = Color::Green;
 const WARN: Color = Color::Yellow;
 const BAD: Color = Color::Red;
 
-/// Width/visibility state for the Events pane, cycled with `e`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EventsMode {
     #[default]
@@ -61,20 +46,13 @@ pub struct App {
     pub server_version: Option<String>,
     pub server_pid: Option<i32>,
     pub snap: Option<Snapshot>,
-    /// Newest last: (unix ms, kind, text).
     pub events: VecDeque<(u64, &'static str, String)>,
-    /// The selected task (running or queued) and whether its detail is open.
     pub selected: Option<u64>,
     pub detail: bool,
-    /// Non-Events panes hidden by the user (indexed by `Sec as usize`; Events uses `events_mode`).
     pub hidden: [bool; 3],
-    /// Events pane layout mode (wide, narrow, or hidden).
     pub events_mode: EventsMode,
-    /// Currently focused pane (marked in its title; target of `z` zoom).
     pub focused: Sec,
-    /// Whether the focused pane is zoomed to fill the body.
     pub zoomed: bool,
-    /// Why there is no snapshot (no server, lost connection).
     pub down: Option<String>,
 }
 
@@ -208,7 +186,6 @@ impl App {
         false
     }
 
-    /// Running tasks, then queued ones (from visible panes): what ↑/↓ moves over.
     fn ids(&self) -> Vec<u64> {
         self.snap.as_ref().map_or_else(Vec::new, |s| {
             let mut out = Vec::new();
@@ -234,7 +211,6 @@ impl App {
         self.selected = Some(ids[next]);
     }
 
-    /// Refreshes the running server's version and PID from the socket's identity file.
     pub fn refresh_identity(&mut self) {
         if let Some(id) = crate::identity::live(std::path::Path::new(&self.sock)) {
             self.server_version = Some(id.version);
@@ -245,8 +221,6 @@ impl App {
         }
     }
 
-    /// A new snapshot. A selected task that has left (or moved into a hidden pane) takes its
-    /// selection and detail with it, so the next key doesn't open another task's detail.
     pub fn set_snapshot(&mut self, s: Snapshot) {
         let reconnected = self.down.is_some();
         self.snap = Some(s.with_lease_rows());
@@ -265,7 +239,6 @@ impl App {
     }
 }
 
-/// A CPU ask ("A..B", as status and events carry it) for people: "1 CPU" when it's fixed.
 fn cpus_asked(range: &str) -> String {
     match range.split_once("..") {
         Some((lo, hi)) if lo == hi && lo == "1" => "1 CPU".into(),
@@ -274,7 +247,6 @@ fn cpus_asked(range: &str) -> String {
     }
 }
 
-/// An event as (kind, the rest), or None for kinds top doesn't show.
 fn event_text(e: &serde_json::Value) -> Option<(&'static str, String)> {
     let s = |k: &str| e[k].as_str().unwrap_or("—").to_string();
     let n = |k: &str| e[k].as_u64().unwrap_or(0);
@@ -342,7 +314,6 @@ fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
 
-/// Two sizes in MB as "610/800M" or "2.1/3.0G".
 fn sizes(a: u64, b: u64) -> String {
     if a.max(b) < 1000 {
         format!("{a}/{b}M")
@@ -351,7 +322,6 @@ fn sizes(a: u64, b: u64) -> String {
     }
 }
 
-/// One size in MB as "610M" or "2.1G".
 fn size(mb: u64) -> String {
     if mb < 1000 {
         format!("{mb}M")
@@ -371,7 +341,6 @@ fn width(s: &str) -> usize {
     Span::raw(s).width()
 }
 
-/// `s` cut to `w` columns, ending in "…" when it was longer.
 fn clip(s: &str, w: usize) -> String {
     if width(s) <= w {
         return s.to_string();
@@ -392,7 +361,6 @@ fn clip(s: &str, w: usize) -> String {
     out
 }
 
-/// Text of a drawn screen, one line per row, trailing spaces trimmed.
 fn dump(buf: &Buffer) -> String {
     (0..buf.area.height)
         .map(|y| {
@@ -406,8 +374,6 @@ fn dump(buf: &Buffer) -> String {
         .join("\n")
 }
 
-/// Average cores used against CPUs granted: under half means the grant is far above the task's
-/// use (CPUs others could have had).
 fn cores_style(cores: f64, cpus: usize) -> Style {
     if cores < cpus as f64 * 0.5 {
         Style::new().fg(WARN)
@@ -416,8 +382,6 @@ fn cores_style(cores: f64, cpus: usize) -> Style {
     }
 }
 
-/// A `w`-cell bar over `total`: each (amount, glyph, style) in turn, then dim ░ for the rest. A
-/// nonzero amount gets at least one cell, so a little work never looks like none.
 fn bar(w: usize, total: f64, segs: &[(f64, &str, Style)]) -> Vec<Span<'static>> {
     let mut out = vec![];
     let (mut used, mut acc) = (0, 0.0);
@@ -439,7 +403,6 @@ fn bar(w: usize, total: f64, segs: &[(f64, &str, Style)]) -> Vec<Span<'static>> 
     out
 }
 
-/// A thin `w`-cell meter filled to `frac`.
 fn meter(w: u16, frac: f64, style: Style) -> Line<'static> {
     let w = w as usize;
     let n = (frac.clamp(0.0, 1.0) * w as f64).round() as usize;
@@ -449,7 +412,6 @@ fn meter(w: u16, frac: f64, style: Style) -> Line<'static> {
     ])
 }
 
-/// Text parts joined by " · ", dropping the highest-ranked parts until they fit in `w`.
 fn fit_parts(mut parts: Vec<(u8, Vec<Span<'static>>)>, w: usize) -> Vec<Span<'static>> {
     let join = |parts: &[(u8, Vec<Span<'static>>)]| {
         let mut out = vec![];
@@ -478,11 +440,8 @@ fn fit_parts(mut parts: Vec<(u8, Vec<Span<'static>>)>, w: usize) -> Vec<Span<'st
     }
 }
 
-/// "CPU ███▒▒░░ text" and "MEM ██▒░░░░ text": both bars as wide as the longer text leaves, up to
-/// 40 cells, or none under 6.
 fn gauges(s: &Snapshot, w: u16) -> [Line<'static>; 2] {
     let w = w as usize;
-    // The bars keep at least a fifth of the width: the least important figures go first.
     let texts = [cpu_parts(s), mem_parts(s)]
         .map(|p| fit_parts(p, w.saturating_sub(4 + (w / 5).max(6) + 1)));
     let longest = texts
@@ -522,7 +481,6 @@ fn cpu_bar(s: &Snapshot, w: usize) -> Vec<Span<'static>> {
     )
 }
 
-/// Sum of the running tasks' peaks: what governed work actually uses of what it reserved.
 fn peaks(s: &Snapshot) -> u64 {
     s.running.iter().map(|t| t.peak_mb).sum()
 }
@@ -539,7 +497,6 @@ fn mem_bar(s: &Snapshot, w: usize) -> Vec<Span<'static>> {
     )
 }
 
-/// How full, as a style to lay over a colour: plain under 75%, then caution, then danger from 90%.
 fn fullness(used: f64, of: f64) -> Style {
     match used / of.max(f64::MIN_POSITIVE) {
         r if r >= 0.9 => Style::new().fg(BAD).bold(),
@@ -548,8 +505,6 @@ fn fullness(used: f64, of: f64) -> Style {
     }
 }
 
-/// A task's peak against its memory grant. Grants are the history's peak plus 25%, so a usual run
-/// sits near 80%: caution from 90%, danger past the grant (on its way to the kill cap).
 fn peak_style(peak: u64, grant: usize) -> Style {
     match peak as f64 / (grant as f64).max(f64::MIN_POSITIVE) {
         r if r > 1.0 => Style::new().fg(BAD).bold(),
@@ -594,7 +549,7 @@ fn cpu_parts(s: &Snapshot) -> Vec<(u8, Vec<Span<'static>>)> {
         parts.push((
             1,
             vec![Span::styled(
-                format!("competing {:.1}", s.competing()),
+                format!("competing {:.1}", s.competing_or_outside()),
                 Style::new().fg(OUTSIDE),
             )],
         ));
@@ -690,7 +645,6 @@ fn title_line(app: &App, s: &Snapshot, w: u16) -> Line<'static> {
         )
     };
 
-    // Priority 0: brand + version + scheduler. Lower rank survives narrower panes.
     let mut brand = vec![Span::styled("nicely", Style::new().fg(OURS).bold())];
     if !app.version.is_empty() {
         brand.push(Span::styled(
@@ -732,7 +686,6 @@ fn title_line(app: &App, s: &Snapshot, w: u16) -> Line<'static> {
         ));
     }
     if let Some(host) = app.host.as_deref() {
-        // CI runners have 60+ column hostnames; clip so pid and args source still fit.
         parts.push((2, vec![Span::styled(clip(host, 24), dim())]));
     }
     if let Some(pid) = app.server_pid {
@@ -789,8 +742,6 @@ fn title_line(app: &App, s: &Snapshot, w: u16) -> Line<'static> {
     Line::from(title)
 }
 
-/// Machine load: a title line when the screen is tall, a CPU and a memory gauge, or all of it on
-/// one line in a small pane.
 fn header(app: &App, s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
     if h < 16 || w < 60 {
         let mini = |b: Vec<Span<'static>>| {
@@ -838,7 +789,7 @@ fn header(app: &App, s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
             parts.push((
                 3,
                 vec![Span::styled(
-                    format!("comp {:.1}", s.competing()),
+                    format!("comp {:.1}", s.competing_or_outside()),
                     Style::new().fg(OUTSIDE),
                 )],
             ));
@@ -856,9 +807,6 @@ fn header(app: &App, s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
     lines
 }
 
-/// A table column: its header, the width its content wants, the least it shrinks to, its rank in
-/// dropping as width runs out (0: never; higher goes first), the rank at which it shrinks (its
-/// drop rank unless set), and how wide it grows into spare room.
 #[derive(Clone, Copy)]
 struct Col {
     head: &'static str,
@@ -894,7 +842,6 @@ impl Col {
             ..self
         }
     }
-    /// Shrink to `min` once nothing above `rank` is left, before columns of that rank drop.
     fn squeeze(self, rank: u8) -> Col {
         Col {
             squeeze: rank,
@@ -909,13 +856,8 @@ impl Col {
     }
 }
 
-/// Each column's width in `w` cells (a space between columns), None for those dropped. Columns go
-/// by rank, highest first, until the rest fit. A column shrinks only at its own rank, once
-/// everything less important is gone: a name stays whole while there's decoration to drop. Spare
-/// room widens each kept column to what it wants, then grows them, left to right.
 fn fit(cols: &[Col], w: u16) -> Vec<Option<u16>> {
     let mut keep = vec![true; cols.len()];
-    // The highest rank still kept, and the width each kept column takes at that point.
     let top = |keep: &[bool]| {
         (0..cols.len())
             .filter(|&i| keep[i])
@@ -957,7 +899,6 @@ fn fit(cols: &[Col], w: u16) -> Vec<Option<u16>> {
         .collect()
 }
 
-/// A table over `items` with the columns that fit in `w`; `cell(item, column, width)` draws a cell.
 fn table<'a, T>(
     cols: &[Col],
     w: u16,
@@ -986,7 +927,6 @@ fn widest<'a>(items: impl Iterator<Item = &'a str>) -> u16 {
     items.map(width).max().unwrap_or(0).min(u16::MAX as usize) as u16
 }
 
-/// "▸ Running 2 ───── note ─": a section's title, count and note over a rule.
 fn heading(
     title: &str,
     count: String,
@@ -1025,7 +965,6 @@ fn heading(
     Line::from(spans)
 }
 
-/// A run's name, with its group when another run has the same label.
 fn run_name(s: &Snapshot, label: &str, group: &str) -> String {
     if s.runs.iter().filter(|r| r.label == label).count() > 1 {
         format!("{label} #{group}")
@@ -1034,7 +973,6 @@ fn run_name(s: &Snapshot, label: &str, group: &str) -> String {
     }
 }
 
-/// A pane in `nicely top`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sec {
     Runs = 0,
@@ -1057,17 +995,16 @@ impl Sec {
     }
 }
 
-/// Gives spare rows one at a time to whichever visible section has the most still hidden.
-fn distribute(left: &mut u16, h: &mut [u16], max: &[u16]) {
+fn distribute(left: &mut u16, heights: &mut [u16], caps: &[u16]) {
     while *left > 0 {
-        let hidden = |i: usize| max[i].saturating_sub(h[i]);
-        let Some(i) = (0..max.len())
-            .filter(|&i| h[i] > 0 && hidden(i) > 0)
-            .max_by_key(|&i| (hidden(i), std::cmp::Reverse(i)))
+        let unfilled = |i: usize| caps[i].saturating_sub(heights[i]);
+        let Some(i) = (0..caps.len())
+            .filter(|&i| heights[i] > 0 && unfilled(i) > 0)
+            .max_by_key(|&i| (unfilled(i), std::cmp::Reverse(i)))
         else {
             break;
         };
-        h[i] += 1;
+        heights[i] += 1;
         *left -= 1;
     }
 }
@@ -1095,7 +1032,6 @@ pub fn render(f: &mut Frame, app: &App) {
     let (w, h) = (area.width, area.height);
     let head = header(app, snap, w, h);
     let compact = head.len() == 1;
-    // A blank line under the header and after each section, when there's room for it.
     let gap = u16::from(h >= 30);
     let [top, body] = Layout::vertical([
         Constraint::Length(head.len() as u16 + gap),
@@ -1127,7 +1063,6 @@ pub fn render(f: &mut Frame, app: &App) {
         return;
     }
 
-    // A wide screen gives events a column of their own beside the tasks (unless Events is hidden).
     let (body, beside) = if w >= 150 && !app.is_hidden(Sec::Events) {
         let ev_w = match app.events_mode {
             EventsMode::Wide => (w / 5 * 2).min(100),
@@ -1153,7 +1088,6 @@ pub fn render(f: &mut Frame, app: &App) {
     if beside.is_some() {
         order.retain(|s| *s != Sec::Events);
     }
-    // The selected task's section goes first, so a short pane never hides it.
     if app
         .selected
         .is_some_and(|id| snap.queue.iter().any(|t| t.id == id))
@@ -1177,8 +1111,6 @@ pub fn render(f: &mut Frame, app: &App) {
             got
         })
         .collect();
-    // Show every running task before giving spare rows to Queue/Runs; Events take whatever is left
-    // when wide, or stay at one row when narrow in stacked layout.
     let caps = |keep: fn(Sec) -> bool| -> Vec<u16> {
         order
             .iter()
@@ -1221,7 +1153,6 @@ pub fn render(f: &mut Frame, app: &App) {
     }
 }
 
-/// One section: its heading, then its table or lines in the rows below.
 fn section(f: &mut Frame, app: &App, snap: &Snapshot, s: Sec, r: Rect, col_head: bool) {
     let w = r.width;
     let rows_shown = r.height.saturating_sub(1 + u16::from(col_head)) as usize;
@@ -1257,7 +1188,6 @@ fn section(f: &mut Frame, app: &App, snap: &Snapshot, s: Sec, r: Rect, col_head:
         Sec::Queue => {
             let note = match &snap.head {
                 Some(h) => match h.reservation_in_s {
-                    // Overdue: the running tasks it waits for have outrun their history.
                     Some(r) if r < 0.5 => vec![Span::styled("head due now", Style::new().fg(WARN))],
                     Some(r) => vec![Span::styled(format!("head reserved in {}", dur(r)), dim())],
                     None => vec![Span::styled("head: no estimate yet", dim())],
@@ -1490,7 +1420,6 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
                     .unwrap_or(0),
             )
             .shrink(10)
-            // A long name gives way before the mean does.
             .squeeze(1),
         ),
         (
@@ -1514,7 +1443,6 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
                 "mean",
                 ts.iter().map(|t| width(&mean(t)) as u16).max().unwrap_or(0),
             )
-            // The "mostly idle" signal: kept until only the essentials are left.
             .drop(1),
         ));
     }
@@ -1643,7 +1571,6 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
                 None => meter(cw, 0.0, dim()),
             },
             RunCol::Left => match (left, t.est_s) {
-                // Past its usual time: by how much.
                 (Some(l), _) if l < 0.0 => {
                     Line::styled(format!("+{}", dur(-l)), Style::new().fg(WARN))
                 }
@@ -1883,7 +1810,6 @@ fn detail(f: &mut Frame, t: &TaskView) {
         lines.push(Line::from(vec![key("T3 thread"), Span::raw(th.clone())]));
     }
     let w = area.width.min(76);
-    // Wrapped lines take more rows in a narrow pane: give it what it needs, up to the screen.
     let inner = w.saturating_sub(2).max(1) as usize;
     let body: u16 = lines
         .iter()
@@ -1912,10 +1838,8 @@ fn detail(f: &mut Frame, t: &TaskView) {
     );
 }
 
-/// Default one-shot render size when stdout is not a terminal.
 const DEFAULT_ONCE_SIZE: (u16, u16) = (160, 40);
 
-/// Parses a `WxH` terminal size (strictly positive decimal integers).
 pub(crate) fn parse_size(s: &str) -> Option<(u16, u16)> {
     let (w, h) = s.split_once('x')?;
     if !w.bytes().all(|b| b.is_ascii_digit()) || !h.bytes().all(|b| b.is_ascii_digit()) {
@@ -1936,7 +1860,6 @@ fn default_once_size() -> (u16, u16) {
     DEFAULT_ONCE_SIZE
 }
 
-/// Test-only: parse `NICELY_TEST_TOP=WxH[,events=wide|narrow|hidden][,focus=runs|running|queue|events][,zoom[=pane]]`.
 #[cfg(debug_assertions)]
 fn parse_test_top(v: &str, app: &mut App) -> Option<(u16, u16)> {
     let mut parts = v.split(',');
@@ -1977,9 +1900,6 @@ fn parse_test_top(v: &str, app: &mut App) -> Option<(u16, u16)> {
     Some(dims)
 }
 
-/// Draws one frame as text at `(w, h)` and exits: used by `nicely top --once [WxH]` and
-/// (in debug builds) `NICELY_TEST_TOP=WxH`. The frame is the second snapshot, so the recent
-/// events the server sends after the first are in it.
 fn once(rx: &mpsc::Receiver<Result<Msg, String>>, mut app: App, w: u16, h: u16) -> i32 {
     let mut snapshots = 0;
     while snapshots < 2 {
@@ -2002,9 +1922,6 @@ fn once(rx: &mpsc::Receiver<Result<Msg, String>>, mut app: App, w: u16, h: u16) 
     i32::from(app.down.is_some())
 }
 
-/// Reads the WATCH stream on a thread, reconnecting every second; draws every 250 ms or on a key.
-/// When `once_arg` is `Some` (or `NICELY_TEST_TOP` is set in debug builds), renders a single frame
-/// as plain text and exits without touching a terminal.
 pub fn main(once_arg: Option<Option<(u16, u16)>>) -> i32 {
     let sock = crate::sock_path();
     let mut app = App {
@@ -2113,8 +2030,6 @@ mod tests {
     use ratatui::style::Color;
     use ratatui::{Terminal, backend::TestBackend};
 
-    /// The sizes the layout is checked at: a narrow pane, a classic terminal, a large one, a huge
-    /// one, a short strip and a tiny split.
     const SIZES: [(u16, u16); 6] = [(60, 15), (80, 24), (120, 40), (200, 60), (80, 6), (40, 8)];
 
     fn screen(app: &App, w: u16, h: u16) -> Buffer {
@@ -2131,13 +2046,11 @@ mod tests {
         text_at(app, 80, 24)
     }
 
-    /// The style of the cell where `needle` first starts on screen.
     fn style_of(buf: &Buffer, needle: &str) -> Style {
         for y in 0..buf.area.height {
             let row: Vec<&str> = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
             let line = row.concat();
             if let Some(byte) = line.find(needle) {
-                // Cells are one column each here (no wide characters on screen).
                 let x = line[..byte].chars().count() as u16;
                 return buf[(x, y)].style();
             }
@@ -2269,7 +2182,7 @@ mod tests {
         for tokens in [2, 5, 3] {
             let mut s = fixture().snap.unwrap();
             s.leases = vec![LeaseView {
-                id: 1,
+                id: 11,
                 task: "web:native".into(),
                 class: "gate".into(),
                 tokens,
@@ -2279,6 +2192,12 @@ mod tests {
                 ..Default::default()
             }];
             app.set_snapshot(s);
+            let ids = app.ids();
+            assert_eq!(
+                ids.iter().collect::<std::collections::HashSet<_>>().len(),
+                ids.len(),
+                "{ids:?}"
+            );
             let shown = text(&app);
             let rows: Vec<&str> = shown.lines().filter(|l| l.contains("web:native")).collect();
             assert_eq!(rows.len(), 1, "{shown}");
@@ -2294,30 +2213,30 @@ mod tests {
     fn renders_every_panel_in_80x24() {
         let s = text(&fixture());
         for want in [
-            "19/13 granted",     // CPUs granted of the governed share
-            "24 cores",          // the machine's cores
-            "competing 11.0",    // the outside load the feedback loop sizes the pool by
-            "6.1/9.0G",          // memory reserved / budget
-            "14.2G free",        //
-            "load 12.3",         //
-            "fix-login",         // a run
-            "4/1/1",             // done / running / queued
-            "2/1/1",             // the second run, also visible
-            "≥3m05s",            // its expected finish
-            "web:e2e",           //
-            "2.1/3.0G",          // peak vs grant
-            "2.1/6",             // cores used on average vs CPUs granted
-            "1m35s/4m00s",       // ran / expected
-            "2m25s",             // left
-            "api:test",          //
-            "cpu",               // what it's blocked by
-            "reservation",       //
-            "reserved in 42s",   // the head's reservation
-            "backfill",          //
-            "ahead of api:test", //
-            "OOM",               //
-            "712",               //
-            "backstop",          //
+            "19/13 granted",
+            "24 cores",
+            "competing 11.0",
+            "6.1/9.0G",
+            "14.2G free",
+            "load 12.3",
+            "fix-login",
+            "4/1/1",
+            "2/1/1",
+            "≥3m05s",
+            "web:e2e",
+            "2.1/3.0G",
+            "2.1/6",
+            "1m35s/4m00s",
+            "2m25s",
+            "api:test",
+            "cpu",
+            "reservation",
+            "reserved in 42s",
+            "backfill",
+            "ahead of api:test",
+            "OOM",
+            "712",
+            "backstop",
         ] {
             assert!(s.contains(want), "{want:?} missing from\n{s}");
         }
@@ -2402,7 +2321,6 @@ mod tests {
         assert_eq!(h, [3, 1, 6], "the longest list gets most");
         assert_eq!(left, 0);
 
-        // Zero-height (left-out) sections never receive spare rows.
         let mut h = [2, 1, 0];
         let mut left = 1;
         distribute(&mut left, &mut h, &[6, 1, 9]);
@@ -2425,7 +2343,6 @@ mod tests {
         assert!(first.contains("pid 27773"), "{first}");
         assert!(!first.contains("upgrade pending"), "{first}");
 
-        // Busy older server: top stays in newer binary and surfaces the pending upgrade.
         app.server_version = Some("0.7.0".into());
         for w in [140, 120] {
             let mismatch = text_at(&app, w, 24);
@@ -2437,7 +2354,6 @@ mod tests {
             assert!(first.contains("1-4 panes"), "{w}: {first}");
         }
 
-        // Narrow screen drops lower-priority metadata cleanly without panicking.
         let narrow = text_at(&app, 64, 24);
         let first = narrow.lines().next().unwrap();
         assert!(first.contains("nicely v0.8.2 group"), "{first}");
@@ -2464,7 +2380,6 @@ mod tests {
             assert!(first.contains("pid 27773"), "{raw}: {first}");
         }
 
-        // A CI-runner-length hostname is clipped, not allowed to push pid and args off the bar.
         let mut long = fixture();
         long.version = "0.10.0".into();
         let host = "sat12-bq161-dae0b738-a0ca-4fd2-8220-8eea627a90b9-8E364FBBF442";
@@ -2477,7 +2392,6 @@ mod tests {
         assert!(first.contains("pid 27773"), "{first}");
         assert!(first.contains(&host[..12]), "{first}");
 
-        // Absent from older servers: renders cleanly with no args tag.
         let mut old = fixture();
         old.version = "0.10.0".into();
         let wide = text_at(&old, 160, 24);
@@ -2487,7 +2401,6 @@ mod tests {
     #[test]
     fn set_snapshot_clears_selection_when_task_moves_into_hidden_pane() {
         let mut app = fixture();
-        // Task 13 is queued; hide Running, select 13, then transition 13 from queued -> running.
         app.toggle(Sec::Running);
         (app.selected, app.detail) = (Some(13), true);
         let mut next = app.snap.clone().unwrap();
@@ -2556,7 +2469,6 @@ mod tests {
                 s.queue.push(t);
             }
         }
-        // Compact height where Runs (14) + Running (4) + Queue (10) cannot all fit.
         let out = text_at(&app, 120, 26);
         for i in 0..4 {
             assert!(
@@ -2577,7 +2489,6 @@ mod tests {
     #[test]
     fn hiding_panes_reclaims_space_and_clears_hidden_selection() {
         let mut app = fixture();
-        // Select a queued task and open its detail, then hide Queue.
         (app.selected, app.detail) = (Some(13), true);
         app.toggle(Sec::Queue);
         assert_eq!((app.selected, app.detail), (None, false));
@@ -2591,7 +2502,6 @@ mod tests {
             "header notes hidden pane:\n{out}"
         );
 
-        // Hiding Events on a wide terminal removes the right-hand Events column too.
         app.toggle(Sec::Events);
         let wide = text_at(&app, 200, 40);
         assert!(
@@ -2600,7 +2510,6 @@ mod tests {
         );
         assert!(wide.contains("3:Queue 4:Events"), "{wide}");
 
-        // Hiding all panes shows a recovery hint; show_all brings everything back.
         app.toggle(Sec::Runs);
         app.toggle(Sec::Running);
         let empty = text_at(&app, 120, 30);
@@ -2695,11 +2604,9 @@ mod tests {
             Col::new("bar", 10).drop(3).grow(30),
         ];
         assert_eq!(fit(&cols, 80), [Some(20), Some(12), Some(3), Some(30)]);
-        // The bar goes before the run's name shrinks; the name shrinks before it goes.
         assert_eq!(fit(&cols, 40), [Some(20), Some(12), Some(3), None]);
         assert_eq!(fit(&cols, 33), [Some(20), Some(8), Some(3), None]);
         assert_eq!(fit(&cols, 30), [Some(20), None, Some(3), None]);
-        // The task's name shrinks last.
         assert_eq!(fit(&cols, 15), [Some(11), None, Some(3), None]);
     }
 
@@ -2737,9 +2644,9 @@ mod tests {
     #[test]
     fn colour_marks_what_matters() {
         let mut app = fixture();
-        snap(&mut app).running[1].peak_mb = 840; // past its 800 MB grant
-        snap(&mut app).running[0].peak_mb = 2800; // 2.8 of 3.0 GB: high for its history
-        snap(&mut app).running[0].elapsed_s = 230.0; // 10 s of 240 left
+        snap(&mut app).running[1].peak_mb = 840;
+        snap(&mut app).running[0].peak_mb = 2800;
+        snap(&mut app).running[0].elapsed_s = 230.0;
         let mut usual = task(15, "fix-auth", "web:lint");
         (usual.cpus, usual.mem, usual.peak_mb) = (1, 2000, 1600);
         snap(&mut app).running.push(usual);
@@ -2771,7 +2678,6 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::BOLD)
         );
-        // Only the terminal's named colours, so its theme (light or dark) picks the shades.
         for y in 0..buf.area.height {
             for x in 0..buf.area.width {
                 let st = buf[(x, y)].style();
@@ -2893,7 +2799,6 @@ mod tests {
         assert_eq!((app.selected, app.detail), (None, false));
         app.step(1);
         assert!(!app.detail, "the next ↓ selects without popping a detail");
-        // A task that stays (queued → running) keeps its selection and detail.
         (app.selected, app.detail) = (Some(13), true);
         let mut next = app.snap.clone().unwrap();
         let t = next.queue.remove(0);
@@ -2986,13 +2891,11 @@ mod tests {
                 row.contains("2.1/3.0G"),
                 "{w}x{h}: peak/grant missing from row:\n{out}"
             );
-            // Peak 8.4 >= 8 * 0.5: must not warn yellow despite low now (0.3) and mean (1.4).
             assert_ne!(
                 style_of(&buf, "8.4").fg,
                 Some(Color::Yellow),
                 "{w}x{h}: bursty task reaching its grant should not warn yellow"
             );
-            // Truly over-granted task (peak 1.0 < 8 * 0.5) warns yellow.
             assert_eq!(
                 style_of(&buf, "1.0").fg,
                 Some(Color::Yellow),
@@ -3000,7 +2903,6 @@ mod tests {
             );
         }
 
-        // Detail modal always shows now, peak, mean, and current + peak memory even when narrow.
         (app.selected, app.detail) = (Some(21), true);
         for (w, h) in [(80, 24), (120, 40)] {
             let out = text_at(&app, w, h);
@@ -3015,7 +2917,6 @@ mod tests {
 
     #[test]
     fn missing_new_fields_fall_back_to_legacy_display() {
-        // Older-server JSON omits every new optional field.
         let legacy_json = r#"{
             "schema": 1,
             "t_ms": 1000000,
@@ -3125,7 +3026,6 @@ mod tests {
             assert!(wide.contains(want), "wide lacks {want}:\n{wide}");
         }
 
-        // The widest width at which each column is gone, sweeping 120 down to 50.
         let (mut class_gone, mut mem_gone, mut mean_gone) = (None, None, None);
         for w in (50..=120).rev() {
             let row = running_row(&app, w, "web:e2e");
@@ -3144,7 +3044,6 @@ mod tests {
             "drop order must be class ({class_gone:?}), then current mem ({mem_gone:?}), then mean ({mean_gone:?})"
         );
 
-        // The narrow ssh view keeps the mean beside now · peak / grant.
         for (w, h) in [(80, 24), (60, 15)] {
             let out = text_at(&app, w, h);
             let row = out.lines().find(|l| l.contains("web:e2e")).unwrap();
@@ -3153,7 +3052,6 @@ mod tests {
             }
         }
 
-        // A long task name is clipped before the mean goes.
         let long = "platform-frontend-next:integration-native";
         snap(&mut app).running[0].task = long.into();
         let row = running_row(&app, 60, "platform-front");
@@ -3174,7 +3072,6 @@ mod tests {
             cpu_line.contains("18.4") && cpu_line.contains("busy"),
             "host busy peak missing from CPU header:\n{cpu_line}"
         );
-        // Fits on narrow 80-col header without overflow.
         let narrow = text_at(&app, 80, 24);
         for line in narrow.lines() {
             assert!(width(line) <= 80, "overflowed 80 cols: {line:?}");
@@ -3232,19 +3129,16 @@ mod tests {
             "regular task must not be marked:\n{r_reg}"
         );
 
-        // Daemon figures appear beside wrapper memory when available.
         assert!(
             r_daemon.contains("180M") && r_daemon.contains("350M") && r_daemon.contains("2sh"),
             "daemon figures missing from row:\n{r_daemon}"
         );
-        // Unmeasured row must not warn yellow on low wrapper CPU.
         assert_ne!(
             style_of(&buf, "0.0 · 0.1 / 4").fg,
             Some(Color::Yellow),
             "unmeasured task wrapper CPU should not warn yellow"
         );
 
-        // Detail modal explains unmeasured and shows daemon memory.
         (app.selected, app.detail) = (Some(32), true);
         let det = text_at(&app, 100, 30);
         assert!(
@@ -3256,8 +3150,6 @@ mod tests {
             "detail missing daemon memory:\n{det}"
         );
 
-        // New server with daemon_anon_mb on Snapshot and daemon_anon_* on TaskView:
-        // header shows daemon anon, running row prefers +da..., detail shows both anon and mem.
         let s = snap(&mut app);
         s.daemon_anon_mb = Some(420);
         s.running[1].daemon_anon_current_mb = Some(95);
@@ -3320,7 +3212,6 @@ mod tests {
     }
 
     fn body_lines(screen: &str) -> Vec<&str> {
-        // Skip the 3-line header (title + CPU + MEM).
         screen.lines().skip(3).collect()
     }
 
@@ -3338,7 +3229,6 @@ mod tests {
     fn events_cycle_wide_narrow_hidden_at_160_and_80() {
         let mut app = layout_fixture();
 
-        // --- 160x40 ---
         let wide_160 = text_at(&app, 160, 40);
         let wide_ev_row = wide_160
             .lines()
@@ -3354,7 +3244,6 @@ mod tests {
             "at 160 with wide Events, current mem and class drop by width:\n{wide_160}"
         );
 
-        // First press of `e`: wide -> narrow.
         press(&mut app, KeyCode::Char('e'));
         let narrow_160 = text_at(&app, 160, 40);
         let narrow_ev_row = narrow_160
@@ -3375,7 +3264,6 @@ mod tests {
             "narrow Events gives Running enough width for current mem:\n{narrow_160}"
         );
 
-        // Second press of `e`: narrow -> hidden.
         press(&mut app, KeyCode::Char('e'));
         let hidden_160 = text_at(&app, 160, 40);
         assert!(
@@ -3391,11 +3279,9 @@ mod tests {
             "hidden Events lets Running take full 160 cols so mem and class return:\n{hidden_160}"
         );
 
-        // Third press of `e`: hidden -> wide (full cycle).
         press(&mut app, KeyCode::Char('e'));
         assert_eq!(text_at(&app, 160, 40), wide_160);
 
-        // --- 80x24 ---
         let wide_80 = text_at(&app, 80, 24);
         assert!(
             has_section_heading(&wide_80, "Events")
@@ -3405,7 +3291,7 @@ mod tests {
             "default 80x24 keeps stacked Events with all fixture events:\n{wide_80}"
         );
 
-        press(&mut app, KeyCode::Char('e')); // narrow
+        press(&mut app, KeyCode::Char('e'));
         let narrow_80 = text_at(&app, 80, 24);
         assert!(
             has_section_heading(&narrow_80, "Events"),
@@ -3416,21 +3302,20 @@ mod tests {
             "narrow 80x24 trims stacked Events to the newest row:\n{narrow_80}"
         );
 
-        press(&mut app, KeyCode::Char('e')); // hidden
+        press(&mut app, KeyCode::Char('e'));
         let hidden_80 = text_at(&app, 80, 24);
         assert!(
             !has_section_heading(&hidden_80, "Events") && !hidden_80.contains("backstop"),
             "hidden 80x24 removes Events completely:\n{hidden_80}"
         );
 
-        press(&mut app, KeyCode::Char('e')); // wide
+        press(&mut app, KeyCode::Char('e'));
         assert_eq!(text_at(&app, 80, 24), wide_80);
     }
 
     #[test]
     fn focus_and_zoom_of_every_pane_at_80_and_160() {
         let mut app = layout_fixture();
-        // Populate plenty of events so zooming Events visibly expands its history.
         for i in 0..25 {
             app.push_event(&serde_json::json!({
                 "t": 1_000_000 + i * 1000,
@@ -3441,7 +3326,6 @@ mod tests {
             }));
         }
 
-        // Default focus starts on Running and Tab cycles Running -> Queue -> Events -> Runs -> Running.
         let panes = [
             (Sec::Running, "Running", "platform:e2e-suite"),
             (Sec::Queue, "Queue", "api:test"),
@@ -3454,7 +3338,6 @@ mod tests {
             for (sec, name, sample_text) in panes {
                 assert_eq!(app.focused, sec);
                 let before = text_at(&app, w, h);
-                // Focused pane carries a visible marker on its title; unfocused panes do not.
                 let focused_line = body_lines(&before)
                     .into_iter()
                     .find(|l| l.contains(&format!("▸ {name}")));
@@ -3471,7 +3354,6 @@ mod tests {
                     );
                 }
 
-                // Zoom shows only the focused pane and its content.
                 press(&mut app, KeyCode::Char('z'));
                 let zoomed = text_at(&app, w, h);
                 for line in zoomed.lines() {
@@ -3505,14 +3387,12 @@ mod tests {
                     );
                 }
                 if sec == Sec::Events {
-                    // Zoomed Events fills the body and shows older events that didn't fit before.
                     assert!(
                         zoomed.contains("ev-task-10"),
                         "{w}x{h}: zoomed Events should show many more rows:\n{zoomed}"
                     );
                 }
 
-                // Pressing `z` again restores the exact pre-zoom screen.
                 press(&mut app, KeyCode::Char('z'));
                 assert_eq!(
                     text_at(&app, w, h),
@@ -3520,13 +3400,11 @@ mod tests {
                     "{w}x{h}: unzooming {name} must restore previous layout"
                 );
 
-                // Move focus to the next pane.
                 press(&mut app, KeyCode::Tab);
             }
             assert_eq!(app.focused, Sec::Running);
         }
 
-        // Shift-Tab moves focus backward.
         press(&mut app, KeyCode::BackTab);
         assert_eq!(app.focused, Sec::Runs);
     }
@@ -3535,14 +3413,12 @@ mod tests {
     fn layout_state_survives_terminal_resize() {
         let mut app = layout_fixture();
 
-        // Events narrow survives 160x40 -> 80x24 -> 160x40.
         press(&mut app, KeyCode::Char('e'));
         let narrow_160 = text_at(&app, 160, 40);
         let narrow_80 = text_at(&app, 80, 24);
         assert!(narrow_80.contains("backstop") && !narrow_80.contains("ahead of api:test"));
         assert_eq!(text_at(&app, 160, 40), narrow_160);
 
-        // Events hidden survives 160x40 -> 80x24 -> 160x40.
         press(&mut app, KeyCode::Char('e'));
         let hidden_80 = text_at(&app, 80, 24);
         assert!(!has_section_heading(&hidden_80, "Events"));
@@ -3554,8 +3430,7 @@ mod tests {
             .unwrap();
         assert!(row.contains("420M") && row.contains("background"));
 
-        // Zoom on Queue survives 160x40 -> 80x24 -> 160x40 and restores Events hidden on unzoom.
-        press(&mut app, KeyCode::Tab); // Running -> Queue (Events is hidden)
+        press(&mut app, KeyCode::Tab);
         assert_eq!(app.focused, Sec::Queue);
         let before_zoom = text_at(&app, 160, 40);
         press(&mut app, KeyCode::Char('z'));
@@ -3575,7 +3450,6 @@ mod tests {
         let mut app = layout_fixture();
         app.version = "0.9.1".into();
 
-        // Title bar fits within 80 and 160 cols, and each layout key visibly updates the frame.
         for (w, h) in [(80, 24), (160, 40)] {
             let base = text_at(&app, w, h);
             let top = base.lines().next().unwrap();
@@ -3598,7 +3472,6 @@ mod tests {
             press(&mut app, KeyCode::Char('z'));
         }
 
-        // Zooming Running restricts task selection to Running; Esc closes detail before unzooming.
         press(&mut app, KeyCode::Char('z'));
         press(&mut app, KeyCode::Down);
         assert_eq!(app.selected, Some(11));
@@ -3617,24 +3490,21 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(!app.zoomed, "second Esc unzooms");
 
-        // Focusing Events, zooming it, then cycling Events to hidden unzooms and moves focus.
         app.focused = Sec::Events;
         press(&mut app, KeyCode::Char('z'));
         assert!(app.zoomed);
-        press(&mut app, KeyCode::Char('e')); // wide -> narrow (still zoomed on Events)
+        press(&mut app, KeyCode::Char('e'));
         assert!(app.zoomed && app.focused == Sec::Events);
-        press(&mut app, KeyCode::Char('e')); // narrow -> hidden
+        press(&mut app, KeyCode::Char('e'));
         assert!(!app.zoomed);
         assert_ne!(app.focused, Sec::Events);
 
-        // `0` restores all panes, resets Events to wide, and clears zoom.
         press(&mut app, KeyCode::Char('z'));
         press(&mut app, KeyCode::Char('0'));
         assert!(!app.zoomed);
         assert_eq!(app.events_mode, EventsMode::Wide);
         assert!(!app.is_hidden(Sec::Events));
 
-        // No panics across every terminal size in any layout mode.
         for mode in [EventsMode::Wide, EventsMode::Narrow, EventsMode::Hidden] {
             app.events_mode = mode;
             app.zoomed = false;
@@ -3656,11 +3526,10 @@ mod tests {
     fn focus_and_zoom_handle_hidden_panes_cleanly() {
         let mut app = layout_fixture();
 
-        // Tab steps over a hidden pane: Queue -> Runs when Events is hidden.
-        press(&mut app, KeyCode::Char('4')); // hide Events
-        press(&mut app, KeyCode::Tab); // Running -> Queue
+        press(&mut app, KeyCode::Char('4'));
+        press(&mut app, KeyCode::Tab);
         assert_eq!(app.focused, Sec::Queue);
-        press(&mut app, KeyCode::Tab); // skips hidden Events -> Runs
+        press(&mut app, KeyCode::Tab);
         assert_eq!(app.focused, Sec::Runs);
         let out = text_at(&app, 120, 30);
         assert!(
@@ -3668,14 +3537,13 @@ mod tests {
             "focus marker should land on Runs after skipping hidden Events:\n{out}"
         );
         assert!(!has_section_heading(&out, "Events"));
-        press(&mut app, KeyCode::BackTab); // skips hidden Events -> Queue
+        press(&mut app, KeyCode::BackTab);
         assert_eq!(app.focused, Sec::Queue);
 
-        // Hiding the currently focused pane via 1-4 moves focus to a visible pane (and unzooms).
         press(&mut app, KeyCode::Char('0'));
-        press(&mut app, KeyCode::BackTab); // Queue -> Running
+        press(&mut app, KeyCode::BackTab);
         assert_eq!(app.focused, Sec::Running);
-        press(&mut app, KeyCode::Char('2')); // hide Running
+        press(&mut app, KeyCode::Char('2'));
         assert_eq!(app.focused, Sec::Queue);
         let after_hide = text_at(&app, 120, 30);
         assert!(!has_section_heading(&after_hide, "Running"));
@@ -3685,9 +3553,9 @@ mod tests {
                 .any(|l| l.contains("▸ Queue")),
             "hiding focused Running must move focus marker to Queue:\n{after_hide}"
         );
-        press(&mut app, KeyCode::Char('z')); // zoom Queue
+        press(&mut app, KeyCode::Char('z'));
         assert!(app.zoomed);
-        press(&mut app, KeyCode::Char('3')); // hide zoomed Queue -> unzoom and focus Events
+        press(&mut app, KeyCode::Char('3'));
         assert!(!app.zoomed);
         assert_eq!(app.focused, Sec::Events);
         let after_hide_zoomed = text_at(&app, 120, 30);
@@ -3695,16 +3563,15 @@ mod tests {
         assert!(has_section_heading(&after_hide_zoomed, "Events"));
         assert!(!has_section_heading(&after_hide_zoomed, "Queue"));
 
-        // Pressing `z` when all four panes are hidden is a no-op; unhiding one focuses it and allows zoom.
-        press(&mut app, KeyCode::Char('1')); // hide Runs
-        press(&mut app, KeyCode::Char('4')); // hide Events (now all 4 hidden)
+        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Char('4'));
         let all_hidden = text_at(&app, 120, 30);
         assert!(all_hidden.contains("all panes hidden"), "{all_hidden}");
         press(&mut app, KeyCode::Char('z'));
         assert!(!app.zoomed);
         assert_eq!(text_at(&app, 120, 30), all_hidden);
 
-        press(&mut app, KeyCode::Char('3')); // unhide Queue
+        press(&mut app, KeyCode::Char('3'));
         assert_eq!(app.focused, Sec::Queue);
         let one_shown = text_at(&app, 120, 30);
         assert!(has_section_heading(&one_shown, "Queue"), "{one_shown}");

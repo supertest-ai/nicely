@@ -1,6 +1,3 @@
-//! End-to-end tests of `nicely top` against a real `nicely serve`: `NICELY_TEST_TOP=WxH` (test-only)
-//! draws one frame as text at that size, without a terminal. The frame is the second snapshot, so
-//! the recent events sent after the first are in it (about a second per frame).
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -13,9 +10,7 @@ mod reap;
 mod scrubbed;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
-/// The fixed machine the server runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
-/// Only a hang guard: nothing here depends on how long anything takes.
 const GUARD: Duration = Duration::from_secs(30);
 
 struct Env {
@@ -26,7 +21,7 @@ struct Env {
 }
 
 impl Env {
-    /// A server with its own socket and runtime dir. Short paths: macOS sockets max out at 104 bytes.
+    // Constraint: a macOS socket path holds at most 104 bytes.
     fn new(tag: &str, serve_args: &[&str]) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("lt-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -51,7 +46,6 @@ impl Env {
             reaper,
         };
         until("the server's socket", || e.dir.join("s").exists());
-        // Runs until the test's dir is gone (the test ended).
         fs::write(
             e.dir.join("hold"),
             "#!/bin/sh\nd=$(dirname \"$0\")\nwhile [ -e \"$d/hold\" ]; do sleep 0.02; done\n",
@@ -69,7 +63,7 @@ impl Env {
         let mut c = scrubbed::command(NICELY);
         c.args(args)
             .env("NICELY", "1")
-            .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+            .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("NICELY_CGROUP", "0")
@@ -80,7 +74,6 @@ impl Env {
         c
     }
 
-    /// A held task labelled `task` in run `run`, asking for `cpus` CPUs.
     fn task(&mut self, run: &str, task: &str, cpus: &str) {
         let hold = self.dir.join("hold").display().to_string();
         let c = self
@@ -99,7 +92,6 @@ impl Env {
         serde_json::from_slice(&out.stdout).unwrap_or_default()
     }
 
-    /// `nicely top` drawn once at `w`x`h`.
     fn top(&self, w: u16, h: u16) -> String {
         let out = self
             .nicely(&["top"])
@@ -160,7 +152,6 @@ fn top_shows_the_live_server() {
     e.task("feat/login", "api:test", "2");
     until("api:test queued", || len(&e.status()["queue"]) == 1);
 
-    // Layout at every size is pinned in src/top.rs; here one size against a live server.
     let s = e.top(80, 24);
     assert!(s.lines().count() <= 24, "{s}");
     for want in ["CPU", "3/4", "0.3/4.0G", "web:e2e", "api:test", "cpu"] {
@@ -180,7 +171,6 @@ fn top_shows_the_live_server() {
         assert!(s.contains(want), "{want:?} missing from\n{s}");
     }
 
-    // Initial layout overrides via NICELY_TEST_TOP work end-to-end against a real server.
     let hidden = e
         .nicely(&["top"])
         .env("NICELY_TEST_TOP", "160x40,events=hidden")
@@ -278,7 +268,6 @@ fn top_once_renders_live_server_and_respects_size() {
     e.task("feat/once", "web:e2e", "2");
     until("web:e2e running", || len(&e.status()["running"]) == 1);
 
-    // Default size (no tty -> 160x40).
     let out = e
         .nicely(&["top", "--once"])
         .stdin(Stdio::null())
@@ -298,7 +287,6 @@ fn top_once_renders_live_server_and_respects_size() {
         "default --once without a tty should use wide 160-col layout:\n{stdout}"
     );
 
-    // Explicit `--once 80x24` and `--once=80x24` respect the requested size.
     for args in [
         &["top", "--once", "80x24"][..],
         &["top", "--once=80x24"][..],

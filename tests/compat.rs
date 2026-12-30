@@ -1,7 +1,5 @@
-//! Task-side syntax compatibility corpus (see CONTRIBUTING.md): with NICELY unset, valid lines
-//! become the command with placeholders expanded. Add lines for new syntax; never edit or delete a
-//! line's flags or command (before stabilisation, an intentional breaking change updates only the
-//! line's expected outcome).
+// Constraint: scripts in the wild use these lines. Add lines for new syntax; never edit or delete
+// a line's flags or command (an intentional breaking change updates only its expected outcome).
 #[path = "support/scrubbed.rs"]
 mod scrubbed;
 use std::fs;
@@ -15,15 +13,12 @@ use std::time::{Duration, Instant};
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 
 enum Expected {
-    /// Succeeds with this trimmed stdout and empty stderr.
     Stdout(&'static str),
-    /// Exits with this code, empty stdout, and a diagnostic on stderr.
     Exit(i32),
 }
 
 use Expected::{Exit, Stdout};
 
-/// The wire protocol the server on `sock` says it speaks, from its identity beside the socket.
 fn proto(sock: &Path) -> u64 {
     let id = fs::read_to_string(format!("{}.identity.json", sock.display())).unwrap();
     serde_json::from_str::<serde_json::Value>(&id).unwrap()["protocol"]
@@ -31,7 +26,6 @@ fn proto(sock: &Path) -> u64 {
         .unwrap()
 }
 
-/// (flags before `--`, the command after it, expected outcome when off).
 const CORPUS: &[(&[&str], &[&str], Expected)] = &[
     (
         &[],
@@ -124,7 +118,6 @@ const CORPUS: &[(&[&str], &[&str], Expected)] = &[
         ],
         Stdout("vitest run --maxWorkers=8 --pool-mem=0"),
     ),
-    // Everything after the first `--` is the command, including another `--`.
     (
         &["--cpus", "2"],
         &["sh", "-c", "echo \"$@\"", "x", "--", "{cpus}"],
@@ -144,7 +137,6 @@ const CORPUS: &[(&[&str], &[&str], Expected)] = &[
             "{workers}",
             "two words",
         ],
-        // Breaking in 0.8.24: repeated value flags exit 64 instead of taking the last value.
         Exit(64),
     ),
     (
@@ -217,7 +209,7 @@ fn every_profile_in_the_corpus_parses_to_the_same_command() {
             .args(*flags)
             .arg("--")
             .args(*cmd)
-            .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+            .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
             .output()
             .unwrap();
@@ -274,7 +266,7 @@ fn off_caps_cpus_and_scales_per_worker_memory() {
                 "{workers}",
                 "{mem}",
             ])
-            .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+            .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_TEST_MACHINE", machine)
             .output()
             .unwrap();
@@ -310,7 +302,6 @@ fn off_resolves_open_ended_cpu_ranges_and_scales_memory() {
             "cpus=6,mem_avail=16000",
             "6 6 2300 6 6 2300",
         ),
-        // Edge case: lower bound exceeds available CPUs; matches 4..4 capped at machine CPUs.
         (
             Some("0"),
             "4..",
@@ -373,10 +364,6 @@ fn off_ignores_an_invalid_test_fixture() {
 
 #[test]
 fn off_nicely_run_runs_the_command_with_no_jobserver_and_reaches_no_server() {
-    // Governing means the server schedules this work. NICELY=0 turns governing off. With no NICELY
-    // and no config file, governing is off too. An outer jobserver's variables don't reach the
-    // command either. `nicely run` becomes the command. The PIDs therefore match. A stale
-    // NICELY_PARENT is dropped silently while governing is off.
     for (nicely, stale_parent) in [(Some("0"), false), (None, false), (Some("0"), true)] {
         let mut c = scrubbed::command(NICELY);
         c.args([
@@ -388,7 +375,7 @@ fn off_nicely_run_runs_the_command_with_no_jobserver_and_reaches_no_server() {
             "-c",
             "echo $$ ${MAKEFLAGS-none} ${CARGO_MAKEFLAGS-none} ${MFLAGS-none} ${NICELY_GRANTED-none}",
         ])
-        .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+        .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("NICELY_SOCK", "/nonexistent/s")
         .env("MAKEFLAGS", "-j2 --jobserver-auth=3,4")
         .env("CARGO_MAKEFLAGS", "-j2 --jobserver-auth=3,4")
@@ -424,7 +411,7 @@ fn off_nicely_run_runs_the_command_with_no_jobserver_and_reaches_no_server() {
 fn off_the_wrapper_becomes_the_command_same_pid() {
     let child = scrubbed::command(NICELY)
         .args(["--cpus", "2", "--", "sh", "-c", "echo $$"])
-        .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+        .env("XDG_CONFIG_HOME", "/nonexistent")
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -444,11 +431,10 @@ fn off_signals_reach_the_command_and_its_exit_code_comes_back() {
             "-c",
             "trap 'exit 42' TERM; echo ready; while :; do sleep 0.05; done",
         ])
-        .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+        .env("XDG_CONFIG_HOME", "/nonexistent")
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    // Wait for the trap to be set (a condition, not a sleep), then signal the pid we spawned.
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut line)
@@ -458,8 +444,7 @@ fn off_signals_reach_the_command_and_its_exit_code_comes_back() {
     assert_eq!(child.wait().unwrap().code(), Some(42));
 }
 
-/// Exit 64 is what scripts rely on: a bad line, a removed command or flag, or a bad value never
-/// runs anything, prints nothing on stdout, and says why on stderr.
+// Constraint: scripts in the wild rely on exit 64 for a bad invocation.
 #[test]
 fn invalid_invocations_have_the_legacy_usage_exit_status() {
     let home = tempfile::tempdir().unwrap();
@@ -470,7 +455,6 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
         c.id().to_string()
     };
     let usage = "usage: nicely";
-    // (argv, what stderr starts with or names)
     let rows: &[(&[&str], &str)] = &[
         (&["--cpus", "4", "echo"], usage),
         (&["--cpus", "2", "--"], usage),
@@ -494,10 +478,8 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
             ],
             usage,
         ),
-        // The status endpoint is loopback only.
         (&["serve", "--status-http", "0.0.0.0:9448"], "loopback"),
         (&["serve", "--status-http", "192.0.2.1:9448"], "loopback"),
-        // Removed commands and flags: a script still using one gets usage, not a run or silence.
         (&["sample", "1"], usage),
         (&["cpu", &dead], usage),
         (&["agent", "install", "codex"], usage),
@@ -557,7 +539,6 @@ fn invalid_open_ended_cpu_ranges_exit_with_usage() {
 
 #[test]
 fn repeated_sizing_flags_exit_64_and_name_both_values() {
-    // (argv before the flags, flag, first value, second value)
     let cases: &[(&[&str], &str, &str, &str)] = &[
         (&[], "--cpus", "2", "4"),
         (&[], "--cpus", "1..4", "2..8"),
@@ -576,7 +557,6 @@ fn repeated_sizing_flags_exit_64_and_name_both_values() {
     for &(pre, flag, first, second) in cases {
         let flag_row = format!("{pre:?} {flag}");
         let flag_row = flag_row.as_str();
-        // Space-separated form: `--flag first --flag second`
         let out = scrubbed::command(NICELY)
             .args(pre)
             .args([flag, first, flag, second, "--", "echo", "should-not-run"])
@@ -599,7 +579,6 @@ fn repeated_sizing_flags_exit_64_and_name_both_values() {
             "{flag_row}: stderr must name flag and both values, got: {stderr:?}"
         );
 
-        // `=` form mixed with space-separated: `--flag=first --flag second`
         let eq = format!("{flag}={first}");
         let out_eq = scrubbed::command(NICELY)
             .args(pre)
@@ -627,7 +606,6 @@ fn repeated_sizing_flags_exit_64_and_name_both_values() {
         );
     }
 
-    // `nicely run` also rejects repeated `--class` naming both values.
     let run_out = scrubbed::command(NICELY)
         .args([
             "run",
@@ -653,7 +631,6 @@ fn repeated_sizing_flags_exit_64_and_name_both_values() {
         "nicely run repeated --class stderr: {run_stderr:?}"
     );
 
-    // Boolean flags stay idempotent, and repeated flags after `--` belong to CMD.
     let ok = scrubbed::command(NICELY)
         .args([
             "--cpus",
@@ -699,8 +676,6 @@ fn compat_new_client_against_old_server_without_daemon_anon_fields() {
     std::fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("s");
 
-    // Pre-change (0.9.4) Snapshot JSON: has legacy daemon_current_mb/daemon_peak_mb/daemon_shared
-    // on TaskView and omits all new daemon_anon_* fields everywhere.
     let old_snapshot_val: serde_json::Value = serde_json::from_str(
         r#"{
             "snapshot": {
@@ -775,9 +750,8 @@ fn compat_new_client_against_old_server_without_daemon_anon_fields() {
         while !stop_srv.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    // On macOS/BSD, accepted sockets inherit O_NONBLOCK from the non-blocking
-                    // listener; restore blocking mode so read_line waits for DONE instead of
-                    // returning WouldBlock immediately after GRANT.
+                    // Constraint: on macOS and BSD an accepted socket inherits O_NONBLOCK from
+                    // the listener.
                     stream.set_nonblocking(false).unwrap();
                     let snap_line = snap_srv.clone();
                     std::thread::spawn(move || {
@@ -789,7 +763,6 @@ fn compat_new_client_against_old_server_without_daemon_anon_fields() {
                             return;
                         }
                         if first.trim() == "WATCH" {
-                            // Send two snapshots so `nicely top --once` completes immediately.
                             let _ = writeln!(stream, "{snap_line}");
                             let _ = writeln!(stream, "{snap_line}");
                             let _ = stream.flush();
@@ -800,8 +773,6 @@ fn compat_new_client_against_old_server_without_daemon_anon_fields() {
                             let mut sent_daemon = false;
                             while reader.read_line(&mut line).unwrap_or(0) > 0 {
                                 if line.trim() == "DONE" && !sent_daemon {
-                                    // Match real server timing: send DAEMON immediately on DONE
-                                    // (old server omits `danon=`).
                                     let _ = writeln!(stream, "DAEMON dmb=350 dsh=1");
                                     let _ = stream.flush();
                                     sent_daemon = true;
@@ -819,7 +790,6 @@ fn compat_new_client_against_old_server_without_daemon_anon_fields() {
         }
     });
 
-    // 1. New `nicely status --json` against old server omits daemon_anon_* (never 0) and preserves legacy fields.
     let status = scrubbed::command(NICELY)
         .args(["status", "--json"])
         .env("NICELY", "1")
@@ -840,7 +810,6 @@ fn compat_new_client_against_old_server_without_daemon_anon_fields() {
     assert_eq!(snap["running"][0]["daemon_peak_mb"], 350);
     assert!(snap["running"][0].get("daemon_anon_peak_mb").is_none());
 
-    // 2. New `nicely top --once` against old server renders legacy +d... figures cleanly.
     let top = scrubbed::command(NICELY)
         .args(["top", "--once", "140x30"])
         .env("NICELY", "1")
@@ -865,7 +834,6 @@ fn compat_new_client_against_old_server_without_daemon_anon_fields() {
         "top output missing legacy daemon figures:\n{top_out}"
     );
 
-    // 3. New wrapper with --unmeasured against old server parses `DAEMON dmb=350 dsh=1` (no `danon=`).
     let run = scrubbed::command(NICELY)
         .args([
             "--cpus",
@@ -928,10 +896,6 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
     std::fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("s");
 
-    // Start the REAL new server (without NICELY_TEST_MACHINE on Linux, or with a real config)
-    // using an isolated socket, state dir, and config dir. It binds the HTTP port itself: a port
-    // picked here and released could be taken before the server binds it, and the server would
-    // then serve without HTTP while the test talked to whatever took the port.
     let mut server = scrubbed::command(NICELY)
         .args([
             "serve",
@@ -951,8 +915,7 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
         .spawn()
         .unwrap();
 
-    // The server announces its listeners once both accept connections. The thread keeps
-    // draining stderr so the server never blocks on a full pipe.
+    // Constraint: a server whose stderr pipe fills blocks, so the thread keeps draining it.
     let (tx, rx) = std::sync::mpsc::channel();
     let stderr = BufReader::new(server.stderr.take().unwrap());
     std::thread::spawn(move || {
@@ -973,8 +936,6 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
         }
     };
 
-    // 1. Old client sending a minimal legacy WANT (no task_id=, no unmeasured=, no cmem=) gets GRANT.
-    // It says the server's protocol: a client of another one hands off to the server's binary.
     {
         let mut s = UnixStream::connect(&sock).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -998,14 +959,14 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
         let _ = s.read_to_end(&mut eof);
     }
 
-    // 2. Old WATCH client deserializing only pre-change Snapshot fields succeeds cleanly.
     #[derive(serde::Deserialize)]
     struct OldWatchLine {
         snapshot: OldSnapshot,
     }
     #[derive(serde::Deserialize)]
     struct OldSnapshot {
-        #[allow(dead_code)] // an old client decodes it, so it must still parse as a number
+        // Constraint: older clients decode `schema`, so it must stay a number.
+        #[allow(dead_code)]
         schema: u32,
         sched: String,
         cpus_nominal: usize,
@@ -1035,7 +996,6 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
         assert!(parsed.snapshot.running.is_empty());
     }
 
-    // 3. Old /v1/status client deserializing only pre-change HttpStatus fields succeeds cleanly.
     #[derive(serde::Deserialize)]
     struct OldHttpStatus {
         schema_version: u32,
@@ -1087,7 +1047,6 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
         .spawn()
         .unwrap();
 
-    // Startup under load has no fixed bound, so wait for the socket to accept or the server to die.
     while UnixStream::connect(&sock).is_err() {
         assert!(
             server.try_wait().unwrap().is_none(),
@@ -1097,7 +1056,6 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
         sleep(Duration::from_millis(20));
     }
 
-    // 1. Send the exact additive `STOPPED SIGTTOU` wire line before `EXIT` without bumping proto.
     {
         let mut s = UnixStream::connect(&sock).unwrap();
         writeln!(
@@ -1117,7 +1075,6 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
         writeln!(s, "EXIT 150 5").unwrap();
     }
 
-    // 2. Also send an unknown STOPPED token to prove unrecognized values stay ignored cleanly.
     {
         let mut s = UnixStream::connect(&sock).unwrap();
         writeln!(
@@ -1135,7 +1092,6 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
         writeln!(s, "EXIT 0 5").unwrap();
     }
 
-    // Wait for both tasks to be recorded and grants released.
     let mut stopped_ev = None;
     let mut unknown_ev = None;
     let state = dir.join("nicely");
@@ -1167,7 +1123,6 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
         sleep(Duration::from_millis(20));
     }
 
-    // Verify server is still healthy and holds 0 running tasks.
     let mut status_conn = UnixStream::connect(&sock).unwrap();
     writeln!(status_conn, "STATUS").unwrap();
     let mut status_line = String::new();
@@ -1241,8 +1196,6 @@ fn old_servers_0_9_3_and_0_8_21_ignore_stopped_wire_line() {
     }
 }
 
-/// Queues a fresh task, then one re-asking with an `arrived_ms=` from before the server started,
-/// and reports which of the two the server grants first once the pool frees.
 fn first_granted_after_a_requeue(server_bin: &Path, tag: &str) -> &'static str {
     let dir = PathBuf::from("/tmp").join(format!("ncompat-arr-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

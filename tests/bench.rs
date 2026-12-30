@@ -1,4 +1,3 @@
-//! End-to-end tests of `nicely bench` against a real `nicely serve`.
 #[path = "support/scrubbed.rs"]
 mod scrubbed;
 use std::fs;
@@ -8,7 +7,6 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
-/// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
 
 struct Env {
@@ -128,7 +126,6 @@ fn bench_runs_both_widths_waits_for_events_and_outputs_json_verdict() {
         assert!(runs[0]["duration_ms"].as_u64().unwrap_or(0) > 0);
         assert!(runs[0].get("throttled_usec").is_some());
         assert!(runs[0].get("throttled_ratio").is_some());
-        // Validity depends on this host's real load while the test ran, so check the rule itself.
         let quiet = runs.iter().all(|r| {
             r["samples"].as_u64().unwrap_or(0) > 0
                 && r["mem_pressure"] == false
@@ -150,8 +147,6 @@ fn bench_runs_both_widths_waits_for_events_and_outputs_json_verdict() {
     assert_eq!(v["knee"]["eff_threshold"], 0.5);
     assert!(v["knee"].get("censored_at").is_some());
     assert!(v["knee"]["remeasure"].is_boolean());
-    // `sleep 0.2` ends before the 200 ms memory sampler can be trusted, so its peaks aren't
-    // evidence and nothing is proposed for memory (unless load stretched every run past 400 ms).
     let all_short = widths
         .iter()
         .flat_map(|w| w["runs"].as_array().unwrap())
