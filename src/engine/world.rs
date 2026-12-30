@@ -1047,7 +1047,7 @@ impl WorldState {
                 cgroup,
                 refused,
             } => {
-                let unset_kill_cgroup = match owner {
+                let empty_slot = match owner {
                     Some(OwnerId::Task(task)) => self
                         .tasks
                         .get_mut(&task)
@@ -1061,9 +1061,9 @@ impl WorldState {
                     None => None,
                 }
                 .filter(|dir| dir.is_none());
-                let reply = match (unset_kill_cgroup, cgroup, refused) {
-                    (Some(kill_cgroup), Some(dir), _) => {
-                        *kill_cgroup = Some(dir);
+                let reply = match (empty_slot, cgroup, refused) {
+                    (Some(slot), Some(dir), _) => {
+                        *slot = Some(dir);
                         Ok(())
                     }
                     (_, Some(_), _) => {

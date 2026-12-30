@@ -46,8 +46,8 @@ impl RunSlice {
 
     pub(crate) fn command(&self, cmd: &[String]) -> Command {
         let unit = format!("nicely-{}", std::process::id());
-        let placement = vec![format!("--slice={}", self.name)];
-        let argv = scope_launcher(&unit, placement, self.gate.as_ref());
+        let scope_options = vec![format!("--slice={}", self.name)];
+        let argv = scope_launcher(&unit, scope_options, self.gate.as_ref());
         let mut c = Command::new(&argv[0]);
         c.args(&argv[1..])
             .args(cmd)

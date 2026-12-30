@@ -629,18 +629,18 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         )
     };
     if scoped {
-        let mut placement = vec![];
+        let mut scope_options = vec![];
         if sliced {
-            placement.push(format!("--slice={slice}"));
+            scope_options.push(format!("--slice={slice}"));
         } else if cpu_limit {
-            placement.extend(["-p".to_string(), format!("CPUQuota={}%", grant.cpus * 100)]);
+            scope_options.extend(["-p".to_string(), format!("CPUQuota={}%", grant.cpus * 100)]);
         }
         if cap > 0 && !sliced {
             for p in [format!("MemoryMax={cap}M"), "MemorySwapMax=0".into()] {
-                placement.extend(["-p".to_string(), p]);
+                scope_options.extend(["-p".to_string(), p]);
             }
         }
-        argv.splice(0..0, scope_launcher(&unit, placement, gate.as_ref()));
+        argv.splice(0..0, scope_launcher(&unit, scope_options, gate.as_ref()));
     }
     let mut c = Command::new(&argv[0]);
     if let Some(gate) = &gate {
@@ -1817,11 +1817,15 @@ fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
     on_path("busctl") && start() && wait_for_start_job()
 }
 
-fn scope_launcher(unit: &str, placement: Vec<String>, gate: Option<&slice::Gate>) -> Vec<String> {
+fn scope_launcher(
+    unit: &str,
+    scope_options: Vec<String>,
+    gate: Option<&slice::Gate>,
+) -> Vec<String> {
     let mut argv: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "--unit", unit]
         .map(String::from)
         .into();
-    argv.extend(placement);
+    argv.extend(scope_options);
     argv.push("--".into());
     argv.extend(gate.iter().flat_map(|gate| gate.launcher()));
     // Constraint: Chromium moves itself into a scope of its own over the session bus, leaving its
