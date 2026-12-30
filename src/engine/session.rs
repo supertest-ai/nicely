@@ -195,7 +195,7 @@ pub enum DomainFact {
     },
     KillHandle {
         conn: ConnId,
-        task: Option<TaskId>,
+        owner: Option<OwnerId>,
         slice: String,
         cgroup: Option<String>,
         refused: Option<String>,
@@ -387,8 +387,9 @@ pub fn project_wire(
                     refused,
                 } => out.push(DomainFact::KillHandle {
                     conn: *conn,
-                    task: match entry.role {
-                        ConnRole::Task(task) => Some(task),
+                    owner: match entry.role {
+                        ConnRole::Task(task) => Some(OwnerId::Task(task)),
+                        ConnRole::Lease(lease) => Some(OwnerId::Lease(lease)),
                         _ => None,
                     },
                     slice: slice.clone(),

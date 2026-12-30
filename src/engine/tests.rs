@@ -10313,6 +10313,65 @@ fn closing_a_task_with_a_kill_handle_kills_its_slice_and_holds_capacity_until_it
 }
 
 #[test]
+fn closing_a_lease_with_a_kill_handle_kills_its_slice_and_holds_capacity_until_it_is_empty() {
+    for done_first in [true, false] {
+        let mut cfg = EngineConfig::new(2, 8_000);
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0;
+        let peer = |pid| ProcKey { pid, start_time: 7 };
+        let frame = |conn, frame| WireKind::Frame { conn, frame };
+        let holder = req_frame_mem(2, peer(1001), 6_000, 500);
+        let effects = request(&mut s, &mut seq, ConnId(1), Some(peer(1001)), holder);
+        assert!(lease_granted(
+            &drive_fifo_effects(&mut s, &mut seq, effects),
+            ConnId(1)
+        ));
+        let handle = kill_handle(&mut s, &mut seq, ConnId(1), Some(SLICE_DIR));
+        assert_eq!(kill_handle_reply(&handle, ConnId(1)), Some(true));
+        let pgid = ClientFrame::Pgid {
+            pgid: 1005,
+            leader_start_time: Some(9),
+        };
+        send(&mut s, &mut seq, frame(ConnId(1), pgid));
+        let waiting = want_frame_mem(1, 1, PriorityClass::Gate, 4_000);
+        let queued = request(&mut s, &mut seq, ConnId(2), Some(peer(1002)), waiting);
+        assert!(!task_granted(&queued, ConnId(2)));
+
+        let closing = if done_first {
+            frame(ConnId(1), ClientFrame::Done)
+        } else {
+            WireKind::ConnClosed { conn: ConnId(1) }
+        };
+        let mut closed = send(&mut s, &mut seq, closing);
+        let kills = slice_kills(&closed);
+        assert_eq!(kills.len(), 1, "done_first={done_first}: {closed:?}");
+        let (op, target, conn) = kills[0];
+        assert_eq!(conn, ConnId(1));
+        closed.retain(|e| !matches!(e, Effect::KillSlice { .. }));
+        assert!(
+            !closed.iter().any(|e| matches!(e, Effect::Kill { .. })),
+            "done_first={done_first}: {closed:?}"
+        );
+        let mut held = drive_fifo_effects(&mut s, &mut seq, closed);
+        held.extend(send(&mut s, &mut seq, WireKind::Tick));
+        assert!(!task_granted(&held, ConnId(2)), "held while populated");
+
+        let killed = WireKind::KillDone {
+            op,
+            target,
+            killed: true,
+        };
+        let empty = send(&mut s, &mut seq, killed);
+        assert!(
+            task_granted(&empty, ConnId(2)),
+            "done_first={done_first}: the charge goes once the slice is empty: {empty:?}"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
 fn a_task_without_a_kill_handle_closes_as_before() {
     let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
     let mut seq = 0;

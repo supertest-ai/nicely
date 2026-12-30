@@ -1,10 +1,12 @@
 mod docker;
 mod handoff;
+mod run_slice;
 mod share;
 mod slice;
 mod watch;
 use handoff::{HandOffOutcome, hand_off};
 pub use handoff::{exec_server_binary, other_server, route_run, server_to_hand_to};
+pub(crate) use run_slice::RunSlice;
 pub(crate) use slice::{GATE_ARG, launch as launch_gate, reap_task_slice, sweep_stale_slices};
 
 use crate::pool::{self, Grant, Want};
@@ -627,27 +629,18 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         )
     };
     if scoped {
-        let mut pre: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "--unit", &unit]
-            .map(String::from)
-            .into();
+        let mut placement = vec![];
         if sliced {
-            pre.push(format!("--slice={slice}"));
+            placement.push(format!("--slice={slice}"));
         } else if cpu_limit {
-            pre.extend(["-p".to_string(), format!("CPUQuota={}%", grant.cpus * 100)]);
+            placement.extend(["-p".to_string(), format!("CPUQuota={}%", grant.cpus * 100)]);
         }
         if cap > 0 && !sliced {
             for p in [format!("MemoryMax={cap}M"), "MemorySwapMax=0".into()] {
-                pre.extend(["-p".to_string(), p]);
+                placement.extend(["-p".to_string(), p]);
             }
         }
-        pre.push("--".into());
-        if let Some(gate) = &gate {
-            pre.extend(gate.launcher());
-        }
-        // Constraint: Chromium moves itself into a scope of its own over the session bus, escaping the
-        // limits. systemd-run itself needs the bus, so only CMD loses it.
-        pre.extend(["env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent"].map(String::from));
-        argv.splice(0..0, pre);
+        argv.splice(0..0, scope_launcher(&unit, placement, gate.as_ref()));
     }
     let mut c = Command::new(&argv[0]);
     if let Some(gate) = &gate {
@@ -784,10 +777,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             v.lines()
                 .any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n != "0"))
         });
-        // Constraint: `systemctl stop` alone waits out each unit's 90 s stop timeout for a container
-        // whose PID 1 ignores SIGTERM. cgroup.kill needs Linux 5.14+.
-        let _ = std::fs::write(format!("{cg}/cgroup.kill"), "1");
-        stop_slice(&slice);
+        kill_and_stop_slice(&slice, Path::new(&cg));
         (oom, detected, leftovers.0)
     } else {
         (false, false, false)
@@ -1827,6 +1817,26 @@ fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
     on_path("busctl") && start() && wait_for_start_job()
 }
 
+fn scope_launcher(unit: &str, placement: Vec<String>, gate: Option<&slice::Gate>) -> Vec<String> {
+    let mut argv: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "--unit", unit]
+        .map(String::from)
+        .into();
+    argv.extend(placement);
+    argv.push("--".into());
+    argv.extend(gate.iter().flat_map(|gate| gate.launcher()));
+    // Constraint: Chromium moves itself into a scope of its own over the session bus, leaving its
+    // task's cgroup. systemd-run itself needs the bus, so only CMD loses it.
+    argv.extend(["env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent"].map(String::from));
+    argv
+}
+
+// Constraint: `systemctl stop` alone waits out each unit's 90 s stop timeout for a container
+// whose PID 1 ignores SIGTERM. cgroup.kill needs Linux 5.14+.
+fn kill_and_stop_slice(name: &str, cgroup: &Path) {
+    let _ = std::fs::write(cgroup.join("cgroup.kill"), "1");
+    stop_slice(name);
+}
+
 pub(super) fn stop_slice(name: &str) -> bool {
     systemctl()
         .args(["stop", name])
@@ -2163,19 +2173,11 @@ impl Up {
     }
 
     fn register_kill_handle(&self, slice: &str, unit_pid: i32) -> slice::Registration {
-        use std::os::unix::fs::OpenOptionsExt;
-        let Ok(kill) = OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(Path::new(&slice_cgroup(unit_pid)).join("cgroup.kill"))
-        else {
-            return slice::Registration::Refused;
-        };
         let guard = self.stream.lock().unwrap();
         let Some(s) = guard.as_ref() else {
             return slice::Registration::Lost;
         };
-        let got = slice::register(s, slice, std::os::fd::AsFd::as_fd(&kill));
+        let got = slice::register_slice(s, slice, Path::new(&slice_cgroup(unit_pid)));
         if got == slice::Registration::Refused {
             eprintln!(
                 "nicely: warning: the server refused {slice}'s kill handle, so it can't stop work \

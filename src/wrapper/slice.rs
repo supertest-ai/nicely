@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::sync::{Condvar, Mutex};
 
-fn lock_path(slice: &str) -> PathBuf {
+pub(super) fn lock_path(slice: &str) -> PathBuf {
     lock_dir().join(format!("{slice}.lock"))
 }
 
@@ -29,25 +29,34 @@ pub(super) struct SliceLock {
 }
 
 impl SliceLock {
-    pub(super) fn take(path: &Path) -> io::Result<SliceLock> {
+    fn open_or_create(path: &Path) -> io::Result<File> {
         if let Some(dir) = path.parent() {
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)?;
         }
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+    }
+
+    pub(super) fn take(path: &Path) -> io::Result<SliceLock> {
         loop {
-            let file = File::options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(path)?;
+            let file = Self::open_or_create(path)?;
             if let Some(lock) = Self::lock_if_current(file, path)? {
                 return Ok(lock);
             }
         }
+    }
+
+    pub(super) fn take_if_free(path: &Path) -> io::Result<Option<SliceLock>> {
+        Self::open_or_create(path)?;
+        Self::try_take(path)
     }
 
     pub(super) fn try_take(path: &Path) -> io::Result<Option<SliceLock>> {
@@ -138,6 +147,17 @@ pub(super) enum Registration {
     Kept,
     Refused,
     Lost,
+}
+
+pub(super) fn register_slice(server: &UnixStream, slice: &str, cgroup: &Path) -> Registration {
+    match OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(cgroup.join("cgroup.kill"))
+    {
+        Ok(kill) => register(server, slice, kill.as_fd()),
+        Err(_) => Registration::Refused,
+    }
 }
 
 pub(super) fn register(server: &UnixStream, slice: &str, kill: BorrowedFd) -> Registration {

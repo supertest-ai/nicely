@@ -1042,22 +1042,33 @@ impl WorldState {
             }
             DomainFact::KillHandle {
                 conn,
-                task,
+                owner,
                 slice,
                 cgroup,
                 refused,
             } => {
-                let t = task.and_then(|task| self.tasks.get_mut(&task)).filter(|t| {
-                    t.conn == conn && t.grant.is_some() && !t.done && t.kill_cgroup.is_none()
-                });
-                let reply = match (t, cgroup, refused) {
-                    (Some(t), Some(dir), _) => {
-                        t.kill_cgroup = Some(dir);
+                let unset_kill_cgroup = match owner {
+                    Some(OwnerId::Task(task)) => self
+                        .tasks
+                        .get_mut(&task)
+                        .filter(|t| t.conn == conn && t.grant.is_some() && !t.done)
+                        .map(|t| &mut t.kill_cgroup),
+                    Some(OwnerId::Lease(lease)) => self
+                        .leases
+                        .get_mut(&lease)
+                        .filter(|l| l.conn == conn && l.grant_sent && !l.is_closing())
+                        .map(|l| &mut l.kill_cgroup),
+                    None => None,
+                }
+                .filter(|dir| dir.is_none());
+                let reply = match (unset_kill_cgroup, cgroup, refused) {
+                    (Some(kill_cgroup), Some(dir), _) => {
+                        *kill_cgroup = Some(dir);
                         Ok(())
                     }
                     (_, Some(_), _) => {
                         delta.dropped_kill_handles.push(conn);
-                        Err(format!("{slice}: not a running task's first"))
+                        Err(format!("{slice}: not a running task's or lease's first"))
                     }
                     (_, None, why) => Err(format!(
                         "{slice}: {}",
@@ -1198,42 +1209,14 @@ impl WorldState {
                 pgid,
                 leader_start_time,
             } => {
-                let mut should_kill = None;
-                if let Some(l) = self.leases.get_mut(&lease) {
-                    l.pgid = Some(pgid);
-                    l.leader_start_time = leader_start_time;
-                    if l.cancelled {
-                        let leader = leader_start_time.map(|st| ProcKey {
-                            pid: pgid,
-                            start_time: st,
-                        });
-                        should_kill = Some((pgid, leader));
-                    }
-                } else {
+                let Some(l) = self.leases.get_mut(&lease) else {
                     self.dropped_results += 1;
-                }
-                if let Some((pgid, leader)) = should_kill {
-                    let op = self.alloc_op();
-                    self.pending_ops.insert(
-                        op,
-                        PendingOp::Kill {
-                            target: OwnerId::Lease(lease),
-                            pgid,
-                            charge_mc: 0,
-                            mem_mb: 0,
-                            releasable_mem_mb: 0,
-                            container_mem_mb: 0,
-                            run_alone: false,
-                        },
-                    );
-                    if let Some(l) = self.leases.get_mut(&lease)
-                        && let LeasePhase::Closing(ref mut cs) = l.phase
-                    {
-                        cs.awaiting_kill = Some(op);
-                    }
-                    delta
-                        .immediate_kills
-                        .push((op, OwnerId::Lease(lease), pgid, leader));
+                    return;
+                };
+                l.pgid = Some(pgid);
+                l.leader_start_time = leader_start_time;
+                if l.cancelled {
+                    self.kill_closing_lease(lease, delta);
                 }
             }
             DomainFact::LeaseDone { lease } => {

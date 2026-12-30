@@ -1172,6 +1172,48 @@ fn find_non_tmpfs_dir(preferred: &std::path::Path) -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn nicely_run_leaves_its_callers_cgroup_and_its_detached_work_dies_with_the_wrapper() {
+    if !linux_has_user_slice_memory_stat() {
+        // Constraint: libtest captures eprintln!, not a direct write to stderr.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED nicely_run_leaves_its_callers_cgroup_and_its_detached_work_dies_with_the_wrapper: \
+             systemd user slices unavailable"
+        );
+        return;
+    }
+    let e = Env::new("runslice", &["--pool", "2"]);
+    let mut wrapper = e
+        .nicely(&["run", "-n", "1", "--", "sh", "-c"])
+        .arg(
+            "setsid sh -c 'cat /proc/self/cgroup > cgroup; echo $$ > pid.part; mv pid.part pid; \
+             exec sleep 300' & wait",
+        )
+        .env("NICELY_CGROUP", "1")
+        .spawn()
+        .unwrap();
+    until(20, "the detached child starts", || {
+        e.dir.join("pid").exists()
+    });
+    let cgroup = fs::read_to_string(e.dir.join("cgroup")).unwrap();
+    let detached: i32 = fs::read_to_string(e.dir.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    wrapper.kill().unwrap();
+    wrapper.wait().unwrap();
+    until(20, "the detached child dies with its wrapper", || unsafe {
+        libc::kill(detached, 0) != 0
+    });
+    assert!(
+        cgroup.contains(&format!("/nicely_{}.slice/", wrapper.id())),
+        "{cgroup}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excluding_page_cache() {
     if !linux_has_user_slice_memory_stat() {
         // Constraint: libtest captures eprintln!, not a direct write to stderr.
