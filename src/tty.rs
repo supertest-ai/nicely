@@ -22,7 +22,9 @@ pub(crate) unsafe fn tcsetpgrp_masked(tty_fd: i32, pgrp: libc::pid_t) -> bool {
 // Constraint: tcgetpgrp answers only for the caller's controlling terminal (ENOTTY for pipes, files
 // and other ttys), and /dev/tty's st_rdev does not match the PTY slave, so compare process groups,
 // never device numbers.
-fn std_fds_are_controlling_tty(caller_pgrp: libc::pid_t) -> bool {
+// Constraint: the other stages of a pipeline share caller_pgrp and need the terminal too, so one
+// piped or redirected descriptor must be enough to make this false.
+fn all_std_fds_are_ctty_foreground(caller_pgrp: libc::pid_t) -> bool {
     [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO]
         .into_iter()
         .all(|fd| unsafe { libc::isatty(fd) == 1 && libc::tcgetpgrp(fd) == caller_pgrp })
@@ -59,7 +61,7 @@ fn classify_tty() -> TtyDisposition {
         .open("/dev/tty")
         .ok();
     if caller_pgrp == pid
-        && std_fds_are_controlling_tty(caller_pgrp)
+        && all_std_fds_are_ctty_foreground(caller_pgrp)
         && tty
             .as_ref()
             .is_some_and(|f| unsafe { libc::tcgetpgrp(f.as_raw_fd()) == caller_pgrp })
