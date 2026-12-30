@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -54,7 +54,7 @@ impl SliceLock {
         }
     }
 
-    pub(super) fn take_if_free(path: &Path) -> io::Result<Option<SliceLock>> {
+    pub(super) fn create_and_try_take(path: &Path) -> io::Result<Option<SliceLock>> {
         Self::open_or_create(path)?;
         Self::try_take(path)
     }
@@ -149,15 +149,11 @@ pub(super) enum Registration {
     Lost,
 }
 
-pub(super) fn register_slice(server: &UnixStream, slice: &str, cgroup: &Path) -> Registration {
-    match OpenOptions::new()
+pub(super) fn open_kill_file(cgroup: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_CLOEXEC)
         .open(cgroup.join("cgroup.kill"))
-    {
-        Ok(kill) => register(server, slice, kill.as_fd()),
-        Err(_) => Registration::Refused,
-    }
 }
 
 pub(super) fn register(server: &UnixStream, slice: &str, kill: BorrowedFd) -> Registration {
@@ -291,6 +287,11 @@ fn parse_slice_pid(name: &str) -> Option<i32> {
         .parse::<i32>()
         .ok()
         .filter(|&pid| pid > 0)
+}
+
+pub(super) fn inside_a_task_slice() -> bool {
+    std::fs::read_to_string("/proc/self/cgroup")
+        .is_ok_and(|path| path.split('/').any(|dir| parse_slice_pid(dir).is_some()))
 }
 
 pub(crate) fn sweep_stale_slices() {

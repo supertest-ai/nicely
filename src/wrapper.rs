@@ -2173,11 +2173,14 @@ impl Up {
     }
 
     fn register_kill_handle(&self, slice: &str, unit_pid: i32) -> slice::Registration {
+        let Ok(kill) = slice::open_kill_file(Path::new(&slice_cgroup(unit_pid))) else {
+            return slice::Registration::Refused;
+        };
         let guard = self.stream.lock().unwrap();
         let Some(s) = guard.as_ref() else {
             return slice::Registration::Lost;
         };
-        let got = slice::register_slice(s, slice, Path::new(&slice_cgroup(unit_pid)));
+        let got = slice::register(s, slice, std::os::fd::AsFd::as_fd(&kill));
         if got == slice::Registration::Refused {
             eprintln!(
                 "nicely: warning: the server refused {slice}'s kill handle, so it can't stop work \

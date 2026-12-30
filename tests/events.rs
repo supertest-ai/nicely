@@ -70,7 +70,11 @@ impl Env {
     }
 
     fn nicely(&self, args: &[&str]) -> Command {
-        let mut c = scrubbed::command(NICELY);
+        self.command(NICELY, args)
+    }
+
+    fn command(&self, program: &str, args: &[&str]) -> Command {
+        let mut c = scrubbed::command(program);
         c.args(args)
             .env("NICELY", "1")
             .env("XDG_CONFIG_HOME", "/nonexistent")
@@ -1171,6 +1175,11 @@ fn find_non_tmpfs_dir(preferred: &std::path::Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
+fn user_bus() -> String {
+    format!("unix:path=/run/user/{}/bus", unsafe { libc::getuid() })
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn nicely_run_leaves_its_callers_cgroup_and_its_detached_work_dies_with_the_wrapper() {
     if !linux_has_user_slice_memory_stat() {
@@ -1183,8 +1192,12 @@ fn nicely_run_leaves_its_callers_cgroup_and_its_detached_work_dies_with_the_wrap
         return;
     }
     let e = Env::new("runslice", &["--pool", "2"]);
+    // Constraint: this suite may itself run in a nicely task, whose slice `nicely run` stays in.
+    let own_scope = ["--user", "--scope", "-q", "--", NICELY];
     let mut wrapper = e
-        .nicely(&["run", "-n", "1", "--", "sh", "-c"])
+        .command("systemd-run", &own_scope)
+        .env("DBUS_SESSION_BUS_ADDRESS", user_bus())
+        .args(["run", "-n", "1", "--", "sh", "-c"])
         .arg(
             "setsid sh -c 'cat /proc/self/cgroup > cgroup; echo $$ > pid.part; mv pid.part pid; \
              exec sleep 300' & wait",
@@ -1210,6 +1223,36 @@ fn nicely_run_leaves_its_callers_cgroup_and_its_detached_work_dies_with_the_wrap
         cgroup.contains(&format!("/nicely_{}.slice/", wrapper.id())),
         "{cgroup}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nicely_run_that_lost_its_tasks_environment_stays_in_the_tasks_slice() {
+    if !linux_has_user_slice_memory_stat() {
+        // Constraint: libtest captures eprintln!, not a direct write to stderr.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED nicely_run_that_lost_its_tasks_environment_stays_in_the_tasks_slice: \
+             systemd user slices unavailable"
+        );
+        return;
+    }
+    let e = Env::new("runintask", &["--pool", "2"]);
+    let task = e
+        .nicely(&["--cpus", "1", "--", "sh", "-c"])
+        .arg(
+            "cat /proc/self/cgroup > task-cgroup; \
+             env -u NICELY_PARENT -u NICELY_PARENT_START \"$0\" run -n 1 -- \
+             cat /proc/self/cgroup > run-cgroup",
+        )
+        .arg(NICELY)
+        .env("NICELY_CGROUP", "1")
+        .status()
+        .unwrap();
+    assert!(task.success());
+    let cgroup = |file: &str| fs::read_to_string(e.dir.join(file)).unwrap();
+    assert!(cgroup("task-cgroup").contains("/nicely_"));
+    assert_eq!(cgroup("run-cgroup"), cgroup("task-cgroup"));
 }
 
 #[cfg(target_os = "linux")]
