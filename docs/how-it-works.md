@@ -50,7 +50,9 @@ until it exits:
   go on the scope (covering only the client's own declared memory, while `$NICELY_CONTAINER_ARGS`
   caps containers separately). `nicely` also hides the user D-Bus session bus from the
   command (`DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent`) so tools like Chromium cannot move
-  themselves into a separate scope to escape limits. Past `MemoryMax`, the kernel OOM-kills inside
+  themselves into a separate scope to escape limits. A top-level `nicely run` command also gets a
+  slice, teardown and hidden session bus like these, but no CPU or memory limit (see
+  [Jobserver leases](reference.md#jobserver-leases-nicely-run)). Past `MemoryMax`, the kernel OOM-kills inside
   the task and `nicely` prints why:
 
   ```text
