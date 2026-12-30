@@ -1,10 +1,10 @@
 [tools]
-"pypi:git+https://github.com/supertest-ai/review-workflow.git" = { version = "624246f39c4a64fb1dbadaf8eb3c5a0aed8af1e4", python = "3.13" }
+"pypi:git+https://github.com/supertest-ai/review-workflow.git" = { version = "b831366c1cc00258f0a4d98862a545297f941f28", python = "3.13" }
 
 [tasks.review]
 description = "Run a local tree-bound review of the current branch"
 run = "review-workflow local run"
 
 [tasks.verify]
-description = "Run cargo fmt, clippy, lint-ratchet, python tests, and cargo test"
+description = "Run the comment ban, cargo fmt, clippy, lint-ratchet, python tests, and cargo test"
 run = "tools/verify.sh"

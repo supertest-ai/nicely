@@ -31,6 +31,12 @@ jobs:
           sudo loginctl enable-linger "$(id -u)"
           for _ in $(seq 50); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 0.2; done
           systemd-run --user --scope -q true
+      - uses: astral-sh/setup-uv@v10.4.2
+        if: runner.os == 'Linux'
+      - uses: jdx/mise-action@v5
+        if: runner.os == 'Linux'
+      - run: review-workflow comment-ban
+        if: runner.os == 'Linux'
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - name: Size ratchet
