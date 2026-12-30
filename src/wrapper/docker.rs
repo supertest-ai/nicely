@@ -305,7 +305,7 @@ impl Docker {
             fixed_mb: fixed,
             per_worker_mb: per,
         };
-        let (fixed, per) = docker.book_memory_and_width(history, range, fixed, per);
+        let (fixed, per) = docker.book_memory_or_pin_width(history, range, fixed, per);
         Ok((Some(docker), fixed, per))
     }
 
@@ -338,7 +338,7 @@ impl Docker {
         })
     }
 
-    fn book_memory_and_width(
+    fn book_memory_or_pin_width(
         &self,
         history: &[history::Run],
         range: &mut Want,
@@ -464,7 +464,7 @@ mod tests {
         };
         let mut first = want;
         assert_eq!(
-            docker.book_memory_and_width(&[legacy], &mut first, 0, 0),
+            docker.book_memory_or_pin_width(&[legacy], &mut first, 0, 0),
             (3000, 0)
         );
         assert_eq!(first.cpu_max, 1);
@@ -475,7 +475,7 @@ mod tests {
             ..Default::default()
         };
         let (fixed, per) =
-            docker.book_memory_and_width(&[legacy, run(1, 800), run(4, 2000)], &mut want, 0, 0);
+            docker.book_memory_or_pin_width(&[legacy, run(1, 800), run(4, 2000)], &mut want, 0, 0);
         assert_eq!(want.cpu_max, 8);
         assert_eq!(fixed + per, 1000);
         assert_eq!(fixed + per * 4, 2500);
@@ -496,7 +496,10 @@ mod tests {
             mem_per_worker: 0,
             mem_cap: None,
         };
-        assert_eq!(docker.book_memory_and_width(&[], &mut want, 0, 0), (0, 0));
+        assert_eq!(
+            docker.book_memory_or_pin_width(&[], &mut want, 0, 0),
+            (0, 0)
+        );
         assert_eq!(want.cpu_max, 8);
     }
 

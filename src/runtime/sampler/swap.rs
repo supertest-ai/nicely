@@ -139,10 +139,11 @@ pub fn parse_linux_vmstat_swap_pages(text: &str) -> (Option<u64>, Option<u64>) {
             "pswpout" => &mut pswpout,
             _ => continue,
         };
-        *slot = parts
-            .next()
-            .filter(|_| parts.next().is_none())
-            .and_then(|value| value.parse::<u64>().ok());
+        let rest: Vec<&str> = parts.collect();
+        *slot = match rest.as_slice() {
+            [value] => value.parse::<u64>().ok(),
+            _ => None,
+        };
     }
     (pswpin, pswpout)
 }
