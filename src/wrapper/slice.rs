@@ -289,9 +289,22 @@ fn parse_slice_pid(name: &str) -> Option<i32> {
         .filter(|&pid| pid > 0)
 }
 
-pub(super) fn inside_a_task_slice() -> bool {
+pub(super) fn inside_a_task() -> bool {
     std::fs::read_to_string("/proc/self/cgroup")
-        .is_ok_and(|path| path.split('/').any(|dir| parse_slice_pid(dir).is_some()))
+        .is_ok_and(|membership| membership.trim_end().split('/').any(is_task_scope))
+}
+
+fn is_task_scope(unit: &str) -> bool {
+    unit.strip_prefix("nicely-")
+        .and_then(|rest| rest.strip_suffix(".scope"))
+        .is_some_and(|pid| pid.parse::<u32>().is_ok())
+}
+
+pub(super) fn kill_and_stop(name: &str, cgroup: &Path) {
+    // Constraint: `systemctl stop` alone waits out each unit's 90 s stop timeout for a container
+    // whose PID 1 ignores SIGTERM. cgroup.kill needs Linux 5.14+.
+    let _ = std::fs::write(cgroup.join("cgroup.kill"), "1");
+    super::stop_slice(name);
 }
 
 pub(crate) fn sweep_stale_slices() {

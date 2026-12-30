@@ -4,9 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use super::slice::{self, Gate, Registration, SliceLock};
-use super::{
-    kill_and_stop_slice, scope_launcher, server_scope, slice_cgroup, start_slice, user_bus,
-};
+use super::{scope_launcher, server_scope, slice_cgroup, start_slice, user_bus};
 
 pub(crate) struct RunSlice {
     name: String,
@@ -16,17 +14,18 @@ pub(crate) struct RunSlice {
 
 impl RunSlice {
     pub(crate) fn start(server: &UnixStream) -> Result<Option<RunSlice>, String> {
-        if !server_scope() || slice::inside_a_task_slice() {
+        if !server_scope() || slice::inside_a_task() {
             return Ok(None);
         }
         let name = format!("nicely_{}.slice", std::process::id());
-        std::thread::spawn(slice::sweep_stale_slices);
         // Constraint: in a sandbox's pid namespace another wrapper on the host can have this pid and
         // hold this lock for as long as its task runs, so never wait for it.
         let Ok(Some(lock)) = SliceLock::create_and_try_take(&slice::lock_path(&name)) else {
             return Ok(None);
         };
-        if !start_slice(&name, 0, 0, false) {
+        std::thread::spawn(slice::sweep_stale_slices);
+        let (cpus, memory_cap, cpu_limit) = (0, 0, false);
+        if !start_slice(&name, cpus, memory_cap, cpu_limit) {
             return Ok(None);
         }
         let mut started = RunSlice {
@@ -71,7 +70,7 @@ impl RunSlice {
 
 impl Drop for RunSlice {
     fn drop(&mut self) {
-        kill_and_stop_slice(&self.name, &own_cgroup());
+        slice::kill_and_stop(&self.name, &own_cgroup());
     }
 }
 

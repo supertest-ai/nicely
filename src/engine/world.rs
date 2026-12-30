@@ -1068,7 +1068,7 @@ impl WorldState {
                     }
                     (_, Some(_), _) => {
                         delta.dropped_kill_handles.push(conn);
-                        Err(format!("{slice}: not a running task's or lease's first"))
+                        Err(format!("{slice}: not running or already has a handle"))
                     }
                     (_, None, why) => Err(format!(
                         "{slice}: {}",

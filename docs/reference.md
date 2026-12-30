@@ -437,7 +437,7 @@ Key behavioral details:
     binary's own path after an upgrade in place.
 - **Own slice (Linux):** A top-level `CMD` runs in its own systemd slice, `nicely_<pid>.slice`, as
   a task's does. A memory limit on the caller's cgroup therefore doesn't apply to it. Inside a
-  running task or another `nicely run`, `CMD` stays in the slice it is already in. The slice sets
+  running task or another `nicely run`, `CMD` stays in the scope it is already in. The slice sets
   no CPU or memory limit. Anything `CMD` leaves running is killed when `CMD` exits or when
   `nicely run` dies. `CMD` can't reach the user's D-Bus session bus. Without a scope
   (`NICELY_CGROUP=0`, no `systemd-run`, `busctl` or user bus, a sandbox's pid namespace, or another

@@ -777,7 +777,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             v.lines()
                 .any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n != "0"))
         });
-        kill_and_stop_slice(&slice, Path::new(&cg));
+        slice::kill_and_stop(&slice, Path::new(&cg));
         (oom, detected, leftovers.0)
     } else {
         (false, false, false)
@@ -1830,13 +1830,6 @@ fn scope_launcher(unit: &str, options: Vec<String>, gate: Option<&slice::Gate>) 
     argv
 }
 
-// Constraint: `systemctl stop` alone waits out each unit's 90 s stop timeout for a container
-// whose PID 1 ignores SIGTERM. cgroup.kill needs Linux 5.14+.
-fn kill_and_stop_slice(name: &str, cgroup: &Path) {
-    let _ = std::fs::write(cgroup.join("cgroup.kill"), "1");
-    stop_slice(name);
-}
-
 pub(super) fn stop_slice(name: &str) -> bool {
     systemctl()
         .args(["stop", name])
@@ -2172,7 +2165,7 @@ impl Up {
         }
     }
 
-    fn register_kill_handle(&self, slice: &str, unit_pid: i32) -> slice::Registration {
+    fn register_kill_handle(&self, slice_name: &str, unit_pid: i32) -> slice::Registration {
         let Ok(kill) = slice::open_kill_file(Path::new(&slice_cgroup(unit_pid))) else {
             return slice::Registration::Refused;
         };
@@ -2180,10 +2173,10 @@ impl Up {
         let Some(s) = guard.as_ref() else {
             return slice::Registration::Lost;
         };
-        let got = slice::register(s, slice, std::os::fd::AsFd::as_fd(&kill));
+        let got = slice::register(s, slice_name, std::os::fd::AsFd::as_fd(&kill));
         if got == slice::Registration::Refused {
             eprintln!(
-                "nicely: warning: the server refused {slice}'s kill handle, so it can't stop work \
+                "nicely: warning: the server refused {slice_name}'s kill handle, so it can't stop work \
                  this task leaves behind if this wrapper dies"
             );
         }
