@@ -8,6 +8,7 @@ if [[ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ]] && ! cargo --version >/dev/n
   export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 fi
 
+review-workflow comment-ban
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 python3 tests/lint_ratchet_test.py
