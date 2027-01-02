@@ -152,8 +152,22 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
             fifo_path.display()
         );
     }
-    let mut c = Command::new(&cmd[0]);
-    c.args(&cmd[1..]).env("NICELY_GRANTED", granted.to_string());
+    let mut own_slice = match wrapper::RunSlice::start(&s) {
+        Ok(own_slice) => own_slice,
+        Err(e) => {
+            eprintln!("nicely: {e}; not starting {}", cmd[0]);
+            return 70;
+        }
+    };
+    let mut c = match &own_slice {
+        Some(own_slice) => own_slice.command(cmd),
+        None => {
+            let mut c = Command::new(&cmd[0]);
+            c.args(&cmd[1..]);
+            c
+        }
+    };
+    c.env("NICELY_GRANTED", granted.to_string());
     let _fds = match attach_jobserver(&mut c, &fifo_path) {
         Ok(fds) => fds,
         Err(e) => {
@@ -163,7 +177,11 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
     };
     let rc = supervise(
         c,
-        |_, _| {},
+        |_, _| {
+            if let Some(own_slice) = &mut own_slice {
+                own_slice.open_gate();
+            }
+        },
         |line| {
             let _ = writeln!(&s, "{line}");
         },

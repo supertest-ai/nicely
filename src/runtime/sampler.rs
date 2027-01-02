@@ -359,9 +359,8 @@ pub fn pid_ns_depth(pid: i32) -> Option<usize> {
 fn child_candidates(parent: i32, reported: i32) -> Vec<i32> {
     #[cfg(target_os = "linux")]
     {
-        let _ = reported;
-        // Constraint: /proc/<pid>/task/<tid>/children exists only with CONFIG_PROC_CHILDREN
-        // and lists only that thread's children.
+        // Constraint: /proc/<pid>/task/<tid>/children exists only with CONFIG_PROC_CHILDREN and lists
+        // only that thread's children, and the listing of threads can end early when one exits.
         let mut found = None;
         for t in std::fs::read_dir(format!("/proc/{parent}/task"))
             .into_iter()
@@ -369,7 +368,7 @@ fn child_candidates(parent: i32, reported: i32) -> Vec<i32> {
             .flatten()
         {
             if let Ok(list) = std::fs::read_to_string(t.path().join("children")) {
-                found.get_or_insert_with(Vec::new).extend(
+                found.get_or_insert_with(|| vec![reported]).extend(
                     list.split_whitespace()
                         .filter_map(|c| c.parse::<i32>().ok()),
                 );
