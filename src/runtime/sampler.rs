@@ -361,20 +361,20 @@ fn child_candidates(parent: i32, reported: i32) -> Vec<i32> {
     {
         // Constraint: /proc/<pid>/task/<tid>/children exists only with CONFIG_PROC_CHILDREN and lists
         // only that thread's children, and the listing of threads can end early when one exits.
-        let mut found = None;
+        let mut candidates = None;
         for t in std::fs::read_dir(format!("/proc/{parent}/task"))
             .into_iter()
             .flatten()
             .flatten()
         {
             if let Ok(list) = std::fs::read_to_string(t.path().join("children")) {
-                found.get_or_insert_with(|| vec![reported]).extend(
+                candidates.get_or_insert_with(|| vec![reported]).extend(
                     list.split_whitespace()
                         .filter_map(|c| c.parse::<i32>().ok()),
                 );
             }
         }
-        found.unwrap_or_else(|| {
+        candidates.unwrap_or_else(|| {
             full_proc_table()
                 .values()
                 .filter(|e| e.ppid == parent)
